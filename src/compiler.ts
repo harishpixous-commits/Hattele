@@ -18,7 +18,7 @@ export const OP = {
   AddW: 44, SubW: 45, MulW: 46, DivW: 47, ModW: 48, NegW: 49,
   BitAnd: 50, BitOr: 51, BitXor: 52, Shl: 53, Shr: 54,
   Cast: 55, MethodCall: 56, LoadElem: 57, BuildVariantFields: 58,
-  LoadUpCell: 59, StoreUpCell: 60, Dup2: 61, MakeRepeat: 62, MakeCell: 63, DivF: 64, ModF: 65,
+  LoadUpCell: 59, StoreUpCell: 60, Dup2: 61, MakeRepeat: 62, MakeCell: 63, DivF: 64, ModF: 65, Await: 66, MakeFuture: 67,
 } as const;
 export const OP_NAMES: Record<number, string> = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k]));
 
@@ -34,7 +34,10 @@ export const NATIVES = [
   "path_join", "path_name", "path_ext", "set_env", "now_iso",
   "sha256_hex", "base64_encode", "base64_decode",
   "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command",
-  "http_get", "http_post",
+  "http_get", "http_post", "sleep_async", "http_get_async", "http_post_async", "serve_ws",
+  "secure_compare", "crypto_random_hex", "keygen_hex", "hmac_sha256_hex", "pbkdf2_hex",
+  "password_hash", "password_verify", "aes_gcm_encrypt", "aes_gcm_decrypt",
+  "pq_keygen", "pq_public", "pq_sign", "pq_verify",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 
@@ -701,6 +704,8 @@ export class Compiler {
         break;
       }
       case "try": this.compileExpr(e.expr, false); this.emit(OP.TryOp, e.sp); break;
+      case "await": this.compileExpr(e.expr, false); this.emit(OP.Await, e.sp); break;
+      case "asyncblock": this.compileBlock(e.body, false); this.emit(OP.MakeFuture, e.sp); break;
       case "return": {
         if (e.value && e.value.k === "call" && this.isSelfCall(e.value)) {
           this.compileSelfArgs(e.value);
@@ -1000,6 +1005,7 @@ export class Compiler {
       e.args.forEach((a: any) => this.compileExpr(a, false));
       this.emitU16(OP.Call, e.sp, fnIdx);
       this.cur!.code.push(e.args.length & 0xff); this.cur!.lines.push(e.sp.line);
+      if (this.functions[fnIdx]?.node?.async || e._sig?.node?.async) this.emit(OP.MakeFuture, e.sp);
       return;
     }
     // indirect call (closure value)
@@ -1032,6 +1038,7 @@ export class Compiler {
       }
       this.emitU16(OP.Call, e.sp, fnIdx);
       this.cur!.code.push((e.args.length + 1) & 0xff); this.cur!.lines.push(e.sp.line);
+      if (this.functions[fnIdx]?.node?.async || e._sig?.node?.async) this.emit(OP.MakeFuture, e.sp);
       return;
     }
     // dynamic method dispatch

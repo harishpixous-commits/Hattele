@@ -5,7 +5,7 @@
 import { OP, NATIVES, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join as pathJoin } from "node:path";
-import { createHash } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { execSync } from "node:child_process";
 
@@ -22,6 +22,10 @@ export interface RunOptions {
   maxSteps?: number;
   onOut?: (s: string) => void;
   onErr?: (s: string) => void;
+  onStep?: (info: { fn: string; line: number; frame: any }) => void;
+  denyNet?: boolean;
+  denyFs?: boolean;
+  denyExec?: boolean;
 }
 
 interface Frame {
@@ -72,6 +76,67 @@ export function isVariant(v: any, name?: string): boolean {
 }
 export function isErrVariant(v: any): boolean { return isVariant(v, "Err"); }
 export function isNoneVariant(v: any): boolean { return isVariant(v, "None"); }
+
+// --- Quantum-resistant hash-based signatures (Lamport one-time signatures over SHA-256) ---
+// Hash-based signatures rely only on collision/preimage resistance of SHA-256:
+// Grover's algorithm merely halves effective security (256-bit hash ≈ 128-bit
+// quantum security), unlike RSA/ECC which Shor's algorithm breaks outright.
+// Lamport keys are ONE-TIME: never sign twice with the same private key.
+function sha256buf(data: Buffer): Buffer { return createHash("sha256").update(data).digest(); }
+function lamportPrivParts(seed: Buffer): Buffer[] {
+  const out: Buffer[] = [];
+  for (let i = 0; i < 512; i++) {
+    const ctr = Buffer.alloc(4);
+    ctr.writeUInt32BE(i);
+    out.push(sha256buf(Buffer.concat([seed, ctr])));
+  }
+  return out;
+}
+function lamportKeygen(seedHex: any): any {
+  try {
+    const seed = Buffer.from(String(seedHex ?? ""), "hex");
+    if (seed.length !== 32) return makeVariant("Err", ["pq_keygen seed must be 32 bytes (64 hex chars) — use keygen_hex()"]);
+    return makeVariant("Ok", [Buffer.concat(lamportPrivParts(seed)).toString("base64")]);
+  } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+}
+function lamportPublic(privB64: any): any {
+  try {
+    const priv = Buffer.from(String(privB64 ?? ""), "base64");
+    if (priv.length !== 512 * 32) return makeVariant("Err", ["invalid Lamport private key length"]);
+    const pubs: Buffer[] = [];
+    for (let i = 0; i < 512; i++) pubs.push(sha256buf(priv.subarray(i * 32, (i + 1) * 32)));
+    return makeVariant("Ok", [Buffer.concat(pubs).toString("base64")]);
+  } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+}
+function lamportSign(privB64: any, msg: any): any {
+  try {
+    const priv = Buffer.from(String(privB64 ?? ""), "base64");
+    if (priv.length !== 512 * 32) return makeVariant("Err", ["invalid Lamport private key length"]);
+    const digest = sha256buf(Buffer.from(String(msg ?? ""), "utf8"));
+    const parts: Buffer[] = [];
+    for (let i = 0; i < 256; i++) {
+      const bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
+      parts.push(priv.subarray((i * 2 + bit) * 32, (i * 2 + bit + 1) * 32));
+    }
+    return makeVariant("Ok", [Buffer.concat(parts).toString("base64")]);
+  } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+}
+function lamportVerify(pubB64: any, msg: any, sigB64: any): boolean {
+  try {
+    const pub = Buffer.from(String(pubB64 ?? ""), "base64");
+    const sig = Buffer.from(String(sigB64 ?? ""), "base64");
+    if (pub.length !== 512 * 32 || sig.length !== 256 * 32) return false;
+    const digest = sha256buf(Buffer.from(String(msg ?? ""), "utf8"));
+    for (let i = 0; i < 256; i++) {
+      const bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
+      const revealed = sig.subarray(i * 32, (i + 1) * 32);
+      const hashed = sha256buf(revealed);
+      const expected = pub.subarray((i * 2 + bit) * 32, (i * 2 + bit + 1) * 32);
+      if (!timingSafeEqual(hashed, expected)) return false;
+    }
+    return true;
+  } catch { return false; }
+}
 
 export function eqVal(a: any, b: any): boolean {
   if (a === b) return true;
@@ -192,6 +257,7 @@ export class VM {
   private inputPos = 0;
   private steps = 0;
   private depth = 0;
+  private _dbgLine = 0;
   release: boolean;
   maxSteps: number;
 
@@ -286,6 +352,13 @@ export class VM {
         const stack = frame.stack;
         const locals = frame.locals;
         const ip0 = frame.ip;
+        if (this.opts.onStep) {
+          const ln = fn.lines?.[frame.ip] ?? 0;
+          if (ln !== this._dbgLine) {
+            this._dbgLine = ln;
+            this.opts.onStep({ fn: fn.name, line: ln, frame });
+          }
+        }
         const op = code[frame.ip++];
         switch (op) {
           case OP.Const: {
@@ -597,6 +670,16 @@ export class VM {
             if (!cond) return this.trap(`assertion failed: ${typeof msg === "string" ? msg : toDisplay(msg)}`, fn, ip0);
             break;
           }
+          case OP.Await: {
+            const v = stack.pop();
+            if (v && typeof v === "object" && v.$t === "Future") { stack.push(v.value ?? null); break; }
+            return this.trap("await on a non-future value", fn, ip0);
+          }
+          case OP.MakeFuture: {
+            const v = stack.pop();
+            stack.push({ $t: "Future", value: v ?? null });
+            break;
+          }
           case OP.TryOp: {
             const v = stack.pop();
             if (v && typeof v === "object" && "$v" in v) {
@@ -837,6 +920,15 @@ export class VM {
   }
 
   callNative(name: string, args: any[], fn: CompiledFn, ip: number): any {
+    if (this.opts.denyFs && ["read_file", "write_file", "list_dir", "mkdir", "remove_file", "path_exists", "is_dir", "file_response", "static_response"].includes(name)) {
+      return this.trap("capability denied: filesystem access blocked by --deny-fs", fn, ip);
+    }
+    if (this.opts.denyExec && name === "run_command") {
+      return this.trap("capability denied: process execution blocked by --deny-exec", fn, ip);
+    }
+    if (this.opts.denyNet && (name === "http_get" || name === "http_post")) {
+      return this.trap("capability denied: network access blocked by --deny-net", fn, ip);
+    }
     switch (name) {
       case "println_fmt": this.writeOut(formatHattele(args[0] ? String(args[0]) : "", args.slice(1)) + "\n"); return null;
       case "print_fmt": this.writeOut(formatHattele(args[0] ? String(args[0]) : "", args.slice(1))); return null;
@@ -897,7 +989,12 @@ export class VM {
       case "serve": {
         return this.trap("serve() requires the native backend — run with --native or build with --exe", fn, ip);
       }
-      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": case "http_get": case "http_post": {
+      case "sleep_async": {
+        const end = Date.now() + Math.max(0, Number(args[0]) || 0);
+        while (Date.now() < end) { /* eager future: VM executes async work at call time */ }
+        return { $t: "Future", value: 0 };
+      }
+      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": case "http_get": case "http_post": case "http_get_async": case "http_post_async": case "serve_ws": {
         return this.trap(`${name}() requires the native backend (synchronous SQLite via Bun) — run with --native or build with --exe`, fn, ip);
       }
       case "path_exists": return existsSync(String(args[0] ?? ""));
@@ -958,6 +1055,65 @@ export class VM {
           return makeVariant("Err", [errText || String(e?.message ?? e)]);
         }
       }
+      case "secure_compare": {
+        const a = Buffer.from(String(args[0] ?? "")), b = Buffer.from(String(args[1] ?? ""));
+        return a.length === b.length && timingSafeEqual(a, b);
+      }
+      case "crypto_random_hex": {
+        const n = Math.max(0, Math.trunc(Number(args[0]) || 0));
+        return randomBytes(n).toString("hex");
+      }
+      case "keygen_hex": return randomBytes(32).toString("hex");
+      case "hmac_sha256_hex": return createHmac("sha256", String(args[0] ?? "")).update(String(args[1] ?? "")).digest("hex");
+      case "pbkdf2_hex": {
+        const it = Math.max(1, Math.trunc(Number(args[2]) || 1));
+        return pbkdf2Sync(String(args[0] ?? ""), String(args[1] ?? ""), it, 32, "sha256").toString("hex");
+      }
+      case "password_hash": {
+        const salt = randomBytes(16);
+        const iter = 210000;
+        const h = pbkdf2Sync(String(args[0] ?? ""), salt, iter, 32, "sha256");
+        return `pbkdf2$${iter}$${salt.toString("base64")}$${h.toString("base64")}`;
+      }
+      case "password_verify": {
+        try {
+          const parts = String(args[1] ?? "").split("$");
+          if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+          const iter = parseInt(parts[1], 10);
+          if (!Number.isInteger(iter) || iter <= 0) return false;
+          const salt = Buffer.from(parts[2], "base64");
+          const expected = Buffer.from(parts[3], "base64");
+          if (!expected.length) return false;
+          const actual = pbkdf2Sync(String(args[0] ?? ""), salt, iter, expected.length, "sha256");
+          return timingSafeEqual(expected, actual);
+        } catch { return false; }
+      }
+      case "aes_gcm_encrypt": {
+        try {
+          const key = Buffer.from(String(args[0] ?? ""), "hex");
+          if (key.length !== 32) return makeVariant("Err", ["aes_gcm key must be 32 bytes (64 hex chars) — use keygen_hex()"]);
+          const iv = randomBytes(12);
+          const c = createCipheriv("aes-256-gcm", key, iv);
+          const enc = Buffer.concat([c.update(String(args[1] ?? ""), "utf8"), c.final()]);
+          return makeVariant("Ok", [Buffer.concat([iv, c.getAuthTag(), enc]).toString("base64")]);
+        } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "aes_gcm_decrypt": {
+        try {
+          const key = Buffer.from(String(args[0] ?? ""), "hex");
+          if (key.length !== 32) return makeVariant("Err", ["aes_gcm key must be 32 bytes (64 hex chars)"]);
+          const data = Buffer.from(String(args[1] ?? ""), "base64");
+          if (data.length < 28) return makeVariant("Err", ["ciphertext too short"]);
+          const d = createDecipheriv("aes-256-gcm", key, data.subarray(0, 12));
+          d.setAuthTag(data.subarray(12, 28));
+          const plain = Buffer.concat([d.update(data.subarray(28)), d.final()]).toString("utf8");
+          return makeVariant("Ok", [plain]);
+        } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "pq_keygen": return lamportKeygen(args[0]);
+      case "pq_public": return lamportPublic(args[0]);
+      case "pq_sign": return lamportSign(args[0], args[1]);
+      case "pq_verify": return lamportVerify(args[0], args[1], args[2]);
       case "respond": {
         return { $t: "Response", status: Number(args[0]) || 0, body: String(args[1] ?? ""), contentType: "text/plain; charset=utf-8", headers: {} };
       }

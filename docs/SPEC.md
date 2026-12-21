@@ -128,6 +128,12 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   `db_query(db, sql) -> Result<Vec<Map<str, Json>>, str>`, `db_query_p(...)` with
   `Vec<Json>` bound parameters, `db_close(db)`. All calls are synchronous; errors are
   `Err(str)` values, never throws. On the VM these trap with a clear error.
+- AOT native backend: `hattele build --target rust` emits a single-file Rust program
+  (erased-value runtime + one Rust fn per Hattele fn; `serve` implemented with
+  std networking, single-threaded accept loop). `hattele build --aot` compiles it
+  with `rustc` (auto-detects the GNU toolchain on Windows) to a small native binary
+  (measured ~5 MB, ms startup). AOT subsets: `db_*`, `serve_ws`, `aes_gcm_*`, `gzip_*`,
+  and `regex_*` trap with a clear error there — use `--native` (JS backend) for those.
 - Ownership: non-Copy values (structs, enums, `Vec`, `Map`, `String`/`str` variables,
   closures) *move* when passed by value to a function, bound by `let`, assigned, or
   placed in a tuple/array/struct literal. Use after a definite move is a compile error

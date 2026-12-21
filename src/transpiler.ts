@@ -127,18 +127,126 @@ function __assert(c, m) { if (!c) throw new Error("assertion failed: " + (typeof
 function __assertEq(a, b, m) { if (!__eq(a, b)) throw new Error(m || "assertion failed: left != right"); return null; }
 function __assertNe(a, b, m) { if (__eq(a, b)) throw new Error(m || "assertion failed: left == right"); return null; }
 function __dbg(x) { __errWrite(__disp(x) + "\n"); return x; }
+function __denied(kind) { return !!(__proc && __proc.env && __proc.env["HATTELE_DENY_" + kind] === "1"); }
+function __sha256Buf(data) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.createHash("sha256").update(data).digest(); }
+function __secureCompare(a, b) {
+  const x = Buffer.from(String(a ?? "")), y = Buffer.from(String(b ?? ""));
+  return x.length === y.length && __crypto.timingSafeEqual(x, y);
+}
+function __cryptoRandomHex(n) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.randomBytes(Math.max(0, Math.trunc(Number(n) || 0))).toString("hex"); }
+function __keygenHex() { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.randomBytes(32).toString("hex"); }
+function __hmacSha256Hex(k, m) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.createHmac("sha256", String(k ?? "")).update(String(m ?? "")).digest("hex"); }
+function __pbkdf2Hex(pw, salt, iter) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.pbkdf2Sync(String(pw ?? ""), String(salt ?? ""), Math.max(1, Math.trunc(Number(iter) || 1)), 32, "sha256").toString("hex"); }
+function __passwordHash(pw) {
+  if (!__crypto) throw new Error("crypto unavailable in this runtime");
+  const salt = __crypto.randomBytes(16);
+  const iter = 210000;
+  const h = __crypto.pbkdf2Sync(String(pw ?? ""), salt, iter, 32, "sha256");
+  return "pbkdf2$" + iter + "$" + salt.toString("base64") + "$" + h.toString("base64");
+}
+function __passwordVerify(pw, stored) {
+  try {
+    if (!__crypto) return false;
+    const parts = String(stored ?? "").split("$");
+    if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+    const iter = parseInt(parts[1], 10);
+    if (!Number.isInteger(iter) || iter <= 0) return false;
+    const salt = Buffer.from(parts[2], "base64");
+    const expected = Buffer.from(parts[3], "base64");
+    if (!expected.length) return false;
+    const actual = __crypto.pbkdf2Sync(String(pw ?? ""), salt, iter, expected.length, "sha256");
+    return __crypto.timingSafeEqual(expected, actual);
+  } catch (e) { return false; }
+}
+function __aesGcmEncrypt(keyHex, plaintext) {
+  try {
+    if (!__crypto) return __variant("Err", "crypto unavailable in this runtime");
+    const key = Buffer.from(String(keyHex ?? ""), "hex");
+    if (key.length !== 32) return __variant("Err", "aes_gcm key must be 32 bytes (64 hex chars) — use keygen_hex()");
+    const iv = __crypto.randomBytes(12);
+    const c = __crypto.createCipheriv("aes-256-gcm", key, iv);
+    const enc = Buffer.concat([c.update(String(plaintext ?? ""), "utf8"), c.final()]);
+    return __variant("Ok", Buffer.concat([iv, c.getAuthTag(), enc]).toString("base64"));
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __aesGcmDecrypt(keyHex, dataB64) {
+  try {
+    if (!__crypto) return __variant("Err", "crypto unavailable in this runtime");
+    const key = Buffer.from(String(keyHex ?? ""), "hex");
+    if (key.length !== 32) return __variant("Err", "aes_gcm key must be 32 bytes (64 hex chars)");
+    const data = Buffer.from(String(dataB64 ?? ""), "base64");
+    if (data.length < 28) return __variant("Err", "ciphertext too short");
+    const d = __crypto.createDecipheriv("aes-256-gcm", key, data.subarray(0, 12));
+    d.setAuthTag(data.subarray(12, 28));
+    const plain = Buffer.concat([d.update(data.subarray(28)), d.final()]).toString("utf8");
+    return __variant("Ok", plain);
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __lamportPriv(seed) {
+  const out = [];
+  for (let i = 0; i < 512; i++) {
+    const ctr = Buffer.alloc(4);
+    ctr.writeUInt32BE(i);
+    out.push(__sha256Buf(Buffer.concat([seed, ctr])));
+  }
+  return out;
+}
+function __pqKeygen(seedHex) {
+  try {
+    const seed = Buffer.from(String(seedHex ?? ""), "hex");
+    if (seed.length !== 32) return __variant("Err", "pq_keygen seed must be 32 bytes (64 hex chars) — use keygen_hex()");
+    return __variant("Ok", Buffer.concat(__lamportPriv(seed)).toString("base64"));
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __pqPublic(privB64) {
+  try {
+    const priv = Buffer.from(String(privB64 ?? ""), "base64");
+    if (priv.length !== 512 * 32) return __variant("Err", "invalid Lamport private key length");
+    const pubs = [];
+    for (let i = 0; i < 512; i++) pubs.push(__sha256Buf(priv.subarray(i * 32, (i + 1) * 32)));
+    return __variant("Ok", Buffer.concat(pubs).toString("base64"));
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __pqSign(privB64, msg) {
+  try {
+    const priv = Buffer.from(String(privB64 ?? ""), "base64");
+    if (priv.length !== 512 * 32) return __variant("Err", "invalid Lamport private key length");
+    const digest = __sha256Buf(Buffer.from(String(msg ?? ""), "utf8"));
+    const parts = [];
+    for (let i = 0; i < 256; i++) {
+      const bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
+      parts.push(priv.subarray((i * 2 + bit) * 32, (i * 2 + bit + 1) * 32));
+    }
+    return __variant("Ok", Buffer.concat(parts).toString("base64"));
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __pqVerify(pubB64, msg, sigB64) {
+  try {
+    const pub = Buffer.from(String(pubB64 ?? ""), "base64");
+    const sig = Buffer.from(String(sigB64 ?? ""), "base64");
+    if (pub.length !== 512 * 32 || sig.length !== 256 * 32) return false;
+    const digest = __sha256Buf(Buffer.from(String(msg ?? ""), "utf8"));
+    for (let i = 0; i < 256; i++) {
+      const bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
+      const hashed = __sha256Buf(sig.subarray(i * 32, (i + 1) * 32));
+      const expected = pub.subarray((i * 2 + bit) * 32, (i * 2 + bit + 1) * 32);
+      if (!__crypto.timingSafeEqual(hashed, expected)) return false;
+    }
+    return true;
+  } catch (e) { return false; }
+}
 function __env(n) { const v = __proc && __proc.env ? __proc.env[String(n ?? "")] : undefined; return v === undefined ? "" : v; }
 function __envOr(n, d) { const v = __proc && __proc.env ? __proc.env[String(n ?? "")] : undefined; return v === undefined ? String(d ?? "") : v; }
 function __setEnv(n, v) { if (__proc && __proc.env) __proc.env[String(n ?? "")] = String(v ?? ""); return null; }
 function __sleepMs(n) { const end = Date.now() + Math.max(0, Number(n) || 0); while (Date.now() < end) {} return null; }
 function __rand(n) { if (!Number.isInteger(n) || n <= 0) throw new Error("random_i64() expects a positive integer bound"); return Math.floor(Math.random() * n); }
-function __readFile(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readFileSync(String(p ?? ""), "utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __writeFile(p, c) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __pathExists(p) { try { return !!__fs && __fs.existsSync(String(p ?? "")); } catch (e) { return false; } }
-function __isDir(p) { try { return !!__fs && __fs.statSync(String(p ?? "")).isDirectory(); } catch (e) { return false; } }
-function __listDir(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readdirSync(String(p ?? ""))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __mkdir(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.mkdirSync(String(p ?? ""), { recursive: true }); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __removeFile(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.unlinkSync(String(p ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __readFile(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readFileSync(String(p ?? ""), "utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __writeFile(p, c) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __pathExists(p) { try { return !__denied("FS") && !!__fs && __fs.existsSync(String(p ?? "")); } catch (e) { return false; } }
+function __isDir(p) { try { return !__denied("FS") && !!__fs && __fs.statSync(String(p ?? "")).isDirectory(); } catch (e) { return false; } }
+function __listDir(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readdirSync(String(p ?? ""))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __mkdir(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.mkdirSync(String(p ?? ""), { recursive: true }); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __removeFile(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.unlinkSync(String(p ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __pathJoin(a, b) { a = String(a ?? ""); b = String(b ?? ""); if (!a) return b; if (!b) return a; return a.replace(/[\\/]+$/, "") + "/" + b.replace(/^[\\/]+/, ""); }
 function __pathName(p) { p = String(p ?? "").replace(/[\\/]+$/, ""); const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i >= 0 ? p.slice(i + 1) : p; }
 function __pathExt(p) { const base = String(p ?? "").split(/[\\/]/).pop() || ""; const d = base.lastIndexOf("."); return d > 0 ? base.slice(d + 1) : ""; }
@@ -148,7 +256,46 @@ function __b64Encode(s) { if (typeof Buffer !== "undefined") return Buffer.from(
 function __b64Dec(s) { try { if (typeof Buffer !== "undefined") return __variant("Ok", Buffer.from(String(s ?? ""), "base64").toString("utf8")); return __variant("Ok", decodeURIComponent(escape(atob(String(s ?? ""))))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __gzipB64(s) { if (!__zlib) throw new Error("gzip unavailable in this runtime"); return __zlib.gzipSync(Buffer.from(String(s ?? ""), "utf8")).toString("base64"); }
 function __gunzipB64(s) { try { if (!__zlib) return __variant("Err", "gzip unavailable in this runtime"); return __variant("Ok", __zlib.gunzipSync(Buffer.from(String(s ?? ""), "base64")).toString("utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+async function __sleepAsync(ms) { return new Promise(function (res) { setTimeout(function () { res(0); }, Math.max(0, Number(ms) || 0)); }); }
+async function __httpGetAsync(url) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  try { const r = await fetch(String(url ?? "")); return __variant("Ok", await r.text()); }
+  catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+async function __httpPostAsync(url, body, contentType) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  try {
+    const r = await fetch(String(url ?? ""), { method: "POST", headers: { "content-type": String(contentType ?? "text/plain") }, body: String(body ?? "") });
+    return __variant("Ok", await r.text());
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __serveWs(port, handler) {
+  if (__denied("NET")) throw new Error("capability denied: network access blocked");
+  if (typeof Bun === "undefined") throw new Error("serve_ws() requires the Bun runtime (native backend)");
+  const server = Bun.serve({
+    port: Number(port),
+    websocket: {
+      async message(ws, message) {
+        try {
+          const r = await handler(String(message));
+          if (r === null || r === undefined) return;
+          if (typeof r === "string") ws.send(r);
+          else if (typeof r === "object" && r.$t === "Response") ws.send(r.body);
+          else if (typeof r === "object" && "$v" in r) ws.send(__jsonStringify(r));
+          else ws.send(__disp(r));
+        } catch (e) { try { ws.send("error: " + String((e && e.message) || e)); } catch (_e) {} }
+      },
+    },
+    fetch(req, server) {
+      if (server.upgrade(req)) return undefined;
+      return new Response("websocket upgrade required", { status: 400 });
+    },
+  });
+  __outWrite("hattele websocket listening on port " + server.port + "\n");
+  return null;
+}
 function __httpGet(url) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
   try {
     if (!__cp) return __variant("Err", "http client unavailable in this runtime");
     const out = __cp.execFileSync("curl", ["-sS", "-m", "15", String(url ?? "")], { encoding: "utf8" });
@@ -156,6 +303,7 @@ function __httpGet(url) {
   } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
 }
 function __httpPost(url, body, contentType) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
   try {
     if (!__cp) return __variant("Err", "http client unavailable in this runtime");
     const out = __cp.execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(contentType ?? "text/plain"), "--data-binary", String(body ?? ""), String(url ?? "")], { encoding: "utf8" });
@@ -163,6 +311,7 @@ function __httpPost(url, body, contentType) {
   } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
 }
 function __runCommand(cmd) {
+  if (__denied("EXEC")) return __variant("Err", "capability denied: process execution blocked");
   try {
     if (!__cp) return __variant("Err", "process spawning unavailable in this runtime");
     const out = __cp.execSync(String(cmd ?? ""), { encoding: "utf8" });
@@ -194,6 +343,7 @@ function __fromJson(v) {
 function __jsonParse(s) { try { return __variant("Ok", __toJson(JSON.parse(String(s ?? "")))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __jsonStringify(v) { return JSON.stringify(__fromJson(v)) ?? "null"; }
 function __serve(port, handler) {
+  if (__denied("NET")) throw new Error("capability denied: network access blocked");
   if (typeof Bun === "undefined") throw new Error("serve() requires the Bun runtime (native backend)");
   const server = Bun.serve({
     port: Number(port),
@@ -204,7 +354,7 @@ function __serve(port, handler) {
         const headers = {};
         req.headers.forEach(function (value, key) { headers[key] = value; });
         const request = { $t: "Request", method: req.method, path: url.pathname, query: url.search.slice(1), body: body, headers: headers };
-        const r = handler(request);
+        const r = await handler(request);
         if (r && typeof r === "object" && r.$t === "Response") {
           const h = new Headers();
           h.set("content-type", r.contentType);
@@ -222,6 +372,7 @@ function __serve(port, handler) {
   return null;
 }
 function __dbOpen(path) {
+  if (__denied("FS")) throw new Error("capability denied: filesystem access blocked");
   if (!__sqlite) throw new Error("db_open() requires the Bun runtime (bun:sqlite) — run with --native or build with --exe");
   return new __sqlite.Database(String(path ?? ""));
 }
@@ -250,6 +401,7 @@ function __withCors(r) {
   return { ...b, headers: { ...(b.headers || {}), "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS", "access-control-allow-headers": "Content-Type, Authorization" } };
 }
 function __staticResponse(dir, path) {
+  if (__denied("FS")) return { $t: "Response", status: 403, body: "capability denied: filesystem access blocked", contentType: "text/plain; charset=utf-8", headers: {} };
   const d = String(dir ?? "");
   const raw = String(path ?? "");
   const clean = raw.split(/[\\/]+/).filter(function (seg) { return seg !== "" && seg !== "." && seg !== ".."; }).join("/");
@@ -266,6 +418,7 @@ function __contentTypeFor(p) {
   return types[ext] || "application/octet-stream";
 }
 function __fileResponse(p) {
+  if (__denied("FS")) return { $t: "Response", status: 403, body: "capability denied: filesystem access blocked", contentType: "text/plain; charset=utf-8", headers: {} };
   const path = String(p ?? "");
   try { if (!__fs) throw new Error("fs unavailable"); return { $t: "Response", status: 200, body: __fs.readFileSync(path, "utf8"), contentType: __contentTypeFor(path), headers: {} }; }
   catch (e) { return { $t: "Response", status: 404, body: "not found: " + path, contentType: "text/plain; charset=utf-8", headers: {} }; }
@@ -427,7 +580,7 @@ function __callm(o, m, ...args) {
     case "is_ascii_digit": return /^[0-9]+$/.test(o);
     case "parse": { const t = String(o).trim(); if (/^[+-]?\d+$/.test(t)) return __variant("Ok", parseInt(t, 10)); const f = Number(t); if (!Number.isNaN(f) && t !== "") return __variant("Ok", f); return __variant("Err", "cannot parse"); }
     case "join": return o.map(function (x) { return __disp(x); }).join(String(args[0] ?? ""));
-    case "map": return (Array.isArray(o) ? o : [...o]).map(args[0]);
+    case "map": if (vn === "Some" || vn === "Ok") return __variant(vn, args[0](o.a[0])); if (vn === "None" || vn === "Err") return o; return (Array.isArray(o) ? o : [...o]).map(args[0]);
     case "filter": return o.filter(args[0]);
     case "fold": { let acc = args[0]; for (const x of o) acc = args[1](acc, x); return acc; }
     case "reduce": { if (!o.length) throw new Error("reduce of an empty collection"); let acc = o[0]; for (let i = 1; i < o.length; i++) acc = args[0](acc, o[i]); return acc; }
@@ -494,7 +647,7 @@ function __callm(o, m, ...args) {
     case "unwrap_or": if (vn === "Some" || vn === "Ok") return o.a[0]; if (vn === "None" || vn === "Err") return args[0] ?? null; return o;
     case "unwrap_or_else": if (vn === "Some" || vn === "Ok") return o.a[0]; return args[0](o.a ? o.a[0] : undefined);
     case "ok": if (vn === "Ok") return __variant("Some", o.a[0]); if (vn === "Err") return __variant("None"); return o;
-    case "map": if (vn === "Some" || vn === "Ok") return __variant(vn, args[0](o.a[0])); return o;
+    case "map_variant": if (vn === "Some" || vn === "Ok") return __variant(vn, args[0](o.a[0])); return o;
     case "and_then": if (vn === "Some" || vn === "Ok") return args[0](o.a[0]); return o;
     case "flatten": if ((vn === "Some" || vn === "Ok") && o.a[0] && typeof o.a[0] === "object" && "$v" in o.a[0]) return o.a[0]; return o;
     case "get_or_insert": return o;
@@ -516,8 +669,45 @@ interface LoopCtx { label: string; resVar: string | null; kind: string }
 const sanitize = (s: string) => s.replace(/[^A-Za-z0-9_$]/g, "_");
 const ind = (lines: string[], n: number) => lines.map((l) => (l.length ? "  ".repeat(n) + l : l));
 
-export function transpile(program: any, checker: any): string {
-  return new Transpiler(program, checker).emit();
+export function transpile(program: any, checker: any, opts?: { sourceName?: string; sourceMap?: boolean }): string {
+  return new Transpiler(program, checker, opts).emit();
+}
+
+const B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function vlqEncode(v: number): string {
+  let x = v < 0 ? ((-v) << 1) | 1 : v << 1;
+  let s = "";
+  do {
+    let digit = x & 31;
+    x >>>= 5;
+    if (x > 0) digit |= 32;
+    s += B64CHARS[digit];
+  } while (x > 0);
+  return s;
+}
+export function buildSourceMap(js: string, sourceName: string): string {
+  const lines = js.split("\n");
+  const mappings: string[] = [];
+  let pendingLine: number | null = null;
+  let prevSrcLine = 0;
+  for (const line of lines) {
+    const m = line.match(/\/\/hattele:(\d+)/);
+    if (m) {
+      pendingLine = parseInt(m[1], 10) - 1;
+      mappings.push("");
+      continue;
+    }
+    if (pendingLine !== null && line.trim() !== "") {
+      const delta = pendingLine - prevSrcLine;
+      mappings.push(vlqEncode(0) + vlqEncode(0) + vlqEncode(delta) + vlqEncode(0));
+      prevSrcLine = pendingLine;
+      pendingLine = null;
+    } else {
+      mappings.push("");
+    }
+  }
+  const map = { version: 3, sources: [sourceName], names: [], mappings: mappings.join(";") };
+  return `//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map), "utf8").toString("base64")}`;
 }
 
 class Transpiler {
@@ -535,7 +725,7 @@ class Transpiler {
   mainJs: string | null = null;
   mainParams = 0;
 
-  constructor(public program: any, public checker: any) {
+  constructor(public program: any, public checker: any, public opts?: { sourceName?: string; sourceMap?: boolean }) {
     this.collectFns(program.items ?? []);
   }
 
@@ -577,7 +767,11 @@ class Transpiler {
       const callArgs = this.mainParams > 0 ? "__argv" : "";
       parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { if (__e instanceof __Ret) {} else { __errWrite("error: " + (__e && __e.message ? __e.message : String(__e)) + "\\n"); __exit(1); } }`);
     }
-    return parts.join("\n\n") + "\n";
+    let out = parts.join("\n\n") + "\n";
+    if (this.opts?.sourceMap !== false) {
+      out += buildSourceMap(out, this.opts?.sourceName ?? "input.ht") + "\n";
+    }
+    return out;
   }
 
   temp(): string { return `__t${this.tmp++}`; }
@@ -641,6 +835,23 @@ class Transpiler {
     return false;
   }
 
+  bodyNeedsAsync(body: any): boolean {
+    const stack: any[] = [body];
+    while (stack.length) {
+      const x = stack.pop();
+      if (!x || typeof x !== "object") continue;
+      if (Array.isArray(x)) { for (const y of x) stack.push(y); continue; }
+      if (x.k === "await") return true;
+      if (x.k === "closure" || x.k === "asyncblock") continue;
+      for (const k in x) {
+        if (k === "sp" || k.startsWith("_")) continue;
+        const v = x[k];
+        if (v && typeof v === "object") stack.push(v);
+      }
+    }
+    return false;
+  }
+
   genFn(node: any, jsName: string, owner: string): string {
     const savedScopes = this.scopes;
     const savedLoops = this.loopStack;
@@ -657,7 +868,7 @@ class Transpiler {
     this.scopes = savedScopes;
     this.loopStack = savedLoops;
     const lines: string[] = [];
-    lines.push(`function ${jsName}(${paramJs.join(", ")}) {`);
+    lines.push(`${node.async || this.bodyNeedsAsync(node.body) ? "async function" : "function"} ${jsName}(${paramJs.join(", ")}) {`);
     lines.push(`  try {`);
     if (selfTail) {
       lines.push(`    ${fnLabel}: while (true) {`);
@@ -1017,11 +1228,17 @@ class Transpiler {
         this.popScope();
         this.fnCtxs = savedCtx;
         this.loopStack = savedLoops;
-        return `((${paramJs.join(", ")}) => ${bodyStr})`;
+        const closureAsync = this.bodyNeedsAsync(e.body);
+        return `((${closureAsync ? "async " : ""}${paramJs.join(", ")}) => ${bodyStr})`;
       }
       case "macro": return this.genMacro(e);
       case "prove": return "null";
       case "try": return `__try(${this.genExpr(e.expr)})`;
+      case "await": return `(await ${this.genExpr(e.expr)})`;
+      case "asyncblock": {
+        const lines = this.genBlock(e.body, "return");
+        return `((async () => {\n${ind(lines, 1).join("\n")}\n})())`;
+      }
       case "return": return `__ret(${e.value ? this.genExpr(e.value) : "null"})`;
       case "break": return `__ret(null)`;
       case "continue": return `null`;
@@ -1304,6 +1521,23 @@ class Transpiler {
       case "run_command": return `__runCommand(${args[0] ?? '""'})`;
       case "http_get": return `__httpGet(${args[0] ?? '""'})`;
       case "http_post": return `__httpPost(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? '"text/plain"'})`;
+      case "sleep_async": return `__sleepAsync(${args[0] ?? "0"})`;
+      case "http_get_async": return `__httpGetAsync(${args[0] ?? '""'})`;
+      case "http_post_async": return `__httpPostAsync(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? '"text/plain"'})`;
+      case "serve_ws": return `__serveWs(${args[0] ?? "3000"}, ${args[1] ?? "null"})`;
+      case "secure_compare": return `__secureCompare(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "crypto_random_hex": return `__cryptoRandomHex(${args[0] ?? "0"})`;
+      case "keygen_hex": return `__keygenHex()`;
+      case "hmac_sha256_hex": return `__hmacSha256Hex(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "pbkdf2_hex": return `__pbkdf2Hex(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? "1"})`;
+      case "password_hash": return `__passwordHash(${args[0] ?? '""'})`;
+      case "password_verify": return `__passwordVerify(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "aes_gcm_encrypt": return `__aesGcmEncrypt(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "aes_gcm_decrypt": return `__aesGcmDecrypt(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "pq_keygen": return `__pqKeygen(${args[0] ?? '""'})`;
+      case "pq_public": return `__pqPublic(${args[0] ?? '""'})`;
+      case "pq_sign": return `__pqSign(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "pq_verify": return `__pqVerify(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
       default: return null;
     }
   }

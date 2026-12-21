@@ -80,7 +80,7 @@ where convenient; annotations are checked where present. Full reference:
 full-stack `examples/webapp.ht` (HTML page + JSON API + database), plus React/
 Angular/Vue SPAs served from the same binary with CORS (`examples/spa_backend.ht`,
 `docs/FRONTEND.md`). Hattele can serve as a backend/web-app language alongside
-Python/Rust/Java, with contracts checked at compile time and fast agent-loop rebuilds.
+Python/Rust/Java, with contracts checked at compile time and fast agent-loop rebuilds — or compile to a small native binary with `hattele build --aot` (Rust AOT backend, ~5 MB, ms startup).
 
 ## Verification model
 

@@ -1,0 +1,2956 @@
+// Hattele -> Rust transpiler (AOT native backend).
+// Emits a single-file Rust program: a small erased-value runtime prelude
+// plus one Rust function per Hattele function (uniform Vec<V> calling
+// convention). Build with: hattele build --target rust  (emits .rs)
+//                          hattele build --aot        (invokes rustc)
+// Closures dispatch through a generated __call_fn table; method calls use
+// a generated __dispatch_method table. serve/db_*/websocket/gzip/regex
+// are unavailable in AOT (clear runtime errors) - use --native there.
+
+const RUST_PRELUDE = String.raw`
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::rc::Rc;
+
+#[derive(Clone)]
+enum V {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Arr(Rc<RefCell<Vec<V>>>),
+    Obj(Rc<RefCell<Obj>>),
+    Map(Rc<RefCell<Vec<(V, V)>>>),
+    Closure(Rc<Closure>),
+    Cell(Rc<RefCell<V>>),
+}
+struct Obj { name: String, variant: bool, fields: Vec<(String, V)>, items: Vec<V> }
+struct Closure { id: usize, caps: Vec<V> }
+
+fn __trap(msg: &str, line: i64) -> ! {
+    let _ = writeln!(std::io::stderr(), "error: {} (line {})", msg, line);
+    std::process::exit(1);
+}
+fn __null() -> V { V::Null }
+fn __intv(x: i64) -> V { V::Int(x) }
+fn __floatv(x: f64) -> V { V::Float(x) }
+fn __boolv(x: bool) -> V { V::Bool(x) }
+fn __strv(s: &str) -> V { V::Str(s.to_string()) }
+fn __arrv(items: Vec<V>) -> V { V::Arr(Rc::new(RefCell::new(items))) }
+fn __objv(name: &str, fields: Vec<(String, V)>) -> V {
+    V::Obj(Rc::new(RefCell::new(Obj { name: name.to_string(), variant: false, fields, items: vec![] })))
+}
+fn __variant(name: &str, args: Vec<V>) -> V {
+    V::Obj(Rc::new(RefCell::new(Obj { name: name.to_string(), variant: true, fields: vec![], items: args })))
+}
+fn __variant_fields(name: &str, fields: Vec<(String, V)>) -> V {
+    V::Obj(Rc::new(RefCell::new(Obj { name: name.to_string(), variant: true, fields, items: vec![] })))
+}
+fn __closure(id: usize, caps: Vec<V>) -> V { V::Closure(Rc::new(Closure { id, caps })) }
+fn __future(v: V) -> V { __objv("Future", vec![("value".to_string(), v)]) }
+fn __map_new() -> V { V::Map(Rc::new(RefCell::new(vec![]))) }
+fn __type_name(v: &V) -> String {
+    match v {
+        V::Obj(o) => o.borrow().name.clone(),
+        V::Arr(_) => "Vec".to_string(),
+        V::Map(_) => "Map".to_string(),
+        V::Str(_) => "str".to_string(),
+        V::Int(_) => "i64".to_string(),
+        V::Float(_) => "f64".to_string(),
+        V::Bool(_) => "bool".to_string(),
+        V::Closure(_) => "closure".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+fn __is_var(v: &V, name: &str) -> bool {
+    matches!(v, V::Obj(o) if o.borrow().variant && o.borrow().name == name)
+}
+fn __disp(v: &V) -> String {
+    match v {
+        V::Null => "()".to_string(),
+        V::Int(i) => i.to_string(),
+        V::Float(f) => format!("{}", f),
+        V::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        V::Str(s) => s.clone(),
+        V::Arr(a) => {
+            let items = a.borrow();
+            let parts: Vec<String> = items.iter().map(__disp_debug).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        V::Map(m) => {
+            let entries = m.borrow();
+            let parts: Vec<String> = entries.iter().map(|(k, val)| format!("{}: {}", __disp_debug(k), __disp_debug(val))).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        V::Obj(o) => {
+            let o = o.borrow();
+            if !o.fields.is_empty() {
+                let parts: Vec<String> = o.fields.iter().map(|(k, val)| format!("{}: {}", k, __disp_debug(val))).collect();
+                format!("{} {{ {} }}", o.name, parts.join(", "))
+            } else if !o.items.is_empty() {
+                let parts: Vec<String> = o.items.iter().map(__disp_debug).collect();
+                format!("{}({})", o.name, parts.join(", "))
+            } else if o.variant {
+                o.name.clone()
+            } else {
+                format!("{} {{}}", o.name)
+            }
+        }
+        V::Closure(_) => "<closure>".to_string(),
+        V::Cell(c) => __disp_debug(&c.borrow()),
+    }
+}
+fn __disp_debug(v: &V) -> String {
+    match v {
+        V::Str(s) => format!("{:?}", s),
+        _ => __disp(v),
+    }
+}
+fn __fmt(fmt: &str, args: Vec<V>) -> String {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut ai = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' { out.push('{'); i += 2; continue; }
+            let mut close: Option<usize> = None;
+            let mut j = i + 1;
+            while j < chars.len() { if chars[j] == '}' { close = Some(j); break; } j += 1; }
+            let close = match close { Some(c) => c, None => { out.push(ch); i += 1; continue; } };
+            let spec: String = chars[i + 1..close].iter().collect();
+            let val = if ai < args.len() { &args[ai] } else { &V::Null };
+            ai += 1;
+            let mut text = if spec.contains('?') { __disp_debug(val) } else { __disp(val) };
+            let inner_full: String = match spec.find(':') { Some(p) => spec[p + 1..].to_string(), None => String::new() };
+            let mut inner: &str = &inner_full;
+            let mut prec: Option<usize> = None;
+            let mut align = ' ';
+            let mut width: usize = 0;
+            if inner.starts_with('.') {
+                let rest = &inner[1..];
+                let num_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                if num_end > 0 { prec = rest[..num_end].parse::<usize>().ok(); inner = &rest[num_end..]; }
+            }
+            if !inner.is_empty() {
+                let c0 = inner.chars().next().unwrap();
+                if c0 == '<' || c0 == '>' || c0 == '^' { align = c0; inner = &inner[1..]; }
+            }
+            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) { width = inner.parse::<usize>().unwrap_or(0); }
+            if let Some(p) = prec {
+                if let V::Float(f) = val { text = format!("{:.*}", p, f); }
+                else if let V::Int(n) = val { text = format!("{:.*}", p, *n as f64); }
+                else if matches!(val, V::Str(_)) { text = text.chars().take(p).collect(); }
+            }
+            let tlen = text.chars().count();
+            if width > tlen {
+                let pad = width - tlen;
+                if align == '<' { text.push_str(&" ".repeat(pad)); }
+                else if align == '^' {
+                    let l = pad / 2;
+                    text = format!("{}{}{}", " ".repeat(l), text, " ".repeat(pad - l));
+                } else { text = format!("{}{}", " ".repeat(pad), text); }
+            }
+            out.push_str(&text);
+            i = close + 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+fn __out_write(s: &str) {
+    let mut so = std::io::stdout().lock();
+    let _ = so.write_all(s.as_bytes());
+    let _ = so.flush();
+}
+fn __err_write(s: &str) {
+    let mut se = std::io::stderr().lock();
+    let _ = se.write_all(s.as_bytes());
+    let _ = se.flush();
+}
+fn __print(fmt: &str, args: Vec<V>) -> V { __out_write(&format!("{}\n", __fmt(fmt, args))); V::Null }
+fn __print_raw(fmt: &str, args: Vec<V>) -> V { __out_write(&__fmt(fmt, args)); V::Null }
+fn __eprint(fmt: &str, args: Vec<V>) -> V { __err_write(&format!("{}\n", __fmt(fmt, args))); V::Null }
+fn __eprint_raw(fmt: &str, args: Vec<V>) -> V { __err_write(&__fmt(fmt, args)); V::Null }
+fn __format_str(fmt: &str, args: Vec<V>) -> V { V::Str(__fmt(fmt, args)) }
+#[inline]
+fn __truthy(v: &V) -> bool {
+    match v {
+        V::Bool(b) => *b,
+        V::Null => false,
+        V::Int(i) => *i != 0,
+        V::Float(f) => *f != 0.0,
+        V::Str(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+fn __eq(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Int(x), V::Int(y)) => x == y,
+        (V::Float(x), V::Float(y)) => x == y,
+        (V::Int(x), V::Float(y)) => (*x as f64) == *y,
+        (V::Float(x), V::Int(y)) => *x == (*y as f64),
+        (V::Bool(x), V::Bool(y)) => x == y,
+        (V::Str(x), V::Str(y)) => x == y,
+        (V::Null, V::Null) => true,
+        (V::Arr(x), V::Arr(y)) => {
+            let x = x.borrow(); let y = y.borrow();
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| __eq(p, q))
+        }
+        (V::Map(x), V::Map(y)) => {
+            let x = x.borrow(); let y = y.borrow();
+            if x.len() != y.len() { return false; }
+            x.iter().all(|(k, v)| match y.iter().find(|(k2, _)| __eq(k, k2)) { Some((_, v2)) => __eq(v, v2), None => false })
+        }
+        (V::Obj(x), V::Obj(y)) => {
+            let x = x.borrow(); let y = y.borrow();
+            x.name == y.name && x.variant == y.variant && x.items.len() == y.items.len()
+                && x.items.iter().zip(y.items.iter()).all(|(p, q)| __eq(p, q))
+                && x.fields.len() == y.fields.len()
+                && x.fields.iter().all(|(k, v)| match y.fields.iter().find(|(k2, _)| k2 == k) { Some((_, v2)) => __eq(v, v2), None => false })
+        }
+        (V::Cell(x), other) => __eq(&x.borrow(), other),
+        (other, V::Cell(y)) => __eq(other, &y.borrow()),
+        _ => false,
+    }
+}
+#[inline]
+fn __is_num(v: &V) -> bool { matches!(v, V::Int(_) | V::Float(_)) }
+#[inline]
+fn __as_f64(v: &V) -> f64 { match v { V::Int(i) => *i as f64, V::Float(f) => *f, _ => 0.0 } }
+#[inline]
+fn __as_i64(v: &V, line: i64) -> i64 {
+    match v {
+        V::Int(i) => *i,
+        V::Float(f) => *f as i64,
+        V::Bool(b) => if *b { 1 } else { 0 },
+        V::Str(s) => {
+            let t = s.trim();
+            if t.chars().count() == 1 { return t.chars().next().unwrap() as i64; }
+            match t.parse::<i64>() { Ok(n) => n, Err(_) => match t.parse::<f64>() { Ok(f) => f as i64, Err(_) => __trap("cannot cast string to integer", line) } }
+        }
+        _ => __trap("cannot cast value to integer", line),
+    }
+}
+#[inline]
+fn __arith(op: &str, a: &V, b: &V, line: i64) -> V {
+    if op == "+" {
+        if matches!(a, V::Str(_)) || matches!(b, V::Str(_)) {
+            return V::Str(format!("{}{}", __disp(a), __disp(b)));
+        }
+    }
+    if !__is_num(a) || !__is_num(b) { __trap("arithmetic on non-numbers", line); }
+    if matches!(a, V::Float(_)) || matches!(b, V::Float(_)) {
+        let x = __as_f64(a); let y = __as_f64(b);
+        return V::Float(match op { "+" => x + y, "-" => x - y, "*" => x * y, "/" => x / y, "%" => x % y, _ => 0.0 });
+    }
+    let x = __as_i64(a, line) as i128;
+    let y = __as_i64(b, line) as i128;
+    let r: i128 = match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => x * y,
+        "/" => { if y == 0 { __trap("division by zero", line); } x / y }
+        "%" => { if y == 0 { __trap("remainder by zero", line); } x % y }
+        _ => 0,
+    };
+    V::Int(r as i64)
+}
+#[inline]
+fn __cmp(op: &str, a: &V, b: &V) -> bool {
+    if __is_num(a) && __is_num(b) {
+        if matches!(a, V::Float(_)) || matches!(b, V::Float(_)) {
+            let x = __as_f64(a); let y = __as_f64(b);
+            return match op { "<" => x < y, "<=" => x <= y, ">" => x > y, _ => x >= y };
+        }
+        let x = __as_i64(a, 0); let y = __as_i64(b, 0);
+        return match op { "<" => x < y, "<=" => x <= y, ">" => x > y, _ => x >= y };
+    }
+    if let (V::Str(x), V::Str(y)) = (a, b) {
+        return match op { "<" => x < y, "<=" => x <= y, ">" => x > y, _ => x >= y };
+    }
+    false
+}
+fn __bitop(op: &str, a: &V, b: &V, line: i64) -> V {
+    let x = __as_i64(a, line);
+    let y = __as_i64(b, line);
+    V::Int(match op {
+        "&" => x & y,
+        "|" => x | y,
+        "^" => x ^ y,
+        "<<" => { if y < 0 || y >= 64 { __trap("shift amount out of range [0, 64)", line); } x.wrapping_shl(y as u32) }
+        ">>" => { if y < 0 || y >= 64 { __trap("shift amount out of range [0, 64)", line); } x.wrapping_shr(y as u32) }
+        _ => 0,
+    })
+}
+#[inline]
+fn __len(v: &V, line: i64) -> i64 {
+    match v {
+        V::Arr(a) => a.borrow().len() as i64,
+        V::Map(m) => m.borrow().len() as i64,
+        V::Str(s) => s.chars().count() as i64,
+        _ => __trap("len() of a value with no length", line),
+    }
+}
+fn __idx(v: &V, idx: &V, line: i64) -> V {
+    match v {
+        V::Map(m) => {
+            let entries = m.borrow();
+            match entries.iter().find(|(k, _)| __eq(k, idx)) {
+                Some((_, val)) => val.clone(),
+                None => __trap(&format!("no entry found for key {}", __disp(idx)), line),
+            }
+        }
+        V::Arr(a) => {
+            let i = __as_i64(idx, line);
+            let items = a.borrow();
+            if i < 0 || i as usize >= items.len() { __trap(&format!("index out of bounds: the len is {} but the index is {}", items.len(), i), line); }
+            items[i as usize].clone()
+        }
+        V::Str(s) => {
+            let i = __as_i64(idx, line);
+            let chars: Vec<char> = s.chars().collect();
+            if i < 0 || i as usize >= chars.len() { __trap("index out of bounds", line); }
+            V::Str(chars[i as usize].to_string())
+        }
+        V::Obj(o) => {
+            let i = __as_i64(idx, line);
+            let o = o.borrow();
+            if i < 0 || i as usize >= o.items.len() { __trap("variant index out of bounds", line); }
+            o.items[i as usize].clone()
+        }
+        _ => __trap("cannot index this value", line),
+    }
+}
+fn __set_idx(v: &V, idx: &V, val: V, line: i64) -> V {
+    match v {
+        V::Map(m) => {
+            let mut entries = m.borrow_mut();
+            match entries.iter_mut().find(|(k, _)| __eq(k, idx)) {
+                Some(slot) => slot.1 = val,
+                None => entries.push((idx.clone(), val)),
+            }
+            V::Null
+        }
+        V::Arr(a) => {
+            let i = __as_i64(idx, line);
+            let mut items = a.borrow_mut();
+            if i < 0 || i as usize >= items.len() { __trap("index out of bounds", line); }
+            items[i as usize] = val;
+            V::Null
+        }
+        V::Obj(o) => {
+            let i = __as_i64(idx, line);
+            let mut o = o.borrow_mut();
+            if i < 0 || i as usize >= o.items.len() { __trap("variant index out of bounds", line); }
+            o.items[i as usize] = val;
+            V::Null
+        }
+        _ => __trap("indexed assignment on a non-collection value", line),
+    }
+}
+fn __elem(v: &V, i: i64, line: i64) -> V {
+    match v {
+        V::Arr(a) => {
+            let items = a.borrow();
+            if i < 0 || i as usize >= items.len() { __trap("tuple index out of bounds", line); }
+            items[i as usize].clone()
+        }
+        V::Obj(o) => {
+            let o = o.borrow();
+            if !o.items.is_empty() {
+                if i < 0 || i as usize >= o.items.len() { __trap("tuple index out of bounds", line); }
+                return o.items[i as usize].clone();
+            }
+            let key = i.to_string();
+            match o.fields.iter().find(|(k, _)| *k == key) {
+                Some((_, val)) => val.clone(),
+                None => __trap("tuple index out of bounds", line),
+            }
+        }
+        _ => __trap("tuple index on a non-tuple value", line),
+    }
+}
+fn __set_elem(v: &V, i: i64, val: V, line: i64) -> V {
+    match v {
+        V::Arr(a) => {
+            let mut items = a.borrow_mut();
+            if i < 0 || i as usize >= items.len() { __trap("tuple index out of bounds", line); }
+            items[i as usize] = val;
+            V::Null
+        }
+        V::Obj(o) => {
+            let mut o = o.borrow_mut();
+            if !o.items.is_empty() {
+                if i < 0 || i as usize >= o.items.len() { __trap("tuple index out of bounds", line); }
+                o.items[i as usize] = val;
+                return V::Null;
+            }
+            let key = i.to_string();
+            match o.fields.iter_mut().find(|(k, _)| *k == key) {
+                Some(slot) => slot.1 = val,
+                None => o.fields.push((key, val)),
+            }
+            V::Null
+        }
+        _ => __trap("tuple assignment on a non-tuple value", line),
+    }
+}
+fn __get_field(v: &V, name: &str, line: i64) -> V {
+    if name == "old" || name == "new" || name == "now" { return v.clone(); }
+    match v {
+        V::Obj(o) => {
+            let o = o.borrow();
+            match o.fields.iter().find(|(k, _)| k == name) {
+                Some((_, val)) => val.clone(),
+                None => __trap(&format!("no field {} on {}", name, o.name), line),
+            }
+        }
+        _ => __trap(&format!("cannot access field {} on {}", name, __disp(v)), line),
+    }
+}
+fn __set_field(v: &V, name: &str, val: V, line: i64) -> V {
+    match v {
+        V::Obj(o) => {
+            let mut o = o.borrow_mut();
+            match o.fields.iter_mut().find(|(k, _)| k == name) {
+                Some(slot) => slot.1 = val,
+                None => o.fields.push((name.to_string(), val)),
+            }
+            V::Null
+        }
+        _ => __trap("field assignment on a non-object value", line),
+    }
+}
+
+fn __range(lo: i64, hi: i64, incl: bool, line: i64) -> V {
+    if hi == -1 { __trap("open-ended range cannot be materialized as a collection", line); }
+    let end = if incl { hi } else { hi - 1 };
+    if end - lo > 10000000 { __trap("range is too large to materialize", line); }
+    let mut out: Vec<V> = vec![];
+    let mut i = lo;
+    while i <= end { out.push(V::Int(i)); i += 1; }
+    __arrv(out)
+}
+fn __shallow_clone(v: &V) -> V {
+    match v {
+        V::Arr(a) => V::Arr(Rc::new(RefCell::new(a.borrow().clone()))),
+        V::Obj(o) => {
+            let o = o.borrow();
+            V::Obj(Rc::new(RefCell::new(Obj { name: o.name.clone(), variant: o.variant, fields: o.fields.clone(), items: o.items.clone() })))
+        }
+        V::Map(m) => V::Map(Rc::new(RefCell::new(m.borrow().clone()))),
+        _ => v.clone(),
+    }
+}
+fn __repeat(v: &V, n: i64, line: i64) -> V {
+    if n < 0 { __trap("repeat count must be non-negative", line); }
+    let mut out: Vec<V> = vec![];
+    for _ in 0..n { out.push(__shallow_clone(v)); }
+    __arrv(out)
+}
+fn __cast(v: &V, target: &str, line: i64) -> V {
+    let t = target.trim().trim_start_matches("&mut ").trim_start_matches('&');
+    let base = match t.find('<') { Some(p) => &t[..p], None => t };
+    match base {
+        "f32" | "f64" | "float" => {
+            let f = match v {
+                V::Int(i) => *i as f64,
+                V::Float(f) => *f,
+                V::Bool(b) => if *b { 1.0 } else { 0.0 },
+                V::Str(s) => match s.trim().parse::<f64>() { Ok(f) => f, Err(_) => __trap("cannot cast string to float", line) },
+                _ => __trap("cannot cast value to float", line),
+            };
+            V::Float(f)
+        }
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" | "int" => {
+            let bits: u32 = match base { "i8" | "u8" => 8, "i16" | "u16" => 16, "i32" | "u32" => 32, _ => 54 };
+            let signed = base.starts_with('i');
+            let n = __as_i64(v, line) as i128;
+            let modulus: i128 = 1i128 << bits;
+            let mut r = n.rem_euclid(modulus);
+            if signed && r >= (1i128 << (bits - 1)) { r -= modulus; }
+            V::Int(r as i64)
+        }
+        "str" | "String" | "string" => V::Str(__disp(v)),
+        "char" => match v {
+            V::Int(i) => if *i >= 0 && *i <= 0x10FFFF { match char::from_u32(*i as u32) { Some(c) => V::Str(c.to_string()), None => __trap("cannot cast to char", line) } } else { __trap("cannot cast to char", line) },
+            V::Str(s) => match s.chars().next() { Some(c) => V::Str(c.to_string()), None => __trap("cannot cast to char", line) },
+            _ => __trap("cannot cast to char", line),
+        },
+        "bool" => V::Bool(__truthy(v)),
+        _ => v.clone(),
+    }
+}
+fn __try_op(v: V, line: i64) -> Result<V, V> {
+    match &v {
+        V::Obj(o) if o.borrow().variant => {
+            let (nm, first) = { let o = o.borrow(); (o.name.clone(), o.items.get(0).cloned().unwrap_or(V::Null)) };
+            if nm == "Err" || nm == "None" { return Err(v); }
+            if nm == "Some" || nm == "Ok" { return Ok(first); }
+            __trap("? operator used on a value that is not Option/Result", line)
+        }
+        _ => __trap("? operator used on a value that is not Option/Result", line),
+    }
+}
+fn __await(v: &V, line: i64) -> V {
+    match v {
+        V::Obj(o) if o.borrow().name == "Future" => __get_field(v, "value", line),
+        _ => __trap("await on a non-future value", line),
+    }
+}
+fn __cap_cell_get(caps: &Vec<V>, i: usize) -> V {
+    match &caps[i] {
+        V::Cell(c) => c.borrow().clone(),
+        other => other.clone(),
+    }
+}
+fn __cap_cell_set(caps: &mut Vec<V>, i: usize, val: V) {
+    match &caps[i] {
+        V::Cell(c) => { *c.borrow_mut() = val; }
+        _ => { caps[i] = val; }
+    }
+}
+fn __map_get(m: &V, key: &V) -> Option<V> {
+    match m {
+        V::Map(entries) => entries.borrow().iter().find(|(k, _)| __eq(k, key)).map(|(_, v)| v.clone()),
+        _ => None,
+    }
+}
+fn __map_insert(m: &V, key: V, val: V) -> Option<V> {
+    match m {
+        V::Map(entries) => {
+            let mut entries = entries.borrow_mut();
+            match entries.iter_mut().find(|(k, _)| __eq(k, &key)) {
+                Some(slot) => { let prev = slot.1.clone(); slot.1 = val; Some(prev) }
+                None => { entries.push((key, val)); None }
+            }
+        }
+        _ => None,
+    }
+}
+fn __result_ok(v: V) -> V { __variant("Ok", vec![v]) }
+fn __result_err(msg: &str) -> V { __variant("Err", vec![V::Str(msg.to_string())]) }
+fn __opt_some(v: V) -> V { __variant("Some", vec![v]) }
+fn __opt_none() -> V { __variant("None", vec![]) }
+
+// ---------- JSON ----------
+struct JParser { chars: Vec<char>, pos: usize }
+impl JParser {
+    fn ws(&mut self) { while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() { self.pos += 1; } }
+    fn peek(&self) -> Option<char> { self.chars.get(self.pos).copied() }
+    fn expect(&mut self, c: char) -> Result<(), String> {
+        self.ws();
+        if self.peek() == Some(c) { self.pos += 1; Ok(()) } else { Err(format!("expected {}", c)) }
+    }
+    fn parse_value(&mut self) -> Result<V, String> {
+        self.ws();
+        match self.peek() {
+            Some('{') => {
+                self.pos += 1;
+                let m = __map_new();
+                self.ws();
+                if self.peek() == Some('}') { self.pos += 1; return Ok(__variant("Obj", vec![m])); }
+                loop {
+                    let k = match self.parse_value()? { V::Obj(o) if o.borrow().name == "Str" => { let o = o.borrow(); o.items[0].clone() }, _ => return Err("object key must be a string".to_string()) };
+                    self.expect(':')?;
+                    let val = self.parse_value()?;
+                    __map_insert(&m, k, val);
+                    self.ws();
+                    match self.peek() {
+                        Some(',') => { self.pos += 1; }
+                        Some('}') => { self.pos += 1; break; }
+                        _ => return Err("expected , or } in object".to_string()),
+                    }
+                }
+                Ok(__variant("Obj", vec![m]))
+            }
+            Some('[') => {
+                self.pos += 1;
+                let mut arr: Vec<V> = vec![];
+                self.ws();
+                if self.peek() == Some(']') { self.pos += 1; return Ok(__variant("Arr", vec![__arrv(arr)])); }
+                loop {
+                    arr.push(self.parse_value()?);
+                    self.ws();
+                    match self.peek() {
+                        Some(',') => { self.pos += 1; }
+                        Some(']') => { self.pos += 1; break; }
+                        _ => return Err("expected , or ] in array".to_string()),
+                    }
+                }
+                Ok(__variant("Arr", vec![__arrv(arr)]))
+            }
+            Some('"') => Ok(__variant("Str", vec![V::Str(self.parse_string()?)])),
+            Some('t') => { self.lit("true")?; Ok(__variant("Bool", vec![V::Bool(true)])) }
+            Some('f') => { self.lit("false")?; Ok(__variant("Bool", vec![V::Bool(false)])) }
+            Some('n') => { self.lit("null")?; Ok(__variant("Null", vec![])) }
+            Some(c) if c == '-' || c.is_ascii_digit() => {
+                let start = self.pos;
+                while self.pos < self.chars.len() && matches!(self.chars[self.pos], '-' | '+' | '.' | 'e' | 'E' | '0'..='9') { self.pos += 1; }
+                let text: String = self.chars[start..self.pos].iter().collect();
+                match text.parse::<f64>() { Ok(f) => Ok(__variant("Num", vec![V::Float(f)])), Err(_) => Err("invalid number".to_string()) }
+            }
+            _ => Err("unexpected character in JSON".to_string()),
+        }
+    }
+    fn lit(&mut self, word: &str) -> Result<(), String> {
+        for c in word.chars() {
+            if self.peek() != Some(c) { return Err("invalid literal".to_string()); }
+            self.pos += 1;
+        }
+        Ok(())
+    }
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some('"') { return Err("expected string".to_string()); }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            self.pos += 1;
+            match c {
+                '"' => return Ok(out),
+                '\\' => {
+                    let e = self.chars.get(self.pos).copied().ok_or("unterminated escape".to_string())?;
+                    self.pos += 1;
+                    match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'u' => {
+                            let mut code: u32 = 0;
+                            for _ in 0..4 {
+                                let h = self.chars.get(self.pos).copied().ok_or("bad \\u escape".to_string())?;
+                                self.pos += 1;
+                                code = code * 16 + h.to_digit(16).ok_or("bad \\u escape".to_string())?;
+                            }
+                            // surrogate pair join
+                            if (0xD800..0xDC00).contains(&code) {
+                                if self.chars.get(self.pos) == Some(&'\\') && self.chars.get(self.pos + 1) == Some(&'u') {
+                                    self.pos += 2;
+                                    let mut lo: u32 = 0;
+                                    for _ in 0..4 {
+                                        let h = self.chars.get(self.pos).copied().ok_or("bad \\u escape".to_string())?;
+                                        self.pos += 1;
+                                        lo = lo * 16 + h.to_digit(16).ok_or("bad \\u escape".to_string())?;
+                                    }
+                                    code = 0x10000 + ((code - 0xD800) << 10) + (lo.wrapping_sub(0xDC00));
+                                }
+                            }
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err("invalid escape".to_string()),
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        Err("unterminated string".to_string())
+    }
+}
+fn __json_parse(s: &str) -> V {
+    let mut p = JParser { chars: s.chars().collect(), pos: 0 };
+    match p.parse_value() {
+        Ok(v) => { p.ws(); if p.pos != p.chars.len() { __result_err("trailing characters after JSON value") } else { __result_ok(v) } }
+        Err(e) => __result_err(&e),
+    }
+}
+fn __json_escape(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn __json_num(f: f64) -> String {
+    if f == f.trunc() && f.abs() < 9007199254740992.0 { format!("{}", f as i64) } else { format!("{}", f) }
+}
+fn __json_stringify(v: &V) -> String {
+    match v {
+        V::Obj(o) if o.borrow().variant => {
+            let (nm, items, fields) = { let o = o.borrow(); (o.name.clone(), o.items.clone(), o.fields.clone()) };
+            match nm.as_str() {
+                "Null" => "null".to_string(),
+                "Bool" => format!("{}", matches!(items.get(0), Some(V::Bool(true)))),
+                "Num" => match items.get(0) { Some(x) => __json_num(__as_f64(x)), None => "null".to_string() },
+                "Str" => match items.get(0) { Some(V::Str(s)) => __json_escape(s), _ => "\"\"".to_string() },
+                "Arr" => match items.get(0) {
+                    Some(V::Arr(a)) => format!("[{}]", a.borrow().iter().map(__json_stringify).collect::<Vec<String>>().join(",")),
+                    _ => "[]".to_string(),
+                },
+                "Obj" => match items.get(0) {
+                    Some(V::Map(m)) => {
+                        let parts: Vec<String> = m.borrow().iter().map(|(k, val)| format!("{}:{}", __json_escape(&__disp(k)), __json_stringify(val))).collect();
+                        format!("{{{}}}", parts.join(","))
+                    }
+                    _ => "{}".to_string(),
+                },
+                _ => { let _ = fields; "null".to_string() }
+            }
+        }
+        V::Arr(a) => format!("[{}]", a.borrow().iter().map(__json_stringify).collect::<Vec<String>>().join(",")),
+        V::Map(m) => {
+            let parts: Vec<String> = m.borrow().iter().map(|(k, val)| format!("{}:{}", __json_escape(&__disp(k)), __json_stringify(val))).collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        V::Str(s) => __json_escape(s),
+        V::Int(i) => i.to_string(),
+        V::Float(f) => __json_num(*f),
+        V::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        _ => "null".to_string(),
+    }
+}
+
+// ---------- files / env / time ----------
+fn __read_file(p: &str) -> V {
+    match std::fs::read_to_string(p) { Ok(c) => __result_ok(V::Str(c)), Err(e) => __result_err(&e.to_string()) }
+}
+fn __write_file(p: &str, c: &str) -> V {
+    match std::fs::write(p, c) { Ok(_) => __result_ok(V::Null), Err(e) => __result_err(&e.to_string()) }
+}
+fn __path_exists(p: &str) -> V { V::Bool(std::path::Path::new(p).exists()) }
+fn __is_dir(p: &str) -> V { V::Bool(std::path::Path::new(p).is_dir()) }
+fn __list_dir(p: &str) -> V {
+    match std::fs::read_dir(p) {
+        Ok(rd) => {
+            let mut names: Vec<V> = vec![];
+            for e in rd { if let Ok(e) = e { names.push(V::Str(e.file_name().to_string_lossy().to_string())); } }
+            __result_ok(__arrv(names))
+        }
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __mkdir(p: &str) -> V {
+    match std::fs::create_dir_all(p) { Ok(_) => __result_ok(V::Null), Err(e) => __result_err(&e.to_string()) }
+}
+fn __remove_file(p: &str) -> V {
+    match std::fs::remove_file(p) { Ok(_) => __result_ok(V::Null), Err(e) => __result_err(&e.to_string()) }
+}
+fn __path_join(a: &str, b: &str) -> V {
+    if a.is_empty() { return V::Str(b.to_string()); }
+    if b.is_empty() { return V::Str(a.to_string()); }
+    V::Str(format!("{}/{}", a.trim_end_matches(['/', '\\']), b.trim_start_matches(['/', '\\'])))
+}
+fn __path_name(p: &str) -> V {
+    let t = p.trim_end_matches(['/', '\\']);
+    let idx = t.rfind(|c| c == '/' || c == '\\');
+    V::Str(match idx { Some(i) => t[i + 1..].to_string(), None => t.to_string() })
+}
+fn __path_ext(p: &str) -> V {
+    let base = p.rsplit(['/', '\\']).next().unwrap_or(p);
+    match base.rfind('.') { Some(i) if i > 0 => V::Str(base[i + 1..].to_string()), _ => V::Str(String::new()) }
+}
+fn __env(n: &str) -> V { V::Str(std::env::var(n).unwrap_or_default()) }
+fn __env_or(n: &str, d: &str) -> V { V::Str(std::env::var(n).unwrap_or_else(|_| d.to_string())) }
+fn __set_env(n: &str, v: &str) -> V { std::env::set_var(n, v); V::Null }
+fn __time_ms() -> V {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    V::Int(ms)
+}
+fn __now_iso() -> V {
+    let ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) { Ok(d) => d.as_millis() as i64, Err(_) => 0 };
+    let days = ms.div_euclid(86400000);
+    let rem = ms.rem_euclid(86400000);
+    let (hour, rem) = ((rem / 3600000) as i64, rem % 3600000);
+    let (min, rem) = ((rem / 60000) as i64, rem % 60000);
+    let sec = (rem / 1000) as i64;
+    // Howard Hinnant civil_from_days
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    V::Str(format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", year, m, d, hour, min, sec, rem % 1000))
+}
+fn __sleep_ms(ms: i64) {
+    if ms > 0 { std::thread::sleep(std::time::Duration::from_millis(ms as u64)); }
+}
+fn __sleep_async(ms: i64) -> V { __sleep_ms(ms); __future(V::Int(0)) }
+
+// ---------- base64 + SHA-256 + HMAC/PBKDF2 ----------
+fn __b64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+fn __b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = vec![];
+    for c in s.chars() {
+        if c == '=' { break; }
+        let v = match c {
+            'A'..='Z' => c as u8 - b'A',
+            'a'..='z' => c as u8 - b'a' + 26,
+            '0'..='9' => c as u8 - b'0' + 52,
+            '+' => 62,
+            '/' => 63,
+            '\n' | '\r' | ' ' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out: Vec<u8> = vec![];
+    for chunk in vals.chunks(4) {
+        if chunk.len() >= 2 { out.push((chunk[0] << 2) | (chunk[1] >> 4)); }
+        if chunk.len() >= 3 { out.push(((chunk[1] & 15) << 4) | (chunk[2] >> 2)); }
+        if chunk.len() >= 4 { out.push(((chunk[2] & 3) << 6) | chunk[3]); }
+    }
+    Some(out)
+}
+const SHA256_K: [u32; 64] = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+];
+fn __sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let bitlen = (data.len() as u64).wrapping_mul(8);
+    let mut msg: Vec<u8> = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w: [u32; 64] = [0; 64];
+        for i in 0..16 { w[i] = u32::from_be_bytes([block[i*4], block[i*4+1], block[i*4+2], block[i*4+3]]); }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        h[0]=h[0].wrapping_add(a); h[1]=h[1].wrapping_add(b); h[2]=h[2].wrapping_add(c); h[3]=h[3].wrapping_add(d);
+        h[4]=h[4].wrapping_add(e); h[5]=h[5].wrapping_add(f); h[6]=h[6].wrapping_add(g); h[7]=h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+fn __hex(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for b in bytes { s.push_str(&format!("{:02x}", b)); }
+    s
+}
+fn __sha256_hex(s: &str) -> V { V::Str(__hex(&__sha256(s.as_bytes()))) }
+fn __hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 { key_block[..32].copy_from_slice(&__sha256(key)); }
+    else { key_block[..key.len()].copy_from_slice(key); }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 { ipad[i] = key_block[i] ^ 0x36; opad[i] = key_block[i] ^ 0x5c; }
+    let mut inner: Vec<u8> = ipad.to_vec();
+    inner.extend_from_slice(msg);
+    let ih = __sha256(&inner);
+    let mut outer: Vec<u8> = opad.to_vec();
+    outer.extend_from_slice(&ih);
+    __sha256(&outer)
+}
+fn __hmac_sha256_hex(key: &str, msg: &str) -> V { V::Str(__hex(&__hmac_sha256(key.as_bytes(), msg.as_bytes()))) }
+fn __pbkdf2(pw: &[u8], salt: &[u8], iter: u32) -> [u8; 32] {
+    let mut msg: Vec<u8> = salt.to_vec();
+    msg.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = __hmac_sha256(pw, &msg);
+    let mut out = u;
+    for _ in 1..iter {
+        u = __hmac_sha256(pw, &u);
+        for i in 0..32 { out[i] ^= u[i]; }
+    }
+    out
+}
+fn __pbkdf2_hex(pw: &str, salt: &str, iter: i64) -> V {
+    let it = if iter < 1 { 1 } else { iter as u32 };
+    V::Str(__hex(&__pbkdf2(pw.as_bytes(), salt.as_bytes(), it)))
+}
+fn __secure_compare(a: &str, b: &str) -> V {
+    let x = a.as_bytes(); let y = b.as_bytes();
+    if x.len() != y.len() { return V::Bool(false); }
+    let mut diff: u8 = 0;
+    for i in 0..x.len() { diff |= x[i] ^ y[i]; }
+    V::Bool(diff == 0)
+}
+#[cfg(windows)]
+fn __random_bytes(n: usize) -> Vec<u8> {
+    #[link(name = "bcrypt")]
+    extern "C" { fn BCryptGenRandom(alg: *mut u8, buf: *mut u8, len: u32, flags: u32) -> i32; }
+    let mut buf = vec![0u8; n];
+    let rc = unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), n as u32, 2) };
+    if rc != 0 { __trap("secure random generation failed", 0); }
+    buf
+}
+#[cfg(unix)]
+fn __random_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    match std::fs::File::open("/dev/urandom") {
+        Ok(mut f) => { use std::io::Read as _; let _ = f.read_exact(&mut buf); }
+        Err(_) => __trap("secure random generation failed", 0),
+    }
+    buf
+}
+#[cfg(not(any(windows, unix)))]
+fn __random_bytes(n: usize) -> Vec<u8> { vec![0u8; n] }
+fn __crypto_random_hex(n: i64) -> V { V::Str(__hex(&__random_bytes(if n < 0 { 0 } else { n as usize }))) }
+fn __keygen_hex() -> V { V::Str(__hex(&__random_bytes(32))) }
+fn __password_hash(pw: &str) -> V {
+    let salt = __random_bytes(16);
+    let iter: u32 = 210000;
+    let h = __pbkdf2(pw.as_bytes(), &salt, iter);
+    let mut stored = "pbkdf2$".to_string() + &iter.to_string();
+    stored.push('$');
+    stored.push_str(&__b64_encode(&salt));
+    stored.push('$');
+    stored.push_str(&__b64_encode(&h));
+    V::Str(stored)
+}
+fn __password_verify(pw: &str, stored: &str) -> V {
+    let parts: Vec<&str> = stored.split('$').collect();
+    if parts.len() != 4 || parts[0] != "pbkdf2" { return V::Bool(false); }
+    let iter: u32 = match parts[1].parse() { Ok(n) => n, Err(_) => return V::Bool(false) };
+    if iter == 0 { return V::Bool(false); }
+    let salt = match __b64_decode(parts[2]) { Some(b) => b, None => return V::Bool(false) };
+    let expected = match __b64_decode(parts[3]) { Some(b) => b, None => return V::Bool(false) };
+    if expected.is_empty() { return V::Bool(false); }
+    let actual_full = __pbkdf2(pw.as_bytes(), &salt, iter);
+    let actual = &actual_full[..expected.len().min(32)];
+    if actual.len() != expected.len() { return V::Bool(false); }
+    let mut diff: u8 = 0;
+    for i in 0..actual.len() { diff |= actual[i] ^ expected[i]; }
+    V::Bool(diff == 0)
+}
+fn __denied(kind: &str) -> bool {
+    std::env::var(format!("HATTELE_DENY_{}", kind)).map(|v| v == "1").unwrap_or(false)
+}
+fn __unhex(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 { return None; }
+    let mut out: Vec<u8> = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+fn __lamport_priv(seed: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = vec![];
+    for i in 0..512u32 {
+        let mut data: Vec<u8> = seed.to_vec();
+        data.extend_from_slice(&i.to_be_bytes());
+        out.extend_from_slice(&__sha256(&data));
+    }
+    out
+}
+fn __pq_keygen(seed_hex: &str) -> V {
+    match __unhex(seed_hex) {
+        Some(seed) if seed.len() == 32 => __result_ok(V::Str(__b64_encode(&__lamport_priv(&seed)))),
+        _ => __result_err("pq_keygen seed must be 32 bytes (64 hex chars) - use keygen_hex()"),
+    }
+}
+fn __pq_public(priv_b64: &str) -> V {
+    let privb = match __b64_decode(priv_b64) { Some(b) => b, None => return __result_err("invalid Lamport private key") };
+    if privb.len() != 512 * 32 { return __result_err("invalid Lamport private key length"); }
+    let mut pubs: Vec<u8> = vec![];
+    for i in 0..512 { pubs.extend_from_slice(&__sha256(&privb[i * 32..(i + 1) * 32])); }
+    __result_ok(V::Str(__b64_encode(&pubs)))
+}
+fn __pq_sign(priv_b64: &str, msg: &str) -> V {
+    let privb = match __b64_decode(priv_b64) { Some(b) => b, None => return __result_err("invalid Lamport private key") };
+    if privb.len() != 512 * 32 { return __result_err("invalid Lamport private key length"); }
+    let digest = __sha256(msg.as_bytes());
+    let mut parts: Vec<u8> = vec![];
+    for i in 0..256 {
+        let bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
+        let idx = (i * 2 + bit as usize) * 32;
+        parts.extend_from_slice(&privb[idx..idx + 32]);
+    }
+    __result_ok(V::Str(__b64_encode(&parts)))
+}
+fn __pq_verify(pub_b64: &str, msg: &str, sig_b64: &str) -> V {
+    let (pubb, sig) = match (__b64_decode(pub_b64), __b64_decode(sig_b64)) {
+        (Some(p), Some(s)) => (p, s),
+        _ => return V::Bool(false),
+    };
+    if pubb.len() != 512 * 32 || sig.len() != 256 * 32 { return V::Bool(false); }
+    let digest = __sha256(msg.as_bytes());
+    for i in 0..256 {
+        let bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
+        let hashed = __sha256(&sig[i * 32..(i + 1) * 32]);
+        let idx = (i * 2 + bit as usize) * 32;
+        let mut diff: u8 = 0;
+        for j in 0..32 { diff |= hashed[j] ^ pubb[idx + j]; }
+        if diff != 0 { return V::Bool(false); }
+    }
+    V::Bool(true)
+}
+fn __aes_unavailable() -> V { __result_err("aes_gcm unavailable in AOT backend - use --native (JS) backend") }
+fn __unavailable(name: &str) -> ! { __trap(&format!("{} unavailable in AOT backend - use the --native (JS) backend", name), 0) }
+fn __http_get(url: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    match std::process::Command::new("curl").args(["-sS", "-m", "15", url]).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            if out.status.success() { __result_ok(V::Str(stdout)) }
+            else if !stdout.is_empty() { __result_err(&stdout) }
+            else { __result_err(&String::from_utf8_lossy(&out.stderr)) }
+        }
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __http_post(url: &str, body: &str, content_type: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let ct = format!("content-type: {}", content_type);
+    match std::process::Command::new("curl").args(["-sS", "-m", "15", "-X", "POST", "-H", &ct, "--data-binary", body, url]).output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            if out.status.success() { __result_ok(V::Str(stdout)) }
+            else if !stdout.is_empty() { __result_err(&stdout) }
+            else { __result_err(&String::from_utf8_lossy(&out.stderr)) }
+        }
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __run_command(cmd: &str) -> V {
+    if __denied("EXEC") { return __result_err("capability denied: process execution blocked"); }
+    let out = if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", cmd]).output()
+    } else {
+        std::process::Command::new("sh").args(["-c", cmd]).output()
+    };
+    match out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+            if o.status.success() { __result_ok(V::Str(stdout)) }
+            else if !stdout.is_empty() { __result_err(&stdout) }
+            else { __result_err(&String::from_utf8_lossy(&o.stderr)) }
+        }
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __serve(port: i64, handler: V) -> V {
+    if __denied("NET") { __trap("capability denied: network access blocked", 0); }
+    let listener = match std::net::TcpListener::bind(("0.0.0.0", port as u16)) {
+        Ok(l) => l,
+        Err(e) => __trap(&format!("cannot bind port {}: {}", port, e), 0),
+    };
+    __out_write(&format!("hattele listening on port {}\n", port));
+    for conn in listener.incoming() {
+        let mut stream = match conn { Ok(s) => s, Err(_) => continue };
+        let mut reader = match stream.try_clone() { Ok(s) => BufReader::new(s), Err(_) => continue };
+        let mut first = String::new();
+        if reader.read_line(&mut first).is_err() || first.is_empty() { continue; }
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("/").to_string();
+        let (path, query) = match target.find('?') {
+            Some(q) => (target[..q].to_string(), target[q + 1..].to_string()),
+            None => (target.clone(), String::new()),
+        };
+        let mut headers_map = __map_new();
+        let mut content_len: usize = 0;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let t = line.trim_end();
+                    if t.is_empty() { break; }
+                    if let Some(colon) = t.find(':') {
+                        let k = t[..colon].trim().to_lowercase();
+                        let v = t[colon + 1..].trim().to_string();
+                        if k == "content-length" { content_len = v.parse::<usize>().unwrap_or(0); }
+                        __map_insert(&headers_map, V::Str(k), V::Str(v));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let mut body_bytes = vec![0u8; content_len];
+        if content_len > 0 { let _ = reader.read_exact(&mut body_bytes); }
+        let body = String::from_utf8_lossy(&body_bytes).to_string();
+        let req = __objv("Request", vec![
+            ("method".to_string(), V::Str(method)),
+            ("path".to_string(), V::Str(path)),
+            ("query".to_string(), V::Str(query)),
+            ("body".to_string(), V::Str(body)),
+            ("headers".to_string(), headers_map),
+        ]);
+        let resp = __call_value(&handler, vec![req]);
+        let (status, resp_body, ctype, extra_headers) = __response_parts(&resp);
+        let reason = match status { 200 => "OK", 201 => "Created", 204 => "No Content", 400 => "Bad Request", 404 => "Not Found", 500 => "Internal Server Error", _ => "" };
+        let mut head = format!("HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n", status, reason, ctype, resp_body.as_bytes().len());
+        for (k, v) in extra_headers { head.push_str(&format!("{}: {}\r\n", k, v)); }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(resp_body.as_bytes());
+        let _ = stream.flush();
+    }
+    V::Null
+}
+fn __response_parts(resp: &V) -> (i64, String, String, Vec<(String, String)>) {
+    if let V::Obj(o) = resp {
+        let (nm, is_variant) = { let o = o.borrow(); (o.name.clone(), o.variant) };
+        if nm == "Response" && !is_variant {
+            let status = match __get_field(resp, "status", 0) { V::Int(i) => i, _ => 200 };
+            let body = match __get_field(resp, "body", 0) { V::Str(s) => s, other => __disp(&other) };
+            let ctype = match __get_field(resp, "contentType", 0) { V::Str(s) => s, _ => "text/plain; charset=utf-8".to_string() };
+            let mut hdrs: Vec<(String, String)> = vec![];
+            if let Ok(hv) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __get_field(resp, "headers", 0))) {
+                if let V::Map(m) = &hv {
+                    for (k, v) in m.borrow().iter() { hdrs.push((__disp(k), __disp(v))); }
+                }
+            }
+            return (status, body, ctype, hdrs);
+        }
+        if is_variant {
+            return (200, __json_stringify(resp), "application/json".to_string(), vec![]);
+        }
+    }
+    match resp {
+        V::Str(s) => (200, s.clone(), "text/plain; charset=utf-8".to_string(), vec![]),
+        _ => (200, __disp(resp), "text/plain; charset=utf-8".to_string(), vec![]),
+    }
+}
+fn __cmp_val(a: &V, b: &V) -> i64 {
+    if __is_num(a) && __is_num(b) {
+        if matches!(a, V::Float(_)) || matches!(b, V::Float(_)) {
+            let x = __as_f64(a); let y = __as_f64(b);
+            return if x < y { -1 } else if x > y { 1 } else { 0 };
+        }
+        let x = __as_i64(a, 0); let y = __as_i64(b, 0);
+        return if x < y { -1 } else if x > y { 1 } else { 0 };
+    }
+    if let (V::Str(x), V::Str(y)) = (a, b) {
+        return if x < y { -1 } else if x > y { 1 } else { 0 };
+    }
+    let xs = __disp(a); let ys = __disp(b);
+    if xs < ys { -1 } else if xs > ys { 1 } else { 0 }
+}
+fn __cmp_from_call(v: &V) -> i64 {
+    match v {
+        V::Int(i) => *i,
+        V::Float(f) => if *f < 0.0 { -1 } else if *f > 0.0 { 1 } else { 0 },
+        V::Bool(b) => if *b { -1 } else { 1 },
+        _ => __cmp_val(v, &__intv(0)),
+    }
+}
+fn __arr_snapshot(v: &V, line: i64) -> Vec<V> {
+    match v {
+        V::Arr(a) => a.borrow().clone(),
+        V::Str(s) => s.chars().map(|c| V::Str(c.to_string())).collect(),
+        _ => __trap("expected a collection", line),
+    }
+}
+fn __map_method(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
+    match name {
+        "len" => V::Int(__len(recv, line)),
+        "is_empty" => V::Bool(__len(recv, line) == 0),
+        "insert" => match __map_insert(recv, args.get(0).cloned().unwrap_or(V::Null), args.get(1).cloned().unwrap_or(V::Null)) {
+            Some(prev) => __opt_some(prev),
+            None => __opt_none(),
+        },
+        "get" => match __map_get(recv, &args.get(0).cloned().unwrap_or(V::Null)) {
+            Some(v) => __opt_some(v),
+            None => __opt_none(),
+        },
+        "remove" => {
+            let key = args.get(0).cloned().unwrap_or(V::Null);
+            match recv {
+                V::Map(m) => {
+                    let mut entries = m.borrow_mut();
+                    match entries.iter().position(|(k, _)| __eq(k, &key)) {
+                        Some(pos) => { let (_, v) = entries.remove(pos); __opt_some(v) }
+                        None => __opt_none(),
+                    }
+                }
+                _ => __trap("remove on a non-Map value", line),
+            }
+        }
+        "contains_key" => V::Bool(__map_get(recv, &args.get(0).cloned().unwrap_or(V::Null)).is_some()),
+        "keys" => match recv { V::Map(m) => __arrv(m.borrow().iter().map(|(k, _)| k.clone()).collect()), _ => __trap("keys on a non-Map value", line) },
+        "values" => match recv { V::Map(m) => __arrv(m.borrow().iter().map(|(_, v)| v.clone()).collect()), _ => __trap("values on a non-Map value", line) },
+        "clear" => { if let V::Map(m) = recv { m.borrow_mut().clear(); } V::Null }
+        "clone" => match recv { V::Map(m) => V::Map(Rc::new(RefCell::new(m.borrow().clone()))), _ => recv.clone() },
+        _ => __trap(&format!("no method named {} found for Map", name), line),
+    }
+}
+fn __variant_name(v: &V) -> String {
+    match v { V::Obj(o) if o.borrow().variant => o.borrow().name.clone(), _ => String::new() }
+}
+fn __variant_arg0(v: &V) -> V {
+    match v { V::Obj(o) => o.borrow().items.get(0).cloned().unwrap_or(V::Null), _ => V::Null }
+}
+fn __as_str(v: &V) -> String {
+    match v { V::Str(s) => s.clone(), _ => __disp(v) }
+}
+fn __to_str_v(v: &V) -> V { V::Str(__disp(v)) }
+fn __abs_val(v: &V, line: i64) -> V {
+    match v {
+        V::Int(i) => V::Int(i.wrapping_abs()),
+        V::Float(f) => V::Float(f.abs()),
+        _ => __trap("abs() expects a number", line),
+    }
+}
+fn __minmax(args: Vec<V>, is_min: bool, line: i64) -> V {
+    if args.is_empty() { __trap("min/max requires at least one argument", line); }
+    let mut best = args[0].clone();
+    for x in args.into_iter().skip(1) {
+        let c = __cmp_val(&x, &best);
+        if (is_min && c < 0) || (!is_min && c > 0) { best = x; }
+    }
+    best
+}
+fn __sqrt_val(v: &V, line: i64) -> V {
+    match v { V::Int(i) => V::Float((*i as f64).sqrt()), V::Float(f) => V::Float(f.sqrt()), _ => __trap("sqrt() expects a number", line) }
+}
+fn __pow_val(a: &V, b: &V, line: i64) -> V {
+    match (a, b) {
+        (V::Int(x), V::Int(y)) if *y >= 0 && *y <= u32::MAX as i64 => V::Int(x.wrapping_pow(*y as u32)),
+        _ => V::Float(__as_f64(a).powf(__as_f64(b))),
+    }
+}
+fn __input() -> V {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static STATE: OnceLock<Mutex<(Vec<String>, usize)>> = OnceLock::new();
+    let state = STATE.get_or_init(|| {
+        let mut buf = String::new();
+        let _ = std::io::stdin().lock().read_to_string(&mut buf);
+        let mut lines: Vec<String> = buf.lines().map(|s| s.to_string()).collect();
+        if buf.ends_with('\n') { /* lines() already drops trailing empty */ }
+        let _ = &mut lines;
+        Mutex::new((lines, 0))
+    });
+    let mut guard = state.lock().unwrap();
+    if guard.1 < guard.0.len() { let v = guard.0[guard.1].clone(); guard.1 += 1; V::Str(v) } else { V::Str(String::new()) }
+}
+fn __args_v() -> V {
+    V::Arr(Rc::new(RefCell::new(std::env::args().skip(1).map(V::Str).collect())))
+}
+fn __exit_at(v: &V, line: i64) -> V {
+    let _ = line;
+    std::process::exit(__as_i64(v, line) as i32);
+}
+fn __assert(cond: bool, msg: &str, line: i64) -> V {
+    if cond { V::Null } else { __trap(&format!("assertion failed: {}", msg), line) }
+}
+fn __assert_eq(a: &V, b: &V, msg: &str, line: i64) -> V {
+    if __eq(a, b) { V::Null } else { __trap(&format!("assertion failed: {} ({} != {})", msg, __disp(a), __disp(b)), line) }
+}
+fn __assert_ne(a: &V, b: &V, msg: &str, line: i64) -> V {
+    if !__eq(a, b) { V::Null } else { __trap(&format!("assertion failed: {}", msg), line) }
+}
+fn __dbg_value(v: V) -> V {
+    __err_write(&format!("{}\n", __disp(&v)));
+    v
+}
+fn __push(v: &V, x: V, line: i64) -> V {
+    match v {
+        V::Arr(a) => { a.borrow_mut().push(x); V::Null }
+        _ => __trap("push on a non-Vec value", line),
+    }
+}
+fn __pop_v(v: &V, line: i64) -> V {
+    match v {
+        V::Arr(a) => match a.borrow_mut().pop() { Some(x) => __opt_some(x), None => __opt_none() },
+        _ => __trap("pop on a non-Vec value", line),
+    }
+}
+fn __respond(status: i64, body: &str) -> V {
+    __objv("Response", vec![
+        ("status".to_string(), V::Int(status)),
+        ("body".to_string(), V::Str(body.to_string())),
+        ("contentType".to_string(), V::Str("text/plain; charset=utf-8".to_string())),
+        ("headers".to_string(), __map_new()),
+    ])
+}
+fn __html_response(body: &str) -> V {
+    __objv("Response", vec![
+        ("status".to_string(), V::Int(200)),
+        ("body".to_string(), V::Str(body.to_string())),
+        ("contentType".to_string(), V::Str("text/html; charset=utf-8".to_string())),
+        ("headers".to_string(), __map_new()),
+    ])
+}
+fn __json_response(v: &V) -> V {
+    __objv("Response", vec![
+        ("status".to_string(), V::Int(200)),
+        ("body".to_string(), V::Str(__json_stringify(v))),
+        ("contentType".to_string(), V::Str("application/json".to_string())),
+        ("headers".to_string(), __map_new()),
+    ])
+}
+fn __content_type_for(p: &str) -> &'static str {
+    let ext = match p.rfind('.') { Some(i) => &p[i + 1..], None => "" };
+    match ext.to_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "txt" => "text/plain; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+fn __file_response(p: &str) -> V {
+    if __denied("FS") {
+        return __objv("Response", vec![
+            ("status".to_string(), V::Int(403)),
+            ("body".to_string(), V::Str("capability denied: filesystem access blocked".to_string())),
+            ("contentType".to_string(), V::Str("text/plain; charset=utf-8".to_string())),
+            ("headers".to_string(), __map_new()),
+        ]);
+    }
+    match std::fs::read_to_string(p) {
+        Ok(body) => __objv("Response", vec![
+            ("status".to_string(), V::Int(200)),
+            ("body".to_string(), V::Str(body)),
+            ("contentType".to_string(), V::Str(__content_type_for(p).to_string())),
+            ("headers".to_string(), __map_new()),
+        ]),
+        Err(_) => __objv("Response", vec![
+            ("status".to_string(), V::Int(404)),
+            ("body".to_string(), V::Str(format!("not found: {}", p))),
+            ("contentType".to_string(), V::Str("text/plain; charset=utf-8".to_string())),
+            ("headers".to_string(), __map_new()),
+        ]),
+    }
+}
+fn __with_header(resp: &V, key: &str, val: &str) -> V {
+    let base = match resp {
+        V::Obj(o) if o.borrow().name == "Response" => resp.clone(),
+        _ => __respond(200, &__disp(resp)),
+    };
+    if let V::Obj(o) = &base {
+        let mut fields = o.borrow().fields.clone();
+        let mut found = false;
+        for slot in fields.iter_mut() {
+            if slot.0 == "headers" {
+                __map_insert(&slot.1, V::Str(key.to_string()), V::Str(val.to_string()));
+                found = true;
+            }
+        }
+        if !found { fields.push(("headers".to_string(), __map_new())); }
+        return __objv("Response", fields);
+    }
+    base
+}
+fn __with_cors(resp: &V) -> V {
+    let r1 = __with_header(resp, "access-control-allow-origin", "*");
+    let r2 = __with_header(&r1, "access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    __with_header(&r2, "access-control-allow-headers", "Content-Type, Authorization")
+}
+fn __static_response(dir: &str, path: &str) -> V {
+    if __denied("FS") {
+        return __objv("Response", vec![
+            ("status".to_string(), V::Int(403)),
+            ("body".to_string(), V::Str("capability denied: filesystem access blocked".to_string())),
+            ("contentType".to_string(), V::Str("text/plain; charset=utf-8".to_string())),
+            ("headers".to_string(), __map_new()),
+        ]);
+    }
+    let clean: Vec<&str> = path.split(['/', '\\']).filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..").collect();
+    let joined = clean.join("/");
+    let candidate = if joined.is_empty() { format!("{}/index.html", dir) } else { format!("{}/{}", dir.trim_end_matches(['/', '\\']), joined) };
+    if std::path::Path::new(&candidate).is_file() {
+        if let Ok(body) = std::fs::read_to_string(&candidate) {
+            return __objv("Response", vec![
+                ("status".to_string(), V::Int(200)),
+                ("body".to_string(), V::Str(body)),
+                ("contentType".to_string(), V::Str(__content_type_for(&candidate).to_string())),
+                ("headers".to_string(), __map_new()),
+            ]);
+        }
+    }
+    let index_path = format!("{}/index.html", dir.trim_end_matches(['/', '\\']));
+    match std::fs::read_to_string(&index_path) {
+        Ok(body) => __objv("Response", vec![
+            ("status".to_string(), V::Int(200)),
+            ("body".to_string(), V::Str(body)),
+            ("contentType".to_string(), V::Str("text/html; charset=utf-8".to_string())),
+            ("headers".to_string(), __map_new()),
+        ]),
+        Err(_) => __objv("Response", vec![
+            ("status".to_string(), V::Int(404)),
+            ("body".to_string(), V::Str(format!("not found: {}", path))),
+            ("contentType".to_string(), V::Str("text/plain; charset=utf-8".to_string())),
+            ("headers".to_string(), __map_new()),
+        ]),
+    }
+}
+fn __b64_encode_str(v: &V) -> V { V::Str(__b64_encode(__as_str(v).as_bytes())) }
+fn __http_get_async(url: &str) -> V { __future(__http_get(url)) }
+fn __http_post_async(url: &str, body: &str, ct: &str) -> V { __future(__http_post(url, body, ct)) }
+fn __rand_i64(n: i64, line: i64) -> V {
+    if n <= 0 { __trap("random_i64() expects a positive integer bound", line); }
+    let b = __random_bytes(8);
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&b);
+    let v = u64::from_le_bytes(buf);
+    V::Int((v % (n as u64)) as i64)
+}
+#[inline]
+fn __div_int(a: &V, b: &V, line: i64) -> V {
+    let y = __as_i64(b, line);
+    if y == 0 { __trap("division by zero", line); }
+    V::Int(__as_i64(a, line).wrapping_div(y))
+}
+#[inline]
+fn __mod_int(a: &V, b: &V, line: i64) -> V {
+    let y = __as_i64(b, line);
+    if y == 0 { __trap("remainder by zero", line); }
+    V::Int(__as_i64(a, line).wrapping_rem(y))
+}
+fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
+    if let Some(v) = __dispatch_method(recv, name, args.clone()) { return v; }
+    if matches!(recv, V::Map(_)) { return __map_method(recv, name, args, line); }
+    let arg = |i: usize| args.get(i).cloned().unwrap_or(V::Null);
+    if name == "map" {
+        let vn = __variant_name(recv);
+        if vn == "Some" || vn == "Ok" { return __variant(&vn, vec![__call_value(&arg(0), vec![__variant_arg0(recv)])]); }
+        if vn == "None" || vn == "Err" { return recv.clone(); }
+    }
+    match name {
+        "len" | "count" => V::Int(__len(recv, line)),
+        "is_empty" => V::Bool(__len(recv, line) == 0),
+        "push" => {
+            match recv {
+                V::Arr(a) => { a.borrow_mut().push(arg(0)); V::Null }
+                _ => __trap("push on a non-Vec value", line),
+            }
+        }
+        "pop" => match recv {
+            V::Arr(a) => match a.borrow_mut().pop() { Some(v) => __opt_some(v), None => __opt_none() },
+            _ => __trap("pop on a non-Vec value", line),
+        },
+        "insert" => match recv {
+            V::Arr(a) => {
+                let i = __as_i64(&arg(0), line);
+                let mut items = a.borrow_mut();
+                if i < 0 || i as usize > items.len() { __trap("insert index out of bounds", line); }
+                items.insert(i as usize, arg(1));
+                V::Null
+            }
+            _ => __trap("insert on a non-Vec value", line),
+        },
+        "get" => {
+            let i = __as_i64(&arg(0), line);
+            match recv {
+                V::Arr(a) => { let items = a.borrow(); if i >= 0 && (i as usize) < items.len() { __opt_some(items[i as usize].clone()) } else { __opt_none() } }
+                V::Str(s) => { let chars: Vec<char> = s.chars().collect(); if i >= 0 && (i as usize) < chars.len() { __opt_some(V::Str(chars[i as usize].to_string())) } else { __opt_none() } }
+                _ => __opt_none(),
+            }
+        }
+        "first" => match recv { V::Arr(a) => match a.borrow().get(0).cloned() { Some(v) => __opt_some(v), None => __opt_none() }, _ => __opt_none() },
+        "last" => match recv { V::Arr(a) => match a.borrow().last().cloned() { Some(v) => __opt_some(v), None => __opt_none() }, _ => __opt_none() },
+        "iter" | "into_iter" | "cloned" | "copied" | "collect" | "to_vec" | "as_slice" => match recv {
+            V::Arr(a) => __arrv(a.borrow().clone()),
+            _ => recv.clone(),
+        },
+        "chars" => match recv { V::Str(s) => __arrv(s.chars().map(|c| V::Str(c.to_string())).collect()), _ => __trap("chars() on a non-string", line) },
+        "split" => match recv {
+            V::Str(s) => {
+                let sep = __disp(&arg(0));
+                if sep.is_empty() { __arrv(s.chars().map(|c| V::Str(c.to_string())).collect()) }
+                else { __arrv(s.split(&sep).map(|p| V::Str(p.to_string())).collect()) }
+            }
+            _ => __trap("split on a non-string", line),
+        },
+        "split_whitespace" => match recv { V::Str(s) => __arrv(s.split_whitespace().map(|p| V::Str(p.to_string())).collect()), _ => __trap("split_whitespace on a non-string", line) },
+        "lines" => match recv { V::Str(s) => __arrv(s.lines().map(|p| V::Str(p.to_string())).collect()), _ => __trap("lines on a non-string", line) },
+        "trim" => match recv { V::Str(s) => V::Str(s.trim().to_string()), _ => V::Str(__disp(recv).trim().to_string()) },
+        "trim_start" => match recv { V::Str(s) => V::Str(s.trim_start().to_string()), _ => V::Str(__disp(recv).trim_start().to_string()) },
+        "trim_end" => match recv { V::Str(s) => V::Str(s.trim_end().to_string()), _ => V::Str(__disp(recv).trim_end().to_string()) },
+        "to_lowercase" => match recv { V::Str(s) => V::Str(s.to_lowercase()), _ => V::Str(__disp(recv).to_lowercase()) },
+        "to_uppercase" => match recv { V::Str(s) => V::Str(s.to_uppercase()), _ => V::Str(__disp(recv).to_uppercase()) },
+        "contains" => match recv {
+            V::Arr(a) => V::Bool(a.borrow().iter().any(|x| __eq(x, &arg(0)))),
+            V::Str(s) => V::Bool(s.contains(&__disp(&arg(0)))),
+            _ => V::Bool(false),
+        },
+        "starts_with" => match recv { V::Str(s) => V::Bool(s.starts_with(&__disp(&arg(0)))), _ => V::Bool(false) },
+        "ends_with" => match recv { V::Str(s) => V::Bool(s.ends_with(&__disp(&arg(0)))), _ => V::Bool(false) },
+        "replace" => match recv { V::Str(s) => V::Str(s.replace(&__disp(&arg(0)), &__disp(&arg(1)))), _ => __trap("replace on a non-string", line) },
+        "repeat" => {
+            let n = __as_i64(&arg(0), line);
+            if n < 0 { __trap("repeat count must be non-negative", line); }
+            match recv {
+                V::Str(s) => V::Str(s.repeat(n as usize)),
+                V::Arr(a) => {
+                    let items = a.borrow().clone();
+                    let mut out: Vec<V> = vec![];
+                    for _ in 0..n { for it in &items { out.push(__shallow_clone(it)); } }
+                    __arrv(out)
+                }
+                _ => __trap("repeat() on an unsupported value", line),
+            }
+        }
+        "is_alphabetic" => match recv { V::Str(s) => V::Bool(!s.is_empty() && s.chars().all(|c| c.is_alphabetic())), _ => V::Bool(false) },
+        "is_numeric" => match recv { V::Str(s) => V::Bool(!s.is_empty() && s.chars().all(|c| c.is_ascii_digit())), _ => V::Bool(false) },
+        "is_whitespace" => match recv { V::Str(s) => V::Bool(!s.is_empty() && s.chars().all(|c| c.is_whitespace())), _ => V::Bool(false) },
+        "is_ascii_alphabetic" => match recv { V::Str(s) => V::Bool(!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic())), _ => V::Bool(false) },
+        "is_ascii_digit" => match recv { V::Str(s) => V::Bool(!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())), _ => V::Bool(false) },
+        "parse" => match recv {
+            V::Str(s) => {
+                let t = s.trim();
+                if let Ok(n) = t.parse::<i64>() { __result_ok(V::Int(n)) }
+                else if let Ok(f) = t.parse::<f64>() { if t.is_empty() { __result_err("cannot parse") } else { __result_ok(V::Float(f)) } }
+                else { __result_err("cannot parse") }
+            }
+            _ => __result_err("parse on non-string"),
+        },
+        "join" => match recv {
+            V::Arr(a) => { let sep = __disp(&arg(0)); V::Str(a.borrow().iter().map(__disp).collect::<Vec<String>>().join(&sep)) }
+            _ => __trap("join on a non-Vec value", line),
+        },
+        "map" => {
+            let items = __arr_snapshot(recv, line);
+            let f = arg(0);
+            __arrv(items.iter().map(|x| __call_value(&f, vec![x.clone()])).collect())
+        }
+        "filter" => {
+            let items = __arr_snapshot(recv, line);
+            let f = arg(0);
+            __arrv(items.into_iter().filter(|x| __truthy(&__call_value(&f, vec![x.clone()]))).collect())
+        }
+        "fold" => {
+            let items = __arr_snapshot(recv, line);
+            let mut acc = arg(0);
+            let f = arg(1);
+            for x in items { acc = __call_value(&f, vec![acc, x]); }
+            acc
+        }
+        "reduce" => {
+            let items = __arr_snapshot(recv, line);
+            if items.is_empty() { __trap("reduce of an empty collection", line); }
+            let f = arg(0);
+            let mut acc = items[0].clone();
+            for x in items.into_iter().skip(1) { acc = __call_value(&f, vec![acc, x]); }
+            acc
+        }
+        "sum" => {
+            let items = __arr_snapshot(recv, line);
+            if items.iter().any(|x| matches!(x, V::Float(_))) {
+                V::Float(items.iter().map(__as_f64).sum())
+            } else {
+                let mut total: i64 = 0;
+                for x in &items { if let V::Int(i) = x { total = total.wrapping_add(*i); } }
+                V::Int(total)
+            }
+        }
+        "find" => {
+            let items = __arr_snapshot(recv, line);
+            let f = arg(0);
+            match items.into_iter().find(|x| __truthy(&__call_value(&f, vec![x.clone()]))) {
+                Some(v) => __opt_some(v),
+                None => __opt_none(),
+            }
+        }
+        "any" => {
+            let items = __arr_snapshot(recv, line);
+            let f = arg(0);
+            V::Bool(items.iter().any(|x| __truthy(&__call_value(&f, vec![x.clone()]))))
+        }
+        "all" => {
+            let items = __arr_snapshot(recv, line);
+            let f = arg(0);
+            V::Bool(items.iter().all(|x| __truthy(&__call_value(&f, vec![x.clone()]))))
+        }
+        "min" | "max" => {
+            if let V::Arr(_) = recv {
+                let items = __arr_snapshot(recv, line);
+                if items.is_empty() { __opt_none() } else {
+                    let mut best = items[0].clone();
+                    for x in items.into_iter().skip(1) {
+                        let c = __cmp_val(&x, &best);
+                        if (name == "min" && c < 0) || (name == "max" && c > 0) { best = x; }
+                    }
+                    best
+                }
+            } else if matches!(recv, V::Int(_)) {
+                let y = __as_i64(&arg(0), line);
+                let x = __as_i64(recv, line);
+                V::Int(if name == "min" { x.min(y) } else { x.max(y) })
+            } else {
+                let x = __as_f64(recv); let y = __as_f64(&arg(0));
+                V::Float(if name == "min" { x.min(y) } else { x.max(y) })
+            }
+        }
+        "min_by" | "max_by" => {
+            let items = __arr_snapshot(recv, line);
+            if items.is_empty() { __opt_none() } else {
+                let f = arg(0);
+                let mut best = items[0].clone();
+                for x in items.into_iter().skip(1) {
+                    let c = __cmp_from_call(&__call_value(&f, vec![x.clone(), best.clone()]));
+                    if (name == "min_by" && c < 0) || (name == "max_by" && c > 0) { best = x; }
+                }
+                best
+            }
+        }
+        "sort" => match recv {
+            V::Arr(a) => { let mut items = a.borrow().clone(); items.sort_by(|x, y| __cmp_val(x, y).cmp(&0)); *a.borrow_mut() = items; V::Null }
+            _ => __trap("sort on a non-Vec value", line),
+        },
+        "sort_by" => match recv {
+            V::Arr(a) => {
+                let f = arg(0);
+                let mut items = a.borrow().clone();
+                items.sort_by(|x, y| __cmp_from_call(&__call_value(&f, vec![x.clone(), y.clone()])).cmp(&0));
+                *a.borrow_mut() = items;
+                V::Null
+            }
+            _ => __trap("sort_by on a non-Vec value", line),
+        },
+        "sort_by_key" => match recv {
+            V::Arr(a) => {
+                let f = arg(0);
+                let mut keyed: Vec<(V, V)> = a.borrow().iter().map(|x| (__call_value(&f, vec![x.clone()]), x.clone())).collect();
+                keyed.sort_by(|p, q| __cmp_val(&p.0, &q.0).cmp(&0));
+                *a.borrow_mut() = keyed.into_iter().map(|(_, v)| v).collect();
+                V::Null
+            }
+            _ => __trap("sort_by_key on a non-Vec value", line),
+        },
+        "reverse" => match recv { V::Arr(a) => { a.borrow_mut().reverse(); V::Null } _ => __trap("reverse on a non-Vec value", line) },
+        "retain" => match recv {
+            V::Arr(a) => {
+                let f = arg(0);
+                let items = a.borrow().clone();
+                let kept: Vec<V> = items.into_iter().filter(|x| __truthy(&__call_value(&f, vec![x.clone()]))).collect();
+                *a.borrow_mut() = kept;
+                V::Null
+            }
+            _ => __trap("retain on a non-Vec value", line),
+        },
+        "enumerate" => match recv {
+            V::Arr(a) => __arrv(a.borrow().iter().enumerate().map(|(i, x)| __arrv(vec![V::Int(i as i64), x.clone()])).collect()),
+            _ => __trap("enumerate on a non-Vec value", line),
+        },
+        "zip" => match recv {
+            V::Arr(a) => match &arg(0) {
+                V::Arr(b) => {
+                    let xs = a.borrow().clone();
+                    let ys = b.borrow().clone();
+                    let n = xs.len().min(ys.len());
+                    __arrv((0..n).map(|i| __arrv(vec![xs[i].clone(), ys[i].clone()])).collect())
+                }
+                _ => __trap("zip expects two collections", line),
+            },
+            _ => __trap("zip expects two collections", line),
+        },
+        "abs" => match recv { V::Int(i) => V::Int(i.wrapping_abs()), V::Float(f) => V::Float(f.abs()), _ => __trap("abs on a non-number", line) },
+        "sqrt" => V::Float(__as_f64(recv).sqrt()),
+        "floor" => V::Float(__as_f64(recv).floor()),
+        "ceil" => V::Float(__as_f64(recv).ceil()),
+        "round" => V::Float(__as_f64(recv).round()),
+        "trunc" => V::Float(__as_f64(recv).trunc()),
+        "fract" => { let x = __as_f64(recv); V::Float(x - x.trunc()) }
+        "sin" => V::Float(__as_f64(recv).sin()),
+        "cos" => V::Float(__as_f64(recv).cos()),
+        "tan" => V::Float(__as_f64(recv).tan()),
+        "ln" => V::Float(__as_f64(recv).ln()),
+        "log2" => V::Float(__as_f64(recv).log2()),
+        "log10" => V::Float(__as_f64(recv).log10()),
+        "exp" => V::Float(__as_f64(recv).exp()),
+        "powi" => match recv {
+            V::Int(i) => { let e = __as_i64(&arg(0), line); if e < 0 || e > u32::MAX as i64 { __trap("powi exponent out of range", line); } V::Int(i.wrapping_pow(e as u32)) }
+            _ => V::Float(__as_f64(recv).powi(__as_i64(&arg(0), line) as i32)),
+        },
+        "powf" | "pow" => V::Float(__as_f64(recv).powf(__as_f64(&arg(0)))),
+        "signum" => match recv { V::Int(i) => V::Int(i.signum()), _ => V::Float(__as_f64(recv).signum()) },
+        "clamp" => {
+            let lo = __as_f64(&arg(0)); let hi = __as_f64(&arg(1)); let x = __as_f64(recv);
+            if matches!(recv, V::Int(_)) && matches!(arg(0), V::Int(_)) && matches!(arg(1), V::Int(_)) {
+                let (xi, lo_i, hi_i) = (__as_i64(recv, line), __as_i64(&arg(0), line), __as_i64(&arg(1), line));
+                V::Int(hi_i.min(lo_i.max(xi)))
+            } else { V::Float(hi.min(lo.max(x))) }
+        }
+        "is_nan" => V::Bool(matches!(recv, V::Float(f) if f.is_nan())),
+        "is_infinite" => V::Bool(matches!(recv, V::Float(f) if f.is_infinite())),
+        "is_finite" => V::Bool(matches!(recv, V::Float(f) if f.is_finite())),
+        "gcd" => {
+            let mut a = __as_i64(recv, line).unsigned_abs();
+            let mut b = __as_i64(&arg(0), line).unsigned_abs();
+            while b != 0 { let t = a % b; a = b; b = t; }
+            V::Int(a as i64)
+        }
+        "lcm" => {
+            let a = __as_i64(recv, line).unsigned_abs();
+            let b = __as_i64(&arg(0), line).unsigned_abs();
+            if a == 0 || b == 0 { V::Int(0) } else {
+                let (mut x, mut y) = (a, b);
+                while y != 0 { let t = x % y; x = y; y = t; }
+                V::Int(((a / x) * b) as i64)
+            }
+        }
+        "rem_euclid" => { let y = __as_i64(&arg(0), line); if y == 0 { __trap("remainder by zero", line); } V::Int(__as_i64(recv, line).rem_euclid(y)) }
+        "div_euclid" => { let y = __as_i64(&arg(0), line); if y == 0 { __trap("division by zero", line); } V::Int(__as_i64(recv, line).div_euclid(y)) }
+        "wrapping_add" => match (recv, &arg(0)) { (V::Int(x), V::Int(y)) => V::Int(x.wrapping_add(*y)), _ => V::Float(__as_f64(recv) + __as_f64(&arg(0))) },
+        "wrapping_sub" => match (recv, &arg(0)) { (V::Int(x), V::Int(y)) => V::Int(x.wrapping_sub(*y)), _ => V::Float(__as_f64(recv) - __as_f64(&arg(0))) },
+        "wrapping_mul" => match (recv, &arg(0)) { (V::Int(x), V::Int(y)) => V::Int(x.wrapping_mul(*y)), _ => V::Float(__as_f64(recv) * __as_f64(&arg(0))) },
+        "wrapping_div" => { let y = __as_i64(&arg(0), line); if y == 0 { __trap("division by zero", line); } match recv { V::Int(x) => V::Int(x.wrapping_div(y)), _ => V::Float(__as_f64(recv) / __as_f64(&arg(0))) } }
+        "wrapping_rem" => { let y = __as_i64(&arg(0), line); if y == 0 { __trap("remainder by zero", line); } match recv { V::Int(x) => V::Int(x.wrapping_rem(y)), _ => V::Float(__as_f64(recv) % __as_f64(&arg(0))) } }
+        "wrapping_neg" => match recv { V::Int(i) => V::Int(i.wrapping_neg()), V::Float(f) => V::Float(-f), _ => recv.clone() },
+        "saturating_add" => match (recv, &arg(0)) { (V::Int(x), V::Int(y)) => V::Int(x.saturating_add(*y)), _ => V::Float(__as_f64(recv) + __as_f64(&arg(0))) },
+        "saturating_sub" => match (recv, &arg(0)) { (V::Int(x), V::Int(y)) => V::Int(x.saturating_sub(*y)), _ => V::Float(__as_f64(recv) - __as_f64(&arg(0))) },
+        "saturating_mul" => match (recv, &arg(0)) { (V::Int(x), V::Int(y)) => V::Int(x.saturating_mul(*y)), _ => V::Float(__as_f64(recv) * __as_f64(&arg(0))) },
+        "saturating_div" => { let y = __as_i64(&arg(0), line); if y == 0 { __trap("division by zero", line); } match recv { V::Int(x) => V::Int(x.saturating_div(y)), _ => V::Float(__as_f64(recv) / __as_f64(&arg(0))) } }
+        "saturating_neg" => match recv { V::Int(i) => V::Int(i.saturating_neg()), V::Float(f) => V::Float(-f), _ => recv.clone() },
+        "cmp" | "partial_cmp" => V::Int(__cmp_val(recv, &arg(0))),
+        "to_string" => V::Str(__disp(recv)),
+        "as_str" => match recv { V::Str(s) => V::Str(s.clone()), _ => V::Str(__disp(recv)) },
+        "clone" | "to_owned" => __shallow_clone(recv),
+        "is_some" => V::Bool(__variant_name(recv) == "Some"),
+        "is_none" => V::Bool(__variant_name(recv) == "None"),
+        "is_ok" => V::Bool(__variant_name(recv) == "Ok"),
+        "is_err" => V::Bool(__variant_name(recv) == "Err"),
+        "unwrap" => {
+            let vn = __variant_name(recv);
+            if vn == "Some" || vn == "Ok" { __variant_arg0(recv) }
+            else if vn == "None" { __trap("called Option::unwrap() on a None value", line) }
+            else if vn == "Err" { __trap(&format!("called Result::unwrap() on an Err value: {}", __disp(&__variant_arg0(recv))), line) }
+            else { recv.clone() }
+        }
+        "expect" => {
+            let vn = __variant_name(recv);
+            if vn == "Some" || vn == "Ok" { __variant_arg0(recv) } else { __trap(&__disp(&arg(0)), line) }
+        }
+        "unwrap_or" => {
+            let vn = __variant_name(recv);
+            if vn == "Some" || vn == "Ok" { __variant_arg0(recv) }
+            else if vn == "None" || vn == "Err" { arg(0) }
+            else { recv.clone() }
+        }
+        "unwrap_or_else" => {
+            let vn = __variant_name(recv);
+            if vn == "Some" || vn == "Ok" { __variant_arg0(recv) }
+            else { __call_value(&arg(0), vec![__variant_arg0(recv)]) }
+        }
+        "ok" => {
+            let vn = __variant_name(recv);
+            if vn == "Ok" { __opt_some(__variant_arg0(recv)) }
+            else if vn == "Err" { __opt_none() }
+            else { recv.clone() }
+        }
+        "and_then_variant" => recv.clone(),
+        "and_then" => {
+            let vn = __variant_name(recv);
+            if vn == "Some" || vn == "Ok" { __call_value(&arg(0), vec![__variant_arg0(recv)]) }
+            else { recv.clone() }
+        }
+        "flatten" => {
+            let vn = __variant_name(recv);
+            let inner = __variant_arg0(recv);
+            if (vn == "Some" || vn == "Ok") && matches!(&inner, V::Obj(o) if o.borrow().variant) { inner } else { recv.clone() }
+        }
+        "get_or_insert" => recv.clone(),
+        _ => __trap(&format!("no method named {} found for value {}", name, __disp(recv)), line),
+    }
+}
+fn __call_value(cal: &V, args: Vec<V>) -> V {
+    match cal {
+        V::Closure(c) => {
+            let (id, caps) = (c.id, c.caps.clone());
+            __call_fn(id, args, caps)
+        }
+        _ => __trap("attempt to call a non-function value", 0),
+    }
+}
+`;
+
+import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
+
+const sanitize = (s: string) => s.replace(/[^A-Za-z0-9_]/g, "_");
+const ind = (lines: string[], n: number) => lines.map((l) => (l.length ? "  ".repeat(n) + l : l));
+const rustStr = (s: string): string => {
+  let out = '"';
+  for (const c of s) {
+    if (c === '"') out += '\\"';
+    else if (c === "\\") out += "\\\\";
+    else if (c === "\n") out += "\\n";
+    else if (c === "\r") out += "\\r";
+    else if (c === "\t") out += "\\t";
+    else if (c.codePointAt(0)! < 0x20) out += `\\u{${c.codePointAt(0)!.toString(16)}}`;
+    else out += c;
+  }
+  return out + '"';
+};
+
+function collectPatternNamesR(pat: any, bound: Set<string>, cb: (n: string, mut: boolean) => void) {
+  if (!pat) return;
+  switch (pat.k) {
+    case "pname": bound.add(pat.name); cb(pat.name, !!pat.mut); break;
+    case "pname_or_variant": bound.add(pat.name); cb(pat.name, false); break;
+    case "ptuple": pat.elems.forEach((e: any) => collectPatternNamesR(e, bound, cb)); break;
+    case "pref": collectPatternNamesR(pat.inner, bound, cb); break;
+    case "pvariant": (pat.args ?? []).forEach((e: any) => collectPatternNamesR(e, bound, cb)); break;
+    case "pstruct": pat.fields.forEach((f: any) => collectPatternNamesR(f.pat, bound, cb)); break;
+    default: break;
+  }
+}
+
+function computeCellVarsR(node: any): Set<string> {
+  let hasClosure = false;
+  {
+    const stack: any[] = [node.body];
+    while (stack.length && !hasClosure) {
+      const x = stack.pop();
+      if (Array.isArray(x)) { for (const y of x) stack.push(y); continue; }
+      if (!x || typeof x !== "object") continue;
+      if (x.k === "closure") { hasClosure = true; break; }
+      for (const k in x) {
+        if (k === "_sig" || k === "sp") continue;
+        const v = x[k];
+        if (v && typeof v === "object") stack.push(v);
+      }
+    }
+    if (!hasClosure) return new Set();
+  }
+  const mutNames = new Set<string>();
+  const assigned = new Set<string>();
+  const closureRefs = new Set<string>();
+  const walk = (x: any, inClosure: boolean, bound: Set<string>) => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { x.forEach((y) => walk(y, inClosure, bound)); return; }
+    if (x.k === "let" && x.pat) collectPatternNamesR(x.pat, bound, (n, mut) => { if (mut) mutNames.add(n); });
+    if (x.k === "assign" && x.target?.k === "name") assigned.add(x.target.name);
+    if (x.k === "closure") {
+      for (const p of x.params ?? []) if (p.name) bound.add(p.name);
+      if (x.body) walk(x.body, true, new Set(bound));
+      return;
+    }
+    if (x.k === "name" && inClosure) closureRefs.add(x.name);
+    if (x.k === "assign" && x.target?.k === "name" && inClosure) closureRefs.add(x.target.name);
+    for (const k in x) {
+      if (k === "sp" || k === "_ty" || k === "_sig") continue;
+      const v = x[k];
+      if (Array.isArray(v)) v.forEach((y) => walk(y, inClosure, bound));
+      else if (v && typeof v === "object") walk(v, inClosure, bound);
+    }
+  };
+  const bound = new Set<string>();
+  for (const p of node.params ?? []) { if (p.mut && p.name) mutNames.add(p.name); if (p.name) bound.add(p.name); }
+  walk(node.body, false, bound);
+  const cells = new Set<string>();
+  for (const n of closureRefs) if (mutNames.has(n) || assigned.has(n)) cells.add(n);
+  return cells;
+}
+
+interface RVar { rust: string; cell: boolean; ty: string }
+interface RCap { kind: string; idx: number; rust: string; cell: boolean }
+interface RFnCtx {
+  node: any; rustName: string; topName: string | null;
+  selfTail: boolean; fnLabel: string | null;
+  frames: Map<string, RVar>[];
+  captures: RCap[]; capMap: Map<string, number>;
+  cellVars: Set<string>; paramVars: RVar[];
+}
+interface RLoop { label: string; resValue: boolean; incVar?: string }
+type Resolved = { kind: "local"; rust: string; cell: boolean; ty: string } | { kind: "cap"; idx: number; cell: boolean };
+
+export function transpileRust(program: any, checker: any): string {
+  return new RustTranspiler(program, checker).emit();
+}
+
+class RustTranspiler {
+  fnCtxs: RFnCtx[] = [];
+  loops: RLoop[] = [];
+  uid = 0; tmp = 0; lbl = 0;
+  fnByNode = new Map<any, string>();
+  fnByQualified = new Map<string, string>();
+  fnByBare = new Map<string, string>();
+  bareCounts = new Map<string, number>();
+  fnList: { node: any; rustName: string; qualified: string; owner: string; kind: string }[] = [];
+  closureIds = new Map<any, number>();
+  closureFns = new Map<number, string>();
+  mainRust: string | null = null;
+  mainParams = 0;
+
+  constructor(public program: any, public checker: any) {
+    this.collectFns(program.items ?? []);
+  }
+
+  collectFns(items: any[]) {
+    const visit = (list: any[]) => {
+      for (const item of list) {
+        if (item.k === "fn" && item.body) {
+          const ns = (item as any)._ns as string | undefined;
+          if (ns) this.regFn(item, ns, `${ns}::${item.name}`, "fn");
+          else this.regFn(item, "", item.name, "fn");
+        } else if (item.k === "impl") {
+          const owner = baseType(typeStr(item.forType));
+          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner, `${owner}::${sub.name}`, "method");
+        } else if (item.k === "trait") {
+          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, item.name, `${item.name}::${sub.name}`, "trait");
+        } else if (item.k === "mod" && item.inline) visit(item.inline);
+      }
+    };
+    visit(items);
+  }
+
+  regFn(node: any, owner: string, qualified: string, kind: string) {
+    const rustName = owner ? `h_${sanitize(owner)}_${sanitize(node.name)}` : `h_${sanitize(node.name)}`;
+    this.fnByNode.set(node, rustName);
+    this.fnByQualified.set(qualified, rustName);
+    this.fnByBare.set(node.name, rustName);
+    this.bareCounts.set(node.name, (this.bareCounts.get(node.name) ?? 0) + 1);
+    this.fnList.push({ node, rustName, qualified, owner, kind });
+    if (!owner && node.name === "main") { this.mainRust = rustName; this.mainParams = (node.params ?? []).length; }
+    if (kind === "fn" && owner && qualified.includes("::") && node.name === "main") {
+      // namespaced main is not the entry main
+    }
+  }
+
+  emit(): string {
+    const parts: string[] = [RUST_PRELUDE.trimEnd()];
+    for (const f of this.fnList) parts.push(this.genFn(f.node, f.rustName, f.owner));
+    const closureIds = [...this.closureFns.keys()].sort((a, b) => a - b);
+    for (const id of closureIds) parts.push(this.closureFns.get(id)!);
+    parts.push(this.genDispatch());
+    parts.push(this.genCallFn());
+    if (this.mainRust) {
+      const callArgs = this.mainParams > 0 ? "vec![__args_v()]" : "vec![]";
+      parts.push(`fn main() { ${this.mainRust}(${callArgs}, vec![]); }`);
+    }
+    return parts.join("\n\n") + "\n";
+  }
+
+  temp(): string { return `__t${this.tmp++}`; }
+  label(): string { return `__loop${this.lbl++}`; }
+  get ctx(): RFnCtx { return this.fnCtxs[this.fnCtxs.length - 1]; }
+
+  declareVar(name: string, cell: boolean, ty = "unknown"): RVar {
+    const rust = `v_${sanitize(name)}_${this.uid++}`;
+    const desc: RVar = { rust, cell, ty };
+    this.ctx.frames[this.ctx.frames.length - 1].set(name, desc);
+    return desc;
+  }
+
+  resolveInCtx(ci: number, name: string): Resolved | null {
+    const ctx = this.fnCtxs[ci];
+    for (let i = ctx.frames.length - 1; i >= 0; i--) {
+      const v = ctx.frames[i].get(name);
+      if (v) return { kind: "local", rust: v.rust, cell: v.cell, ty: v.ty };
+    }
+    if (ci === 0) return null;
+    const sub = this.resolveInCtx(ci - 1, name);
+    if (!sub) return null;
+    let cap: RCap;
+    let key: string;
+    if (sub.kind === "local") {
+      cap = { kind: sub.cell ? "cell-local" : "local", idx: -1, rust: sub.rust, cell: sub.cell };
+      key = `${cap.kind}:${sub.rust}`;
+    } else {
+      cap = { kind: sub.cell ? "cell-up" : "up", idx: sub.idx, rust: "", cell: sub.cell };
+      key = `${cap.kind}:${sub.idx}`;
+    }
+    let idx = ctx.capMap.get(key);
+    if (idx === undefined) {
+      idx = ctx.captures.length;
+      ctx.capMap.set(key, idx);
+      ctx.captures.push(cap);
+    }
+    return { kind: "cap", idx, cell: sub.cell };
+  }
+
+  resolve(name: string): Resolved | null {
+    return this.resolveInCtx(this.fnCtxs.length - 1, name);
+  }
+
+  loadName(name: string): string | null {
+    const r = this.resolve(name);
+    if (!r) return null;
+    if (r.kind === "local") return r.cell ? `(*${r.rust}.borrow()).clone()` : `${r.rust}.clone()`;
+    return r.cell ? `__cap_cell_get(&caps, ${r.idx})` : `caps[${r.idx}].clone()`;
+  }
+
+  isSelfCallNode(e: any): boolean {
+    const ctx = this.ctx;
+    if (!ctx || !e) return false;
+    if (e.k === "call") {
+      if (e._sig?.node === ctx.node) return true;
+      if (ctx.topName && e.f?.k === "name" && e.f.name === ctx.topName) return true;
+      return false;
+    }
+    if (e.k === "method") return e._sig?.node === ctx.node;
+    return false;
+  }
+
+  scanSelfTail(x: any, tail: boolean, fnNode: any, topName: string | null): boolean {
+    if (!x || typeof x !== "object") return false;
+    if (Array.isArray(x)) return x.some((y) => this.scanSelfTail(y, false, fnNode, topName));
+    if (x.k === "closure") return false;
+    const selfCall = (e: any) => {
+      if (!e) return false;
+      if (e.k === "call") {
+        if (e._sig?.node === fnNode) return true;
+        if (topName && e.f?.k === "name" && e.f.name === topName) return true;
+      }
+      if (e.k === "method" && e._sig?.node === fnNode) return true;
+      return false;
+    };
+    if (tail && selfCall(x)) return true;
+    if (x.k === "return") return x.value ? selfCall(x.value) : false;
+    if (x.k === "block") {
+      for (const st of x.stmts ?? []) if (this.scanSelfTail(st, false, fnNode, topName)) return true;
+      return x.tail ? this.scanSelfTail(x.tail, true, fnNode, topName) : false;
+    }
+    if (x.k === "if") return this.scanSelfTail(x.then, true, fnNode, topName) || (x.els ? this.scanSelfTail(x.els, true, fnNode, topName) : false);
+    if (x.k === "match") return (x.arms ?? []).some((a: any) => this.scanSelfTail(a.body, true, fnNode, topName));
+    for (const k in x) {
+      if (k === "_sig" || k === "sp") continue;
+      const v = x[k];
+      if (v && typeof v === "object" && this.scanSelfTail(v, false, fnNode, topName)) return true;
+    }
+    return false;
+  }
+
+  bodyNeedsAsync(body: any): boolean {
+    const stack: any[] = [body];
+    while (stack.length) {
+      const x = stack.pop();
+      if (!x || typeof x !== "object") continue;
+      if (Array.isArray(x)) { for (const y of x) stack.push(y); continue; }
+      if (x.k === "await") return true;
+      if (x.k === "closure" || x.k === "asyncblock") continue;
+      for (const k in x) {
+        if (k === "sp" || k.startsWith("_")) continue;
+        const v = x[k];
+        if (v && typeof v === "object") stack.push(v);
+      }
+    }
+    return false;
+  }
+
+  genFn(node: any, rustName: string, owner: string): string {
+    const savedCtxs = this.fnCtxs;
+    const savedLoops = this.loops;
+    this.fnCtxs = [];
+    this.loops = [];
+    const topName = owner ? null : node.name;
+    const selfTail = this.scanSelfTail(node.body, false, node, topName);
+    const fnLabel = selfTail ? `__fnloop${this.lbl++}` : null;
+    const ctx: RFnCtx = {
+      node, rustName, topName, selfTail, fnLabel,
+      frames: [{ vars: new Map() } as any], captures: [], capMap: new Map(),
+      cellVars: computeCellVarsR(node), paramVars: [],
+    } as any;
+    ctx.frames = [new Map<string, RVar>()];
+    this.fnCtxs.push(ctx);
+    const paramLines: string[] = [];
+    (node.params ?? []).forEach((p: any, i: number) => {
+      const nm = p.selfKind ? "self" : p.name === "_" ? `_${i}` : p.name;
+      const cell = ctx.cellVars.has(nm);
+      const rust = `v_${sanitize(nm)}_${this.uid++}`;
+      const desc: RVar = { rust, cell, ty: p.ty ? typeStr(p.ty) : "unknown" };
+      ctx.frames[0].set(nm, desc);
+      ctx.paramVars.push(desc);
+      if (cell) paramLines.push(`let ${rust} = Rc::new(RefCell::new(args.get(${i}).cloned().unwrap_or(V::Null)));`);
+      else paramLines.push(`let mut ${rust} = args.get(${i}).cloned().unwrap_or(V::Null);`);
+    });
+    const bodyLines = this.genBlock(node.body, selfTail ? "return" : "value");
+    this.fnCtxs = savedCtxs;
+    this.loops = savedLoops;
+    const lines: string[] = [];
+    lines.push(`fn ${rustName}(args: Vec<V>, mut caps: Vec<V>) -> V {`);
+    lines.push(...ind(paramLines, 1));
+    if (selfTail) {
+      lines.push(`    '${fnLabel}: loop {`);
+      lines.push(...ind(bodyLines, 2));
+      lines.push(`        break;`);
+      lines.push(`    }`);
+      lines.push(`    V::Null`);
+    } else {
+      lines.push(...ind(bodyLines, 1));
+    }
+    lines.push(`}`);
+    return lines.join("\n");
+  }
+
+  genBlock(block: any, mode: "value" | "stmt" | "return"): string[] {
+    const ctx = this.ctx;
+    ctx.frames.push(new Map());
+    const lines: string[] = [];
+    for (const st of block.stmts ?? []) {
+      if (st?.sp?.line) lines.push(`//hattele:${st.sp.line}`);
+      lines.push(...this.genStmt(st));
+    }
+    if (block.tail) {
+      if (mode === "return") lines.push(...this.genReturnRust(block.tail));
+      else lines.push(mode === "value" ? this.genExpr(block.tail) : `${this.genExpr(block.tail)};`);
+    } else if (mode === "value") {
+      lines.push(`V::Null`);
+    }
+    ctx.frames.pop();
+    return lines;
+  }
+
+  genReturnRust(e: any): string[] {
+    if (e.k === "if") return this.genIfLines(e, "return");
+    if (e.k === "match") return this.genMatchLines(e, "return");
+    if (e.k === "block") return this.genBlock(e, "return");
+    const ctx = this.ctx;
+    if (ctx?.selfTail && ctx.fnLabel && this.isSelfCallNode(e)) {
+      const argExprs = this.callArgExprs(e);
+      const lines: string[] = [];
+      const temps: string[] = [];
+      argExprs.forEach((a) => {
+        const t = this.temp();
+        temps.push(t);
+        lines.push(`let ${t} = ${a};`);
+      });
+      argExprs.forEach((_, i) => {
+        const desc = ctx.paramVars[i];
+        if (!desc) return;
+        if (desc.cell) lines.push(`*${desc.rust}.borrow_mut() = ${temps[i]};`);
+        else lines.push(`${desc.rust} = ${temps[i]};`);
+      });
+      lines.push(`continue '${ctx.fnLabel};`);
+      return lines;
+    }
+    return [`return ${this.genExpr(e)};`];
+  }
+
+  callArgExprs(e: any): string[] {
+    if (e.k === "method") return [this.genExpr(e.obj), ...(e.args ?? []).map((a: any) => this.genExpr(a))];
+    return (e.args ?? []).map((a: any) => this.genExpr(a));
+  }
+
+  genStmt(st: any): string[] {
+    if (!st) return [];
+    switch (st.k) {
+      case "let": {
+        const t = this.temp();
+        const lines = [`let ${t} = ${st.init ? this.genExpr(st.init) : "V::Null"};`];
+        lines.push(...this.bindPattern(st.pat, t, st.sp, (st as any)._ty ?? "unknown"));
+        return lines;
+      }
+      case "exprstmt": {
+        const e = st.expr;
+        if (e.k === "while" || e.k === "loop" || e.k === "for") return this.genLoop(e, "stmt");
+        return [`${this.genExpr(e)};`];
+      }
+      case "return": return st.value ? this.genReturnRust(st.value) : [`return V::Null;`];
+      case "break": {
+        const ctx = this.loops[this.loops.length - 1];
+        if (!ctx) return [`__trap("break outside loop", ${st.sp?.line ?? 0});`];
+        const lines: string[] = [];
+        if (ctx.resValue) {
+          lines.push(st.value ? `break '${ctx.label} ${this.genExpr(st.value)};` : `break '${ctx.label} V::Null;`);
+        } else {
+          if (st.value) lines.push(`let _ = ${this.genExpr(st.value)};`);
+          lines.push(`break '${ctx.label};`);
+        }
+        return lines;
+      }
+      case "continue": {
+        const ctx = this.loops[this.loops.length - 1];
+        if (!ctx) return [`__trap("continue outside loop", ${st.sp?.line ?? 0});`];
+        const lines: string[] = [];
+        if (ctx.incVar) lines.push(`${ctx.incVar} += 1;`);
+        lines.push(`continue '${ctx.label};`);
+        return lines;
+      }
+      case "while": case "loop": case "for": return this.genLoop(st, "stmt");
+      default: return [`${this.genExpr(st)};`];
+    }
+  }
+
+  genLoop(e: any, mode: "value" | "stmt"): string[] {
+    const label = this.label();
+    const line = e.sp?.line ?? 0;
+    if (e.k === "while") {
+      this.loops.push({ label, resValue: false });
+      const body = this.genBlock(e.body, "stmt");
+      this.loops.pop();
+      return [`'${label}: while __truthy(&${this.genExpr(e.cond)}) {`, ...ind(body, 1), `}`];
+    }
+    if (e.k === "loop") {
+      this.loops.push({ label, resValue: mode === "value" });
+      const body = this.genBlock(e.body, "stmt");
+      this.loops.pop();
+      return [`'${label}: loop {`, ...ind(body, 1), `}`];
+    }
+    // for
+    const ctx = this.ctx;
+    ctx.frames.push(new Map());
+    const lines: string[] = [];
+    this.loops.push({ label, resValue: false, incVar: undefined });
+    if (e.iter.k === "range") {
+      const loT = this.temp(), hiT = this.temp(), iT = this.temp(), tT = this.temp();
+      lines.push(`let ${loT}: i64 = __as_i64(&${e.iter.lo ? this.genExpr(e.iter.lo) : "V::Int(0)"}, ${line});`);
+      lines.push(`let ${hiT}: i64 = ${e.iter.hi ? `__as_i64(&${this.genExpr(e.iter.hi)}, ${line})` : "-1"};`);
+      const rangeExpr = e.iter.incl ? `${loT}..=${hiT}` : `${loT}..${hiT}`;
+      lines.push(`'${label}: for ${iT} in ${rangeExpr} {`);
+      lines.push(`  let ${tT} = V::Int(${iT});`);
+      lines.push(...ind(this.bindPattern(e.pat, tT, e.sp, (e as any)._elemTy ?? "unknown"), 1));
+      lines.push(...ind(this.genBlock(e.body, "stmt"), 1));
+      lines.push(`}`);
+    } else {
+      const arrT = this.temp(), iT = this.temp(), tT = this.temp();
+      lines.push(`let ${arrT} = ${this.genExpr(e.iter)};`);
+      lines.push(`let mut ${iT}: i64 = 0;`);
+      this.loops[this.loops.length - 1].incVar = iT;
+      lines.push(`'${label}: loop {`);
+      lines.push(`  if !(${iT} < __len(&${arrT}, ${line})) { break '${label}; }`);
+      lines.push(`  let ${tT} = __idx(&${arrT}, &V::Int(${iT}), ${line});`);
+      lines.push(...ind(this.bindPattern(e.pat, tT, e.sp, (e as any)._elemTy ?? "unknown"), 1));
+      lines.push(...ind(this.genBlock(e.body, "stmt"), 1));
+      lines.push(`  ${iT} += 1;`);
+      lines.push(`}`);
+    }
+    this.loops.pop();
+    ctx.frames.pop();
+    return lines;
+  }
+  genLit(v: any, kind: string): string {
+    if (kind === "str" || kind === "char") return `__strv(${rustStr(String(v))})`;
+    if (kind === "bool") return `V::Bool(${v ? "true" : "false"})`;
+    if (kind === "unit") return `V::Null`;
+    if (kind === "float") {
+      if (Number.isNaN(v)) return `V::Float(f64::NAN)`;
+      if (v === Infinity) return `V::Float(f64::INFINITY)`;
+      if (v === -Infinity) return `V::Float(f64::NEG_INFINITY)`;
+      return `V::Float(${String(v)})`;
+    }
+    return `V::Int(${String(v)})`;
+  }
+
+  constValueRust(node: any): string {
+    if (node?.k === "lit") return this.genLit(node.v, node.litKind);
+    const cv = this.checker.constEval ? this.checker.constEval(node) : null;
+    if (cv !== null) return `V::Int(${cv})`;
+    return this.genExpr(node);
+  }
+
+  fnClosureExpr(rustName: string): string {
+    const idx = this.fnList.findIndex((f) => f.rustName === rustName);
+    return `__closure(${idx}, vec![])`;
+  }
+
+  genName(e: any): string {
+    const loaded = this.loadName(e.name);
+    if (loaded !== null) return loaded;
+    if (this.checker.consts.has(e.name)) return this.constValueRust(this.checker.consts.get(e.name).value);
+    const found = this.checker.findVariant ? this.checker.findVariant(e.name) : null;
+    if (found && (found.def.fields?.length ?? 0) === 0 && /^[A-Z]/.test(e.name)) return `__variant(${rustStr(e.name)}, vec![])`;
+    for (const [, vars] of this.checker.enums) {
+      const def = vars.get(e.name);
+      if (def && def.fields === null && !def.structFields) return `__variant(${rustStr(e.name)}, vec![])`;
+    }
+    const sdef = this.checker.structs.get(e.name);
+    if (sdef && !sdef.tupleFields && sdef.fields.size === 0) return `__objv(${rustStr(e.name)}, vec![])`;
+    const byBare = this.fnByBare.get(e.name);
+    if (byBare && (this.bareCounts.get(e.name) ?? 0) === 1) return this.fnClosureExpr(byBare);
+    return `V::Null`;
+  }
+
+  genPath(e: any): string {
+    const joined = e.parts.join("::");
+    if (this.checker.consts.has(joined)) return this.constValueRust(this.checker.consts.get(joined).value);
+    const last = e.parts[e.parts.length - 1];
+    const found = this.checker.findVariant ? this.checker.findVariant(last) : null;
+    if (found && (found.def.fields?.length ?? 0) === 0) return `__variant(${rustStr(last)}, vec![])`;
+    for (const [, vars] of this.checker.enums) {
+      const def = vars.get(last);
+      if (def && def.fields === null && !def.structFields) return `__variant(${rustStr(last)}, vec![])`;
+    }
+    const q = this.fnByQualified.get(joined);
+    if (q) return this.fnClosureExpr(q);
+    const bare = this.fnByBare.get(last);
+    if (bare && (this.bareCounts.get(last) ?? 0) === 1) return this.fnClosureExpr(bare);
+    return `V::Null`;
+  }
+
+  arithCall(op: string, l: string, r: string, line: number): string {
+    return `__arith(${rustStr(op)}, &(${l}), &(${r}), ${line})`;
+  }
+
+  genExpr(e: any): string {
+    if (!e) return "V::Null";
+    const line = e.sp?.line ?? 0;
+    switch (e.k) {
+      case "lit": return this.genLit(e.v, e.litKind);
+      case "name": return this.genName(e);
+      case "path": return this.genPath(e);
+      case "unary": {
+        if (e.op === "*") return this.genExpr(e.expr);
+        if (e.op === "~") return `__bitop("^", &(${this.genExpr(e.expr)}), &V::Int(-1), ${line})`;
+        if (e.op === "!") return `__boolv(!__truthy(&(${this.genExpr(e.expr)})))`;
+        return `__arith("-", &V::Int(0), &(${this.genExpr(e.expr)}), ${line})`;
+      }
+      case "ref": return this.genExpr(e.expr);
+      case "cast": return `__cast(&(${this.genExpr(e.expr)}), ${rustStr(typeStr(e.ty))}, ${line})`;
+      case "binary": {
+        const l = this.genExpr(e.l), r = this.genExpr(e.r);
+        const fl = family(e.l?._ty ?? "unknown"), fr = family(e.r?._ty ?? "unknown");
+        if (fl === "int" && fr === "int") {
+          const li = `__as_i64(&(${l}), ${line})`, ri = `__as_i64(&(${r}), ${line})`;
+          switch (e.op) {
+            case "+": return `V::Int(${li}.wrapping_add(${ri}))`;
+            case "-": return `V::Int(${li}.wrapping_sub(${ri}))`;
+            case "*": return `V::Int(${li}.wrapping_mul(${ri}))`;
+            case "/": return `__div_int(&(${l}), &(${r}), ${line})`;
+            case "%": return `__mod_int(&(${l}), &(${r}), ${line})`;
+            case "<": case "<=": case ">": case ">=": return `V::Bool(${li} ${e.op} ${ri})`;
+          }
+        }
+        switch (e.op) {
+          case "&&": return `__boolv(__truthy(&(${l})) && __truthy(&(${r})))`;
+          case "||": return `__boolv(__truthy(&(${l})) || __truthy(&(${r})))`;
+          case "==": return `__boolv(__eq(&(${l}), &(${r})))`;
+          case "!=": return `__boolv(!__eq(&(${l}), &(${r})))`;
+          case "<": case "<=": case ">": case ">=": return `__boolv(__cmp(${rustStr(e.op)}, &(${l}), &(${r})))`;
+          case "&": case "|": case "^": case "<<": case ">>": return `__bitop(${rustStr(e.op)}, &(${l}), &(${r}), ${line})`;
+          default: return this.arithCall(e.op, l, r, line);
+        }
+      }
+      case "assign": return this.genAssign(e);
+      case "call": return this.genCall(e);
+      case "method": return this.genMethod(e);
+      case "field": {
+        const o = this.genExpr(e.obj);
+        if (/^\d+$/.test(e.name)) return `__elem(&(${o}), ${parseInt(e.name, 10)}, ${line})`;
+        return `__get_field(&(${o}), ${rustStr(e.name)}, ${line})`;
+      }
+      case "index": return `__idx(&(${this.genExpr(e.obj)}), &(${this.genExpr(e.idx)}), ${line})`;
+      case "tuple": return `__arrv(vec![${e.elems.map((x: any) => this.genExpr(x)).join(", ")}])`;
+      case "array": return `__arrv(vec![${e.elems.map((x: any) => this.genExpr(x)).join(", ")}])`;
+      case "arrayrepeat": return `__repeat(&(${this.genExpr(e.elem)}), __as_i64(&(${this.genExpr(e.count)}), ${line}), ${line})`;
+      case "range": {
+        const lo = e.lo ? `__as_i64(&(${this.genExpr(e.lo)}), ${line})` : "0";
+        const hi = e.hi ? `__as_i64(&(${this.genExpr(e.hi)}), ${line})` : "-1";
+        return `__range(${lo}, ${hi}, ${e.incl ? "true" : "false"}, ${line})`;
+      }
+      case "structlit": return this.genStructLit(e);
+      case "block": {
+        const lines = this.genBlock(e, "value");
+        return `{\n${ind(lines, 1).join("\n")}\n}`;
+      }
+      case "if": return this.genIfExpr(e);
+      case "match": {
+        const lines = this.genMatchValueLines(e);
+        return lines.join("\n");
+      }
+      case "while": case "for": {
+        const lines = this.genLoop(e, "stmt");
+        return `{\n${ind(lines, 1).join("\n")}\n    V::Null\n}`;
+      }
+      case "loop": {
+        const lines = this.genLoop(e, "value");
+        return `{\n${ind(lines, 1).join("\n")}\n}`;
+      }
+      case "closure": return this.genClosure(e);
+      case "macro": return this.genMacro(e);
+      case "prove": return `V::Null`;
+      case "try": return `{ match __try_op(${this.genExpr(e.expr)}, ${line}) { Ok(v) => v, Err(r) => return r } }`;
+      case "await": return `__await(&(${this.genExpr(e.expr)}), ${line})`;
+      case "asyncblock": {
+        const lines = this.genBlock(e.body, "value");
+        return `__future({\n${ind(lines, 1).join("\n")}\n})`;
+      }
+      case "return": return `{ return ${e.value ? this.genExpr(e.value) : "V::Null"}; }`;
+      case "break": case "continue": return `V::Null`;
+      default: return `V::Null`;
+    }
+  }
+
+  genIfExpr(e: any): string {
+    const lines: string[] = [`if __truthy(&(${this.genExpr(e.cond)})) {`];
+    lines.push(...ind(this.genBlock(e.then, "value"), 1));
+    if (!e.els) {
+      lines.push(`} else {`, `  V::Null`, `}`);
+    } else if (e.els.k === "if") {
+      lines.push(`} else ${this.genIfExpr(e.els)}`);
+      return lines.join("\n");
+    } else {
+      lines.push(`} else {`);
+      lines.push(...ind(this.genBlock(e.els, "value"), 1));
+      lines.push(`}`);
+    }
+    return lines.join("\n");
+  }
+
+  genIfLines(e: any, mode: "return" | "discard"): string[] {
+    const lines: string[] = [`if __truthy(&(${this.genExpr(e.cond)})) {`];
+    lines.push(...ind(this.genBlock(e.then, mode), 1));
+    if (!e.els) {
+      if (mode === "return") lines.push(`  return V::Null;`);
+    } else if (e.els.k === "if") {
+      lines.push(`} else {`);
+      lines.push(...ind(this.genIfLines(e.els, mode), 1));
+    } else {
+      lines.push(`} else {`);
+      lines.push(...ind(this.genBlock(e.els, mode), 1));
+    }
+    lines.push(`}`);
+    return lines;
+  }
+
+  isUnitVariantPat(pat: any): boolean {
+    const found = this.checker.findVariant ? this.checker.findVariant(pat.name) : null;
+    if (found && (found.def.fields?.length ?? 0) === 0 && /^[A-Z]/.test(pat.name)) return true;
+    for (const [, vars] of this.checker.enums) {
+      const def = vars.get(pat.name);
+      if (def && def.fields === null && !def.structFields) return true;
+    }
+    return false;
+  }
+
+  bindPattern(pat: any, subj: string, sp: any, ty = "unknown"): string[] {
+    if (!pat) return [];
+    const line = sp?.line ?? pat.sp?.line ?? 0;
+    const ctx = this.ctx;
+    switch (pat.k) {
+      case "pname": {
+        const desc = this.declareVar(pat.name, ctx.cellVars.has(pat.name), ty);
+        return desc.cell
+          ? [`let ${desc.rust} = Rc::new(RefCell::new(${subj}.clone()));`]
+          : [`let mut ${desc.rust} = ${subj}.clone();`];
+      }
+      case "pname_or_variant": {
+        if (this.isUnitVariantPat(pat)) return [];
+        const desc = this.declareVar(pat.name, ctx.cellVars.has(pat.name), ty);
+        return desc.cell
+          ? [`let ${desc.rust} = Rc::new(RefCell::new(${subj}.clone()));`]
+          : [`let mut ${desc.rust} = ${subj}.clone();`];
+      }
+      case "ptuple": {
+        const lines: string[] = [];
+        pat.elems.forEach((el: any, i: number) => {
+          const t = this.temp();
+          lines.push(`let ${t} = __elem(&(${subj}), ${i}, ${line});`);
+          lines.push(...this.bindPattern(el, t, sp));
+        });
+        return lines;
+      }
+      case "pstruct": {
+        const lines: string[] = [];
+        for (const f of pat.fields) {
+          const t = this.temp();
+          lines.push(`let ${t} = __get_field(&(${subj}), ${rustStr(f.name)}, ${line});`);
+          lines.push(...this.bindPattern(f.pat, t, sp));
+        }
+        return lines;
+      }
+      case "pvariant": {
+        const lines: string[] = [];
+        (pat.args ?? []).forEach((a: any, i: number) => {
+          const t = this.temp();
+          lines.push(`let ${t} = __elem(&(${subj}), ${i}, ${line});`);
+          lines.push(...this.bindPattern(a, t, sp));
+        });
+        return lines;
+      }
+      case "pref": return this.bindPattern(pat.inner, subj, sp);
+      default: return [];
+    }
+  }
+
+  genPatTest(pat: any, subj: string, line: number): string {
+    switch (pat.k) {
+      case "plit": return `__eq(&(${subj}), &(${this.genLit(pat.v, pat.litKind)}))`;
+      case "prange": return `(__cmp(">=", &(${subj}), &(${this.genLit(pat.lo, pat.litKind)})) && __cmp(${rustStr(pat.incl ? "<=" : "<")}, &(${subj}), &(${this.genLit(pat.hi, pat.litKind)})))`;
+      case "pvariant": {
+        const vname = pat.path[pat.path.length - 1];
+        const parts = [`__is_var(&(${subj}), ${rustStr(vname)})`];
+        (pat.args ?? []).forEach((a: any, i: number) => {
+          const t = this.genPatTest(a, `__elem(&(${subj}), ${i}, ${line})`, line);
+          if (t !== "true") parts.push(t);
+        });
+        return parts.join(" && ");
+      }
+      case "pstruct": {
+        const vname = pat.path[pat.path.length - 1];
+        const isVar = [...this.checker.enums.values()].some((vars: any) => vars.has(vname));
+        const parts: string[] = [];
+        if (isVar) parts.push(`__is_var(&(${subj}), ${rustStr(vname)})`);
+        for (const f of pat.fields) {
+          const t = this.genPatTest(f.pat, `__get_field(&(${subj}), ${rustStr(f.name)}, ${line})`, line);
+          if (t !== "true") parts.push(t);
+        }
+        return parts.length ? parts.join(" && ") : "true";
+      }
+      case "pname_or_variant": {
+        if (this.isUnitVariantPat(pat)) return `__is_var(&(${subj}), ${rustStr(pat.name)})`;
+        return "true";
+      }
+      case "ptuple": {
+        const parts: string[] = [];
+        pat.elems.forEach((el: any, i: number) => {
+          const t = this.genPatTest(el, `__elem(&(${subj}), ${i}, ${line})`, line);
+          if (t !== "true") parts.push(t);
+        });
+        return parts.length ? parts.join(" && ") : "true";
+      }
+      case "pref": return this.genPatTest(pat.inner, subj, line);
+      default: return "true";
+    }
+  }
+
+  genMatchLines(e: any, mode: "return" | "discard"): string[] {
+    const scrut = this.temp();
+    const line = e.sp?.line ?? 0;
+    const matched = mode === "discard" ? this.temp() : null;
+    const lines: string[] = [`let ${scrut} = ${this.genExpr(e.scrut)};`];
+    if (matched) lines.push(`let mut ${matched} = false;`);
+    for (const arm of e.arms) {
+      for (const pat of arm.pats) {
+        this.ctx.frames.push(new Map());
+        const cond = this.genPatTest(pat, scrut, pat.sp?.line ?? line);
+        const bindLines = this.bindPattern(pat, scrut, pat.sp, e.scrut?._ty ?? "unknown");
+        const guardStr = arm.guard ? this.genExpr(arm.guard) : null;
+        const bodyLines: string[] = [];
+        if (mode === "return") {
+          if (arm.body.k === "block") bodyLines.push(...this.genBlock(arm.body, "return"));
+          else bodyLines.push(...this.genReturnRust(arm.body));
+        } else {
+          if (arm.body.k === "block") bodyLines.push(...this.genBlock(arm.body, "stmt"));
+          else bodyLines.push(`${this.genExpr(arm.body)};`);
+        }
+        this.ctx.frames.pop();
+        lines.push(matched ? `if !${matched} && ${cond} {` : `if ${cond} {`);
+        lines.push(...ind(bindLines, 1));
+        if (guardStr) {
+          lines.push(`  if __truthy(&(${guardStr})) {`);
+          lines.push(...ind(bodyLines, 2));
+          if (matched) lines.push(`    ${matched} = true;`);
+          lines.push(`  }`);
+        } else {
+          lines.push(...ind(bodyLines, 1));
+          if (matched) lines.push(`  ${matched} = true;`);
+        }
+        lines.push(`}`);
+      }
+    }
+    lines.push(matched ? `if !${matched} { __trap("non-exhaustive match", ${line}); }` : `__trap("non-exhaustive match", ${line});`);
+    return lines;
+  }
+
+  genMatchValueLines(e: any): string[] {
+    const scrut = this.temp();
+    const line = e.sp?.line ?? 0;
+    const lines: string[] = [`let ${scrut} = ${this.genExpr(e.scrut)};`];
+    let first = true;
+    for (const arm of e.arms) {
+      for (const pat of arm.pats) {
+        this.ctx.frames.push(new Map());
+        const cond = this.genPatTest(pat, scrut, pat.sp?.line ?? line);
+        const bindLines = this.bindPattern(pat, scrut, pat.sp, e.scrut?._ty ?? "unknown");
+        const guardStr = arm.guard ? this.genExpr(arm.guard) : null;
+        const bodyLines: string[] = arm.body.k === "block" ? this.genBlock(arm.body, "value") : [this.genExpr(arm.body)];
+        this.ctx.frames.pop();
+        lines.push(first ? `if ${cond} {` : `} else if ${cond} {`);
+        first = false;
+        lines.push(...ind(bindLines, 1));
+        if (guardStr) {
+          lines.push(`  if __truthy(&(${guardStr})) {`);
+          lines.push(...ind(bodyLines, 2));
+          lines.push(`  } else {`);
+          lines.push(`    __trap("non-exhaustive match", ${line})`);
+          lines.push(`  }`);
+        } else {
+          lines.push(...ind(bodyLines, 1));
+        }
+      }
+    }
+    lines.push(`} else {`);
+    lines.push(`  __trap("non-exhaustive match", ${line})`);
+    lines.push(`}`);
+    return lines;
+  }
+
+  genAssign(e: any): string {
+    const t = e.target;
+    const line = e.sp?.line ?? 0;
+    const plain = e.op === "=";
+    const valTmp = this.temp();
+    const lines: string[] = [`let ${valTmp} = ${this.genExpr(e.value)};`];
+    const arithFrom = (cur: string): string => {
+      switch (e.op) {
+        case "=": return valTmp;
+        case "+=": return `__arith("+", &(${cur}), &(${valTmp}), ${line})`;
+        case "-=": return `__arith("-", &(${cur}), &(${valTmp}), ${line})`;
+        case "*=": return `__arith("*", &(${cur}), &(${valTmp}), ${line})`;
+        case "/=": return `__arith("/", &(${cur}), &(${valTmp}), ${line})`;
+        case "%=": return `__arith("%", &(${cur}), &(${valTmp}), ${line})`;
+        case "<<=": return `__bitop("<<", &(${cur}), &(${valTmp}), ${line})`;
+        case ">>=": return `__bitop(">>", &(${cur}), &(${valTmp}), ${line})`;
+        default: return valTmp;
+      }
+    };
+    void plain;
+    if (t.k === "name" || (t.k === "unary" && t.op === "*")) {
+      const name = t.k === "name" ? t.name : t.expr?.name;
+      const r = name ? this.resolve(name) : null;
+      if (!r) { lines.push(`V::Null`); return `{\n${ind(lines, 1).join("\n")}\n}`; }
+      const cur = r.kind === "local" ? (r.cell ? `(*${r.rust}.borrow()).clone()` : `${r.rust}.clone()`) : (r.cell ? `__cap_cell_get(&caps, ${r.idx})` : `caps[${r.idx}].clone()`);
+      const descTy = r.kind === "local" ? r.ty : "unknown";
+      const intFast = family(descTy) === "int" && family(e.value?._ty ?? "unknown") === "int" && ["+=", "-=", "*=", "/=", "%="].includes(e.op);
+      let newTmp = valTmp;
+      if (intFast) {
+        const li = `__as_i64(&(${cur}), ${line})`;
+        const ri = `__as_i64(&(${valTmp}), ${line})`;
+        if (e.op === "+=") lines.push(`let ${(newTmp = this.temp())} = V::Int(${li}.wrapping_add(${ri}));`);
+        else if (e.op === "-=") lines.push(`let ${(newTmp = this.temp())} = V::Int(${li}.wrapping_sub(${ri}));`);
+        else if (e.op === "*=") lines.push(`let ${(newTmp = this.temp())} = V::Int(${li}.wrapping_mul(${ri}));`);
+        else if (e.op === "/=") lines.push(`let ${(newTmp = this.temp())} = __div_int(&(${cur}), &(${valTmp}), ${line});`);
+        else lines.push(`let ${(newTmp = this.temp())} = __mod_int(&(${cur}), &(${valTmp}), ${line});`);
+      } else {
+        lines.push(`let ${this.temp()} = ${arithFrom(cur)};`);
+        newTmp = lines[lines.length - 1].match(/let (__t\d+)/)?.[1] ?? valTmp;
+      }
+      if (r.kind === "local") lines.push(r.cell ? `*${r.rust}.borrow_mut() = ${newTmp};` : `${r.rust} = ${newTmp};`);
+      else if (r.cell) lines.push(`__cap_cell_set(&mut caps, ${r.idx}, ${newTmp});`);
+      else lines.push(`caps[${r.idx}] = ${newTmp};`);
+      lines.push(`V::Null`);
+      return `{\n${ind(lines, 1).join("\n")}\n}`;
+    }
+    if (t.k === "field") {
+      const oT = this.temp();
+      lines.unshift(`let ${oT} = ${this.genExpr(t.obj)};`);
+      if (/^\d+$/.test(t.name)) {
+        const idx = parseInt(t.name, 10);
+        const cur = `__elem(&${oT}, ${idx}, ${line})`;
+        lines.push(`let ${this.temp()} = ${arithFrom(cur)};`);
+        const newTmp = (lines[lines.length - 1].match(/let (__t\d+)/)?.[1] ?? valTmp);
+        lines.push(`__set_elem(&${oT}, ${idx}, ${newTmp}, ${line});`);
+      } else {
+        const cur = `__get_field(&${oT}, ${rustStr(t.name)}, ${line})`;
+        lines.push(`let ${this.temp()} = ${arithFrom(cur)};`);
+        const newTmp = (lines[lines.length - 1].match(/let (__t\d+)/)?.[1] ?? valTmp);
+        lines.push(`__set_field(&${oT}, ${rustStr(t.name)}, ${newTmp}, ${line});`);
+      }
+      lines.push(`V::Null`);
+      return `{\n${ind(lines, 1).join("\n")}\n}`;
+    }
+    if (t.k === "index") {
+      const oT = this.temp(), iT = this.temp();
+      lines.unshift(`let ${iT} = ${this.genExpr(t.idx)};`, `let ${oT} = ${this.genExpr(t.obj)};`);
+      const cur = `__idx(&${oT}, &${iT}, ${line})`;
+      lines.push(`let ${this.temp()} = ${arithFrom(cur)};`);
+      const newTmp = (lines[lines.length - 1].match(/let (__t\d+)/)?.[1] ?? valTmp);
+      lines.push(`__set_idx(&${oT}, &${iT}, ${newTmp}, ${line});`);
+      lines.push(`V::Null`);
+      return `{\n${ind(lines, 1).join("\n")}\n}`;
+    }
+    lines.push(`V::Null`);
+    return `{\n${ind(lines, 1).join("\n")}\n}`;
+  }
+
+  genStructLit(e: any): string {
+    const name = e.path[e.path.length - 1];
+    const prefix = e.path.length > 1 ? e.path[e.path.length - 2] : null;
+    const byName = new Map(e.fields.map((f: any) => [f.name, f.value]));
+    if (prefix && this.checker.enums.has(prefix) && this.checker.enums.get(prefix).has(name)) {
+      const def = this.checker.enums.get(prefix).get(name);
+      const fieldNames: string[] = def.structFields ? [...def.structFields.keys()] : [];
+      const parts = fieldNames.map((fn_) => `(${rustStr(fn_)}.to_string(), ${byName.has(fn_) ? this.genExpr(byName.get(fn_)) : "V::Null"})`);
+      return `__variant_fields(${rustStr(name)}, vec![${parts.join(", ")}])`;
+    }
+    const sdef = this.checker.structs.get(name);
+    if (!sdef) return `__arrv(vec![${e.fields.map((f: any) => this.genExpr(f.value)).join(", ")}])`;
+    const fieldOrder: string[] = sdef.tupleFields ? sdef.tupleFields.map((_: any, i: number) => String(i)) : [...sdef.fields.keys()];
+    const parts = fieldOrder.map((fn_) => `(${rustStr(fn_)}.to_string(), ${byName.has(fn_) ? this.genExpr(byName.get(fn_)) : "V::Null"})`);
+    return `__objv(${rustStr(name)}, vec![${parts.join(", ")}])`;
+  }
+
+  genClosure(e: any): string {
+    const id = 10000 + this.closureIds.size;
+    this.closureIds.set(e, id);
+    const savedLoops = this.loops;
+    this.loops = [];
+    const fakeNode = { params: e.params ?? [], body: e.body };
+    const ctx: RFnCtx = {
+      node: e, rustName: `__closure_${id}`, topName: null,
+      selfTail: false, fnLabel: null,
+      frames: [new Map()], captures: [], capMap: new Map(),
+      cellVars: computeCellVarsR(fakeNode), paramVars: [],
+    };
+    this.fnCtxs.push(ctx);
+    const fnName = `__closure_${id}`;
+    const paramLines: string[] = [];
+    (e.params ?? []).forEach((p: any, i: number) => {
+      const nm = p.name === "_" ? `_${i}` : p.name;
+      const cell = ctx.cellVars.has(nm);
+      const rust = `v_${sanitize(nm)}_${this.uid++}`;
+      const desc: RVar = { rust, cell, ty: p.ty ? typeStr(p.ty) : "unknown" };
+      ctx.frames[0].set(nm, desc);
+      ctx.paramVars.push(desc);
+      paramLines.push(cell
+        ? `let ${rust} = Rc::new(RefCell::new(args.get(${i}).cloned().unwrap_or(V::Null)));`
+        : `let mut ${rust} = args.get(${i}).cloned().unwrap_or(V::Null);`);
+    });
+    let bodyLines: string[];
+    if (e.body.k === "block") {
+      bodyLines = this.genBlock(e.body, "value");
+    } else {
+      bodyLines = [this.genExpr(e.body)];
+    }
+    this.fnCtxs.pop();
+    this.loops = savedLoops;
+    const lines: string[] = [];
+    lines.push(`fn ${fnName}(args: Vec<V>, mut caps: Vec<V>) -> V {`);
+    lines.push(...ind(paramLines, 1));
+    lines.push(...ind(bodyLines, 1));
+    lines.push(`}`);
+    this.closureFns.set(id, lines.join("\n"));
+    const capExprs = ctx.captures.map((c) => {
+      if (c.kind === "local" || c.kind === "cell-local") {
+        return c.cell ? `V::Cell(${c.rust}.clone())` : `${c.rust}.clone()`;
+      }
+      return `caps[${c.idx}].clone()`;
+    });
+    return `__closure(${id}, vec![${capExprs.join(", ")}])`;
+  }
+
+  genDispatch(): string {
+    const lines: string[] = [];
+    lines.push("fn __dispatch_method(recv: &V, name: &str, args: Vec<V>) -> Option<V> {");
+    lines.push("    let __t = __type_name(recv);");
+    lines.push("    match (__t.as_str(), name) {");
+    for (const f of this.fnList) {
+      if (f.kind !== "method") continue;
+      const call = f.node.async ? `__future(${f.rustName}(__a1, vec![]))` : `${f.rustName}(__a1, vec![])`;
+      lines.push(`        (${rustStr(f.owner)}, ${rustStr(f.node.name)}) => { let mut __a1 = vec![recv.clone()]; __a1.extend(args.into_iter()); Some(${call}) }`);
+    }
+    lines.push("        _ => match name {");
+    for (const f of this.fnList) {
+      if (f.kind !== "trait") continue;
+      const call = f.node.async ? `__future(${f.rustName}(__a1, vec![]))` : `${f.rustName}(__a1, vec![])`;
+      lines.push(`            ${rustStr(f.node.name)} => { let mut __a1 = vec![recv.clone()]; __a1.extend(args.into_iter()); Some(${call}) }`);
+    }
+    lines.push("            _ => None,");
+    lines.push("        },");
+    lines.push("    }");
+    lines.push("}");
+    return lines.join("\n");
+  }
+
+  genCallFn(): string {
+    const lines: string[] = [];
+    lines.push("fn __call_fn(id: usize, args: Vec<V>, caps: Vec<V>) -> V {");
+    lines.push("    match id {");
+    this.fnList.forEach((f, i) => {
+      lines.push(`        ${i} => ${f.rustName}(args, caps),`);
+    });
+    for (const [node, id] of [...this.closureIds.entries()].sort((a, b) => a[1] - b[1])) {
+      void node;
+      lines.push(`        ${id} => __closure_${id}(args, caps),`);
+    }
+    lines.push(`        _ => __trap("bad closure id", 0),`);
+    lines.push("    }");
+    lines.push("}");
+    return lines.join("\n");
+  }
+
+  genCall(e: any): string {
+    const f = e.f;
+    const line = e.sp?.line ?? 0;
+    const argStrs = () => (e.args ?? []).map((a: any) => this.genExpr(a));
+    if (f.k === "name" || f.k === "path") {
+      const parts = f.k === "path" ? f.parts : [f.name];
+      const last = parts[parts.length - 1];
+      const prefix = parts.length > 1 ? parts[parts.length - 2] : null;
+      if (f.k === "name") {
+        const loaded = this.loadName(f.name);
+        if (loaded !== null) return `__call_value(&(${loaded}), vec![${argStrs().join(", ")}])`;
+      }
+      if (last === "new" && prefix === "Map") return `__map_new()`;
+      if (last === "new" && prefix === "Vec") return `__arrv(vec![])`;
+      if (last === "new" && prefix === "String") return `__strv("")`;
+      if (["Some", "Ok", "Err", "None"].includes(last)) {
+        return `__variant(${rustStr(last)}, vec![${argStrs().join(", ")}])`;
+      }
+      if (prefix && this.checker.enums.has(prefix) && this.checker.enums.get(prefix).has(last)) {
+        return `__variant(${rustStr(last)}, vec![${argStrs().join(", ")}])`;
+      }
+      const sdef = this.checker.structs.get(last);
+      if (sdef?.tupleFields) {
+        const parts2 = argStrs().map((a: string, i: number) => `(${rustStr(String(i))}.to_string(), ${a})`);
+        return `__objv(${rustStr(last)}, vec![${parts2.join(", ")}])`;
+      }
+      if (f.k === "name") {
+        const b = this.genBuiltin(f.name, e, line);
+        if (b !== null) return b;
+      }
+      if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
+        const rn = this.fnByNode.get(e._sig.node)!;
+        const call = `${rn}(vec![${argStrs().join(", ")}], vec![])`;
+        return e._sig.node.async ? `__future(${call})` : call;
+      }
+      const q = this.fnByQualified.get(parts.join("::"));
+      if (q) {
+        const call = `${q}(vec![${argStrs().join(", ")}], vec![])`;
+        const node = this.fnList.find((x) => x.rustName === q)?.node;
+        return node?.async ? `__future(${call})` : call;
+      }
+      return `__call_value(&(${this.genExpr(f)}), vec![${argStrs().join(", ")}])`;
+    }
+    return `__call_value(&(${this.genExpr(f)}), vec![${argStrs().join(", ")}])`;
+  }
+
+  genBuiltin(name: string, e: any, line: number): string | null {
+    const a = (e.args ?? []).map((x: any) => this.genExpr(x));
+    const s = (i: number, def = `V::Null`) => `__as_str(&(${a[i] ?? def}))`;
+    switch (name) {
+      case "len": return `V::Int(__len(&(${a[0] ?? "V::Null"}), ${line}))`;
+      case "count": return `V::Int(__len(&(${a[0] ?? "V::Null"}), ${line}))`;
+      case "str": return `__to_str_v(&(${a[0] ?? "V::Null"}))`;
+      case "int": return `__cast(&(${a[0] ?? "V::Null"}), "i64", ${line})`;
+      case "float": return `__cast(&(${a[0] ?? "V::Null"}), "f64", ${line})`;
+      case "abs": return `__abs_val(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "sqrt": return `__sqrt_val(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "min": return `__minmax(vec![${a.join(", ")}], true, ${line})`;
+      case "max": return `__minmax(vec![${a.join(", ")}], false, ${line})`;
+      case "pow": return `__pow_val(&(${a[0] ?? "V::Null"}), &(${a[1] ?? "V::Null"}), ${line})`;
+      case "input": case "read_line": return `__input()`;
+      case "args": return `__args_v()`;
+      case "exit": return `__exit_at(&(${a[0] ?? "V::Int(0)"}), ${line})`;
+      case "panic": return `__trap(&__disp(&(${a[0] ?? `__strv("explicit panic")`})), ${line})`;
+      case "env": return `__env(&${s(0)})`;
+      case "env_or": return `__env_or(&${s(0)}, &${s(1)})`;
+      case "set_env": return `__set_env(&${s(0)}, &${s(1)})`;
+      case "time_ms": return `__time_ms()`;
+      case "sleep_ms": return `{ __sleep_ms(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line})); V::Null }`;
+      case "sleep_async": return `__sleep_async(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}))`;
+      case "random_i64": return `__rand_i64(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), ${line})`;
+      case "read_file": return `__read_file(&${s(0)})`;
+      case "write_file": return `__write_file(&${s(0)}, &${s(1)})`;
+      case "list_dir": return `__list_dir(&${s(0)})`;
+      case "mkdir": return `__mkdir(&${s(0)})`;
+      case "remove_file": return `__remove_file(&${s(0)})`;
+      case "path_exists": return `__path_exists(&${s(0)})`;
+      case "is_dir": return `__is_dir(&${s(0)})`;
+      case "path_join": return `__path_join(&${s(0)}, &${s(1)})`;
+      case "path_name": return `__path_name(&${s(0)})`;
+      case "path_ext": return `__path_ext(&${s(0)})`;
+      case "now_iso": return `__now_iso()`;
+      case "sha256_hex": return `__sha256_hex(&${s(0)})`;
+      case "hmac_sha256_hex": return `__hmac_sha256_hex(&${s(0)}, &${s(1)})`;
+      case "pbkdf2_hex": return `__pbkdf2_hex(&${s(0)}, &${s(1)}, __as_i64(&(${a[2] ?? "V::Int(1)"}), ${line}))`;
+      case "password_hash": return `__password_hash(&${s(0)})`;
+      case "password_verify": return `__password_verify(&${s(0)}, &${s(1)})`;
+      case "secure_compare": return `__secure_compare(&${s(0)}, &${s(1)})`;
+      case "crypto_random_hex": return `__crypto_random_hex(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}))`;
+      case "keygen_hex": return `__keygen_hex()`;
+      case "aes_gcm_encrypt": case "aes_gcm_decrypt": return `__aes_unavailable()`;
+      case "pq_keygen": return `__pq_keygen(&${s(0)})`;
+      case "pq_public": return `__pq_public(&${s(0)})`;
+      case "pq_sign": return `__pq_sign(&${s(0)}, &${s(1)})`;
+      case "pq_verify": return `__pq_verify(&${s(0)}, &${s(1)}, &${s(2)})`;
+      case "base64_encode": return `__b64_encode_str(&(${a[0] ?? "V::Null"}))`;
+      case "base64_decode": return `{ match __b64_decode(&${s(0)}) { Some(b) => __result_ok(V::Str(String::from_utf8_lossy(&b).to_string())), None => __result_err("invalid base64") } }`;
+      case "gzip_b64": case "gunzip_b64": case "regex_test": case "regex_find": case "regex_replace":
+        return `__unavailable(${rustStr(name)})`;
+      case "run_command": return `__run_command(&${s(0)})`;
+      case "http_get": return `__http_get(&${s(0)})`;
+      case "http_post": return `__http_post(&${s(0)}, &${s(1)}, &${s(2)})`;
+      case "http_get_async": return `__http_get_async(&${s(0)})`;
+      case "http_post_async": return `__http_post_async(&${s(0)}, &${s(1)}, &${s(2)})`;
+      case "json_parse": return `__json_parse(&${s(0)})`;
+      case "json_stringify": return `V::Str(__json_stringify(&(${a[0] ?? "V::Null"})))`;
+      case "serve": return `__serve(__as_i64(&(${a[0] ?? "V::Int(3000)"}), ${line}), ${a[1] ?? "V::Null"})`;
+      case "serve_ws": return `__trap("serve_ws unavailable in AOT backend - use --native (JS) backend", ${line})`;
+      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close":
+        return `__trap(${rustStr(name + " unavailable in AOT backend - use --native (JS) backend (synchronous SQLite)")}, ${line})`;
+      case "respond": return `__respond(__as_i64(&(${a[0] ?? "V::Int(200)"}), ${line}), &${s(1)})`;
+      case "html_response": return `__html_response(&${s(0)})`;
+      case "json_response": return `__json_response(&(${a[0] ?? "V::Null"}))`;
+      case "file_response": return `__file_response(&${s(0)})`;
+      case "with_header": return `__with_header(&(${a[0] ?? "V::Null"}), &${s(1)}, &${s(2)})`;
+      case "with_cors": return `__with_cors(&(${a[0] ?? "V::Null"}))`;
+      case "static_response": return `__static_response(&${s(0)}, &${s(1)})`;
+      default: return null;
+    }
+  }
+
+  genMethod(e: any): string {
+    const line = e.sp?.line ?? 0;
+    const obj = this.genExpr(e.obj);
+    const args = (e.args ?? []).map((a: any) => this.genExpr(a));
+    if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
+      const rn = this.fnByNode.get(e._sig.node)!;
+      const call = `${rn}(vec![${obj}, ${args.join(", ")}], vec![])`;
+      return e._sig.node.async ? `__future(${call})` : call;
+    }
+    const ot: string = e.obj?._ty ?? "unknown";
+    const b = baseType(ot);
+    if ((e.name === "len" || e.name === "count") && !this.checker.structs.has(b)) return `V::Int(__len(&(${obj}), ${line}))`;
+    if (e.name === "is_empty" && !this.checker.structs.has(b)) return `__boolv(__len(&(${obj}), ${line}) == 0)`;
+    if (e.name === "push" && !this.checker.structs.has(b)) return `__push(&(${obj}), ${args[0] ?? "V::Null"}, ${line})`;
+    if (e.name === "pop" && !this.checker.structs.has(b)) return `__pop_v(&(${obj}), ${line})`;
+    return `__callm(&(${obj}), ${rustStr(e.name)}, vec![${args.join(", ")}], ${line})`;
+  }
+
+  genMacro(e: any): string {
+    const line = e.sp?.line ?? 0;
+    const a = (e.args ?? []).map((x: any) => this.genExpr(x));
+    switch (e.name) {
+      case "println": return a.length ? `__print(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__print("", vec![])`;
+      case "print": return a.length ? `__print_raw(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__print_raw("", vec![])`;
+      case "eprintln": return a.length ? `__eprint(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__eprint("", vec![])`;
+      case "eprint": return a.length ? `__eprint_raw(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__eprint_raw("", vec![])`;
+      case "format": return a.length ? `__format_str(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__format_str("", vec![])`;
+      case "assert": return `{ __assert(__truthy(&(${a[0] ?? "V::Bool(true)"})), &${a[1] ? `__as_str(&(${a[1]}))` : `__strv("assertion failed")`}, ${line}); V::Null }`;
+      case "assert_eq": return `{ __assert_eq(&(${a[0] ?? "V::Null"}), &(${a[1] ?? "V::Null"}), &${a[2] ? `__as_str(&(${a[2]}))` : `__strv("assertion failed: left != right")`}, ${line}); V::Null }`;
+      case "assert_ne": return `{ __assert_ne(&(${a[0] ?? "V::Null"}), &(${a[1] ?? "V::Null"}), &${a[2] ? `__as_str(&(${a[2]}))` : `__strv("assertion failed: left == right")`}, ${line}); V::Null }`;
+      case "panic": case "todo": case "unreachable": return `__trap(&__disp(&(${a[0] ?? `__strv(${rustStr(e.name)})`})), ${line})`;
+      case "vec": return `__arrv(vec![${a.join(", ")}])`;
+      case "dbg": return `__dbg_value(${a[0] ?? "V::Null"})`;
+      default: return `V::Null`;
+    }
+  }
+}
+
+

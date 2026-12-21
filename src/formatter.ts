@@ -33,7 +33,7 @@ function formatParams(params: any[]): string {
     if (p.selfKind === "ref") return "&self";
     if (p.selfKind === "mutref") return "&mut self";
     if (p.selfKind === "self") return "self";
-    return (p.mut ? "mut " : "") + p.name + (p.ty ? `: ${formatType(p.ty)}` : "");
+    return (p.secret ? "secret " : "") + (p.mut ? "mut " : "") + p.name + (p.ty ? `: ${formatType(p.ty)}` : "");
   }).join(", ");
 }
 
@@ -49,7 +49,11 @@ function formatContracts(c: any, level: number): string {
 
 export function formatItem(item: any, level: number): string {
   const pad = ind(level);
-  let out = attrsLines(item.attrs, level);
+  let out = "";
+  if (item.doc) {
+    for (const line of String(item.doc).split("\n")) out += `${pad}/// ${line}\n`;
+  }
+  out += attrsLines(item.attrs, level);
   const pub = item.pub ? "pub " : "";
   switch (item.k) {
     case "fn": {
@@ -130,7 +134,7 @@ function formatStmt(st: any, level: number): string {
   const pad = ind(level);
   switch (st.k) {
     case "let": {
-      let s = `${pad}let ${formatPattern(st.pat)}`;
+      let s = `${pad}let ${st.secret ? "secret " : ""}${formatPattern(st.pat)}`;
       if (st.ty) s += `: ${formatType(st.ty)}`;
       if (st.init) s += ` = ${formatExpr(st.init, level, 0)}`;
       return s + ";";

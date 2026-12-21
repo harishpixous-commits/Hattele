@@ -20,7 +20,7 @@ const BIN_PREC: Record<string, number> = {
 const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>="]);
 
 export class Parser {
-  toks: Tok[]; i = 0; lex: Lexer; noStructLit = 0;
+  toks: Tok[]; i = 0; lex: Lexer; noStructLit = 0; docIdx = 0;
   constructor(toks: Tok[], lex: Lexer) { this.toks = toks; this.lex = lex; }
 
   peek(k = 0): Tok { return this.toks[Math.min(this.i + k, this.toks.length - 1)]; }
@@ -171,16 +171,32 @@ export class Parser {
     this.err(`expected a type but found '${this.describe(t)}'`);
   }
 
+  takeDocFor(nextLine: number): string | null {
+    const docs = this.lex.docComments ?? [];
+    const taken: string[] = [];
+    while (this.docIdx < docs.length && docs[this.docIdx].line < nextLine) {
+      taken.push(docs[this.docIdx].text);
+      this.docIdx++;
+    }
+    if (!taken.length) return null;
+    // only attach when the block is contiguous with the item (ends on prev line)
+    const lastLine = docs[this.docIdx - 1].line;
+    if (lastLine === nextLine - 1 || lastLine === nextLine) return taken.join("\n");
+    return null;
+  }
+
   parseProgram(): any {
     const items: any[] = [];
     const imports: any[] = [];
     const crateAttrs: string[] = [];
     while (!this.at("eof")) {
+      const doc = this.takeDocFor(this.peek().line);
       const attrs = this.parseAttrs();
       const inner = this.lastAttrInner;
       if (attrs.length && inner && items.length === 0 && imports.length === 0) crateAttrs.push(...attrs);
       if (this.at("eof")) break;
       const item = this.parseItem(inner ? [] : attrs);
+      if (doc) item.doc = doc;
       if (item.k === "use") imports.push(item);
       else items.push(item);
     }
@@ -190,7 +206,7 @@ export class Parser {
   parseItem(attrs: string[]): any {
     const t = this.peek();
     const pubTok = this.eat("pub");
-    if (this.at("fn")) return this.parseFn(attrs, !!pubTok, false);
+    if (this.at("fn") || (this.atId("async") && this.peek(1).t === "fn")) return this.parseFn(attrs, !!pubTok, false);
     if (this.at("struct")) return this.parseStruct(attrs, !!pubTok);
     if (this.at("enum")) return this.parseEnum(attrs, !!pubTok);
     if (this.at("impl")) return this.parseImpl(attrs);
@@ -373,12 +389,13 @@ export class Parser {
         params.push({ name: "self", ty, selfKind, sp: span(st) });
       } else {
         let mut = false;
+        const secretParam = !!this.eatId("secret");
         if (this.at("mut")) { this.next(); mut = true; }
         const nm = this.next();
         if (!(nm.t === "id" || nm.t === "_")) this.err(`expected a parameter name but found '${this.describe(nm)}'`, nm);
         let ty = null;
         if (this.eat(":")) ty = this.parseType();
-        params.push({ name: nm.t === "_" ? "_" : this.name(nm), ty, selfKind: null, mut, sp: span(nm) });
+        params.push({ name: nm.t === "_" ? "_" : this.name(nm), ty, selfKind: null, mut, secret: secretParam, sp: span(nm) });
       }
       if (!this.eat(",")) break;
       t; // silence
@@ -388,6 +405,7 @@ export class Parser {
   }
 
   parseFn(attrs: string[], pub: boolean, unsafe: boolean, traitDecl = false): any {
+    const asyncTok = this.eatId("async");
     const kw = this.expect("fn");
     const nmTok = this.peek();
     let name = "<anon>";
@@ -408,7 +426,7 @@ export class Parser {
     if (traitDecl && this.eat(";")) body = null;
     else if (this.eat(";")) body = null;
     else body = this.parseBlock();
-    return { k: "fn", name, generics, params, ret, contracts, body, attrs, pub, unsafe, sp: span(kw) };
+    return { k: "fn", name, generics, params, ret, contracts, body, attrs, pub, unsafe, async: !!asyncTok, sp: span(kw) };
   }
 
   parseImpl(attrs: string[]): any {
@@ -450,7 +468,6 @@ export class Parser {
   parseFnForImpl(attrs: string[]): any {
     this.eat("pub");
     this.eat("unsafe");
-    this.eat("async");
     return this.parseFn(attrs, true, false);
   }
 
@@ -520,13 +537,14 @@ export class Parser {
     const t = this.peek();
     if (this.at("let")) {
       const kw = this.next();
+      const secretTok = this.eatId("secret");
       const pat = this.parsePattern();
       let ty = null;
       if (this.eat(":")) ty = this.parseType();
       let init = null;
       if (this.eat("=")) init = this.parseExpr();
       this.expect(";");
-      stmts.push({ k: "let", pat, ty, init, sp: span(kw) });
+      stmts.push({ k: "let", pat, ty, init, secret: !!secretTok, sp: span(kw) });
       return null;
     }
     if (this.at("return")) {
@@ -763,6 +781,10 @@ export class Parser {
         if (nt.t === "id") {
           this.next();
           const mname = this.name(nt);
+          if (mname === "await" && !this.at("(")) {
+            expr = { k: "await", expr, sp: span(nt) };
+            continue;
+          }
           // turbofish ::<...>(...)
           let turbo: any[] | null = null;
           if (this.at("::") && this.peek(1).t === "<") {
@@ -851,6 +873,11 @@ export class Parser {
       const b = this.parseBlock();
       b.unsafe = true;
       return b;
+    }
+    if (this.atId("async") && this.peek(1).t === "{") {
+      this.next();
+      const body = this.parseBlock();
+      return { k: "asyncblock", body, sp: span(t) };
     }
     if (t.t === "||") {
       // empty-param closure || expr

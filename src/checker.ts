@@ -74,8 +74,8 @@ export function substType(t: string, map: Map<string, string>): string {
   return out;
 }
 
-interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string }
-interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any }
+interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string; async?: boolean }
+interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any; tainted?: boolean; secret?: boolean }
 
 export class Checker {
   diags: Diag[] = [];
@@ -92,9 +92,17 @@ export class Checker {
 
   verifyCache?: Map<string, Obligation[]>;
   private _registryFp: string | null = null;
-  constructor(public program: any, opts?: { verifyCache?: Map<string, Obligation[]> }) {
+  private _deferVerify = false;
+  private _verifyOnly = false;
+  constructor(public program: any, opts?: { verifyCache?: Map<string, Obligation[]>; deferVerify?: boolean }) {
     this.verifyCache = opts?.verifyCache;
+    this._deferVerify = !!opts?.deferVerify;
     this.collect();
+  }
+  verifyAllDeferred() {
+    this._verifyOnly = true;
+    for (const f of collectCheckableFns(this.program)) this.verifyFnCached(f.node, f.owner);
+    this._verifyOnly = false;
   }
   registryFingerprint(): string {
     if (this._registryFp !== null) return this._registryFp;
@@ -107,6 +115,7 @@ export class Checker {
     return this._registryFp;
   }
   verifyFnCached(node: any, owner: string) {
+    if (this._deferVerify && !this._verifyOnly) return;
     if (!this.verifyCache || !node.body) { this.verifyFn(node, owner); return; }
     const key = this.registryFingerprint() + "\n" + exprSig(node);
     const hit = this.verifyCache.get(key);
@@ -190,6 +199,7 @@ export class Checker {
       ret: node.ret ? this.resolveAlias(typeStr(node.ret)) : "unknown",
       generics: node.generics ?? [],
       node, owner,
+      async: !!node.async,
     });
 
     // consts (including impl consts under Type::NAME)
@@ -314,7 +324,7 @@ export class Checker {
     const env = new Map<string, VarInfo>();
     for (const p of node.params) {
       if (p.selfKind) env.set("self", { ty: owner || "unknown", mut: p.selfKind === "mutref", sp: p.sp });
-      else if (p.name !== "_") env.set(p.name, { ty: this.paramType(p, new Set(node.generics ?? [])), mut: !!p.mut, sp: p.sp });
+      else if (p.name !== "_") env.set(p.name, { ty: this.paramType(p, new Set(node.generics ?? [])), mut: !!p.mut, sp: p.sp, secret: !!p.secret });
     }
     // contracts scope
     const cenv = [new Map(env)];
@@ -403,6 +413,8 @@ export class Checker {
           if (!cur) continue;
           if (v.moved) cur.moved = true;
           if (v.used) cur.used = true;
+          if (v.tainted) cur.tainted = true;
+          if (v.secret) cur.secret = true;
         }
       }
     }
@@ -415,15 +427,15 @@ export class Checker {
     return null;
   }
 
-  bindPattern(pat: any, ty: string, scopes: Map<string, VarInfo>[], sp: any) {
+  bindPattern(pat: any, ty: string, scopes: Map<string, VarInfo>[], sp: any, tainted = false) {
     const scope = scopes[scopes.length - 1];
     switch (pat.k) {
-      case "pname": scope.set(pat.name, { ty, mut: !!pat.mut, sp: pat.sp }); break;
+      case "pname": scope.set(pat.name, { ty, mut: !!pat.mut, sp: pat.sp, tainted }); break;
       case "pwild": break;
-      case "pref": this.bindPattern(pat.inner, ty.replace(/^&mut\s|^&/, ""), scopes, sp); break;
+      case "pref": this.bindPattern(pat.inner, ty.replace(/^&mut\s|^&/, ""), scopes, sp, tainted); break;
       case "ptuple": {
         const elems = ty.startsWith("(") && ty.endsWith(")") ? typeArgsOf("(" + ty + ")").length ? this.splitTuple(ty) : [] : [];
-        pat.elems.forEach((e: any, i: number) => this.bindPattern(e, elems[i] ?? "unknown", scopes, sp));
+        pat.elems.forEach((e: any, i: number) => this.bindPattern(e, elems[i] ?? "unknown", scopes, sp, tainted));
         break;
       }
       case "pstruct": {
@@ -431,7 +443,7 @@ export class Checker {
         const sdef = this.structs.get(sname) ?? this.structs.get(baseType(ty));
         for (const f of pat.fields) {
           const ft = sdef?.fields.get(f.name) ?? "unknown";
-          this.bindPattern(f.pat, ft, scopes, sp);
+          this.bindPattern(f.pat, ft, scopes, sp, tainted);
         }
         break;
       }
@@ -443,7 +455,7 @@ export class Checker {
         if (enumTy === "Option") argTys = [typeArgsOf(ty)[0] ?? "unknown"];
         else if (enumTy === "Result") argTys = vname === "Ok" ? [typeArgsOf(ty)[0] ?? "unknown"] : [typeArgsOf(ty)[1] ?? "unknown"];
         else if (found) argTys = found.def.fields ?? [];
-        pat.args?.forEach((a: any, i: number) => this.bindPattern(a, argTys[i] ?? "unknown", scopes, sp));
+        pat.args?.forEach((a: any, i: number) => this.bindPattern(a, argTys[i] ?? "unknown", scopes, sp, tainted));
         break;
       }
       case "pname_or_variant": {
@@ -451,7 +463,7 @@ export class Checker {
         // unit-variant patterns (None, Ok handled above) don't bind; others bind,
         // unless the name is a known unit variant of some enum and capitalized.
         if (found && /^[A-Z]/.test(pat.name) && (found.def.fields?.length ?? 0) === 0) break;
-        scope.set(pat.name, { ty, mut: false, sp: pat.sp });
+        scope.set(pat.name, { ty, mut: false, sp: pat.sp, tainted });
         break;
       }
       case "plit": case "prange": break;
@@ -500,7 +512,7 @@ export class Checker {
           const f = this.findVariant(e.name)!;
           ty = f.enumName === "Option" ? "Option<unknown>" : f.enumName === "Result" ? "Result<unknown, unknown>" : f.enumName;
         } else if (this.fns.has(e.name) || this.methodsHas(e.name)) ty = "closure";
-        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command"].includes(e.name)) ty = "closure";
+        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "sleep_async", "http_get_async", "http_post_async", "serve_ws"].includes(e.name)) ty = "closure";
         else {
           this.error(`cannot find value \`${e.name}\` in this scope`, e.sp, "unknown-name");
           ty = "unknown";
@@ -607,7 +619,7 @@ export class Checker {
         const it = this.infer(e.iter, "unknown", scopes, ctx);
         const elem = this.iterElemType(it, e.iter);
         scopes.push(new Map());
-        this.bindPattern(e.pat, elem, scopes, e.sp);
+        this.bindPattern(e.pat, elem, scopes, e.sp, this.taintOf(e.iter, scopes));
         ctx.loopDepth++;
         this.inferBlock(e.body, "()", scopes, ctx);
         ctx.loopDepth--;
@@ -633,6 +645,21 @@ export class Checker {
         const t = this.infer(e.expr, "bool", scopes, ctx);
         if (family(t) === "int" || family(t) === "float") this.warn("prove!{} should be a predicate (bool)", e.sp, "prove-type");
         ty = "()";
+        break;
+      }
+      case "await": {
+        const ot = this.infer(e.expr, "unknown", scopes, ctx);
+        if (baseType(ot) === "Future") ty = typeArgsOf(ot)[0] ?? "unknown";
+        else {
+          if (family(ot) !== "unknown") this.error("await on a non-future value (use .await on Future<T> from an async fn or async builtin)", e.sp, "await-non-future");
+          ty = "unknown";
+        }
+        break;
+      }
+      case "asyncblock": {
+        const innerExpected = baseType(expected) === "Future" ? (typeArgsOf(expected)[0] ?? "unknown") : "unknown";
+        const bt = this.inferBlock(e.body, innerExpected, scopes, ctx);
+        ty = `Future<${bt}>`;
         break;
       }
       case "try": {
@@ -778,6 +805,10 @@ export class Checker {
     }
     const vt = this.infer(e.value, targetTy, scopes, ctx);
     if (e.value?.k === "name" && !(tgt.k === "name" && tgt.name === e.value.name)) this.markMoved(e.value, scopes);
+    if (tgt.k === "name") {
+      const tv = this.lookup(scopes, tgt.name);
+      if (tv) { tv.tainted = this.taintOf(e.value, scopes); tv.secret = this.secretOf(e.value, scopes); }
+    }
     if (e.op !== "=" && family(targetTy) !== "unknown" && family(targetTy) !== family(vt) && !(family(targetTy) === "int" && family(vt) === "int")) {
       // lenient: int family mixes are fine
     }
@@ -791,6 +822,44 @@ export class Checker {
     let ret = substType(sig.ret, map);
     if (ret === "Self") ret = baseType(selfTy ?? sig.owner ?? "unknown");
     return ret;
+  }
+
+  taintOf(e: any, scopes: Map<string, VarInfo>[]): boolean {
+    if (!e || typeof e !== "object") return false;
+    if (e.k === "name") return !!this.lookup(scopes, e.name)?.tainted;
+    if (e.k === "cast") {
+      const tt = typeStr(e.ty);
+      const f = family(tt);
+      if (f === "int" || f === "float" || f === "bool") return false;
+      return this.taintOf(e.expr, scopes);
+    }
+    if (e.k === "field" && baseType(e.obj?._ty ?? "") === "Request") return true;
+    const callee = e.k === "call" ? calleeSimpleName(e) : null;
+    if (callee && SANITIZER_BUILTINS.has(callee)) return false;
+    if (callee && TAINT_SOURCE_BUILTINS.has(callee)) return true;
+    if (e.k === "call" && e.f?.k === "name" && TAINT_SOURCE_BUILTINS.has(e.f.name)) return true;
+    for (const k in e) {
+      if (k === "sp" || k.startsWith("_")) continue;
+      const v = e[k];
+      if (Array.isArray(v)) { if (v.some((x: any) => this.taintOf(x, scopes))) return true; }
+      else if (v && typeof v === "object" && this.taintOf(v, scopes)) return true;
+    }
+    return false;
+  }
+
+  secretOf(e: any, scopes: Map<string, VarInfo>[]): boolean {
+    if (!e || typeof e !== "object") return false;
+    if (e.k === "name") return !!this.lookup(scopes, e.name)?.secret;
+    const callee = e.k === "call" ? calleeSimpleName(e) : null;
+    if (callee && SECRET_SANITIZERS.has(callee)) return false;
+    if (callee && (callee === "env" || callee === "env_or")) return true;
+    for (const k in e) {
+      if (k === "sp" || k.startsWith("_")) continue;
+      const v = e[k];
+      if (Array.isArray(v)) { if (v.some((x: any) => this.secretOf(x, scopes))) return true; }
+      else if (v && typeof v === "object" && this.secretOf(v, scopes)) return true;
+    }
+    return false;
   }
 
   inferCall(e: any, expected: string, scopes: Map<string, VarInfo>[], ctx: any): string {
@@ -834,6 +903,15 @@ export class Checker {
       e.args.forEach((a: any, i: number) => this.infer(a, fields[i] ?? "unknown", scopes, ctx));
       return found.enumName === "Option" ? "Option<unknown>" : found.enumName === "Result" ? "Result<unknown, unknown>" : found.enumName;
     }
+    // taint sinks: dangerous builtins must not receive tainted data in sink positions
+    if (f.k === "name" && TAINT_SINKS[calleeName ?? ""]) {
+      for (const argIdx of TAINT_SINKS[calleeName!]) {
+        const a = e.args[argIdx];
+        if (a && this.taintOf(a, scopes)) {
+          this.error("tainted data flows into " + calleeName + " — sanitize it (int(), hashing, encoding) or use bound parameters", a.sp, "tainted-sink");
+        }
+      }
+    }
     // builtins by name
     if (calleeName && !calleeName.includes("::")) {
       const b = this.inferBuiltinCall(calleeName, e, scopes, ctx, expected);
@@ -853,7 +931,8 @@ export class Checker {
       });
       for (let i = sig.params.length; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
       e._sig = sig;
-      return this.substFromSig(sig, argTys);
+      const r = this.substFromSig(sig, argTys);
+      return sig.async ? `Future<${r}>` : r;
     }
     // variable function value / unknown callee
     if (f.k === "name" || f.k === "path") {
@@ -893,6 +972,12 @@ export class Checker {
       for (let i = 2; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
       return "()";
     }
+    if (name === "serve_ws") {
+      if (e.args[0]) this.infer(e.args[0], "i64", scopes, ctx);
+      if (e.args[1]) this.inferLambdaWith(e.args[1], ["str"], scopes, ctx);
+      for (let i = 2; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
+      return "()";
+    }
     const builtinRet: Record<string, string> = {
       len: "usize", input: "str", read_line: "str", args: "Vec<str>",
       exit: "never", panic: "never",
@@ -913,6 +998,14 @@ export class Checker {
       regex_test: "bool", regex_find: "str", regex_replace: "str",
       run_command: "Result<str, str>",
       http_get: "Result<str, str>", http_post: "Result<str, str>",
+      sleep_async: "Future<i64>", http_get_async: "Future<Result<str, str>>", http_post_async: "Future<Result<str, str>>",
+      serve_ws: "()",
+      secure_compare: "bool", crypto_random_hex: "str", keygen_hex: "str",
+      hmac_sha256_hex: "str", pbkdf2_hex: "str",
+      password_hash: "str", password_verify: "bool",
+      aes_gcm_encrypt: "Result<str, str>", aes_gcm_decrypt: "Result<str, str>",
+      pq_keygen: "Result<str, str>", pq_public: "Result<str, str>",
+      pq_sign: "Result<str, str>", pq_verify: "bool",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }
@@ -981,7 +1074,8 @@ export class Checker {
       if (args.length !== expN) this.error(`method \`${name}\` takes ${expN} argument${expN === 1 ? "" : "s"} but ${args.length} supplied`, e.sp, "arity");
       e._sig = sig;
       e._owner = b;
-      return this.substFromSig(sig, argTys, ot);
+      const r = this.substFromSig(sig, argTys, ot);
+      return sig.async ? `Future<${r}>` : r;
     }
     // native methods
     const native = this.nativeMethodType(ot, name, args, scopes, ctx, e);
@@ -1158,7 +1252,13 @@ export class Checker {
         const it = st.init ? this.infer(st.init, annot, scopes, ctx) : annot;
         if (st.init?.k === "name") this.markMoved(st.init, scopes);
         const bindTy = annot !== "unknown" ? annot : it;
-        this.bindPattern(st.pat, bindTy, scopes, st.sp);
+        this.bindPattern(st.pat, bindTy, scopes, st.sp, st.init ? this.taintOf(st.init, scopes) : false);
+        if (st.secret) {
+          for (const nm of patternNames(st.pat)) {
+            const vv = this.lookup(scopes, nm);
+            if (vv) vv.secret = true;
+          }
+        }
         st._ty = bindTy;
       } else if (st.k === "exprstmt") {
         const et = this.infer(st.expr, "unknown", scopes, ctx);
@@ -1245,7 +1345,7 @@ export class Checker {
         }
       }
       scopes.push(new Map());
-      for (const pat of arm.pats) this.bindPattern(pat, st, scopes, pat.sp);
+      for (const pat of arm.pats) this.bindPattern(pat, st, scopes, pat.sp, this.taintOf(e.scrut, scopes));
       if (arm.guard) {
         const gt = this.infer(arm.guard, "bool", scopes, ctx);
         if (family(gt) === "int" || family(gt) === "float") this.error("match guard must be bool", arm.guard.sp, "cond-type");
@@ -1289,7 +1389,10 @@ export class Checker {
   inferMacro(e: any, expected: string, scopes: Map<string, VarInfo>[], ctx: any): string {
     const name = e.name;
     if (name === "println" || name === "print" || name === "eprintln" || name === "eprint") {
-      e.args.forEach((a: any, i: number) => this.infer(a, i === 0 ? "str" : "unknown", scopes, ctx));
+      e.args.forEach((a: any, i: number) => {
+        this.infer(a, i === 0 ? "str" : "unknown", scopes, ctx);
+        if (i > 0 && this.secretOf(a, scopes)) this.warn("secret value printed to output", a.sp, "secret-print");
+      });
       return "()";
     }
     if (name === "assert_eq" || name === "assert_ne") {
@@ -2020,6 +2123,21 @@ export class Checker {
   }
 }
 
+export function collectCheckableFns(program: any): { node: any; owner: string }[] {
+  const out: { node: any; owner: string }[] = [];
+  const visit = (items: any[]) => {
+    for (const item of items ?? []) {
+      if (item.k === "fn" && item.body) out.push({ node: item, owner: "" });
+      else if (item.k === "impl") {
+        const owner = baseType(typeStr(item.forType));
+        for (const sub of item.items ?? []) if (sub.k === "fn" && sub.body) out.push({ node: sub, owner });
+      } else if (item.k === "mod" && item.inline) visit(item.inline);
+    }
+  };
+  visit(program?.items ?? []);
+  return out;
+}
+
 export interface Interval { lo: number; hi: number }
 export type Tri = boolean | null;
 export const I64_MIN = -(2 ** 53) + 1; // exact-integer JS number range used as Hattele's checked i64 envelope
@@ -2071,6 +2189,32 @@ function cmpInterval(op: string, a: Interval, b: Interval, le: any, re: any, exc
       return null;
     }
     default: return null;
+  }
+}
+const SANITIZER_BUILTINS = new Set(["sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "base64_encode", "json_stringify", "int", "float", "len", "secure_compare", "crypto_random_hex", "keygen_hex", "now_iso", "time_ms", "random_i64", "pq_sign", "pq_public", "pq_keygen"]);
+const SECRET_SANITIZERS = new Set(["sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "secure_compare", "pq_sign"]);
+const TAINT_SOURCE_BUILTINS = new Set(["input", "read_line", "env", "env_or", "http_get", "http_post", "http_get_async", "http_post_async", "read_file", "run_command", "list_dir"]);
+const TAINT_SINKS: Record<string, number[]> = {
+  run_command: [0],
+  db_exec: [1], db_run: [1], db_query: [1], db_query_p: [1],
+  write_file: [0], read_file: [0], remove_file: [0], mkdir: [0],
+  http_get: [0], http_get_async: [0], http_post: [0], http_post_async: [0],
+};
+function calleeSimpleName(e: any): string | null {
+  const f = e?.f;
+  if (f?.k === "name") return f.name;
+  if (f?.k === "path") return f.parts[f.parts.length - 1];
+  return null;
+}
+export function patternNames(pat: any): string[] {
+  if (!pat) return [];
+  switch (pat.k) {
+    case "pname": case "pname_or_variant": return [pat.name];
+    case "ptuple": return (pat.elems ?? []).flatMap(patternNames);
+    case "pref": return patternNames(pat.inner);
+    case "pvariant": return (pat.args ?? []).flatMap(patternNames);
+    case "pstruct": return (pat.fields ?? []).flatMap((f: any) => patternNames(f.pat));
+    default: return [];
   }
 }
 export function exprLenKey(e: any): string | null {

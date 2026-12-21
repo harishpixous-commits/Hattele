@@ -30,6 +30,7 @@ export class LexError extends Error {
 export class Lexer {
   symbols: string[] = [];
   private symMap = new Map<string, number>();
+  docComments: { text: string; line: number; s: number; e: number }[] = [];
 
   intern(name: string): number {
     let id = this.symMap.get(name);
@@ -67,6 +68,15 @@ export class Lexer {
       if (code === 10) { i++; line++; col = 1; continue; }
       // comments
       if (ch === "/" && src[i + 1] === "/") {
+        // doc comments /// (but not ////) are recorded for parser/docgen
+        if (src[i + 2] === "/" && src[i + 3] !== "/") {
+          const ds = i, dline = line;
+          let j = i + 3;
+          while (j < n && src[j] !== "\n") j++;
+          let text = src.slice(i + 3, j);
+          if (text.startsWith(" ")) text = text.slice(1);
+          this.docComments.push({ text: text.replace(/\r$/, ""), line: dline, s: ds, e: j });
+        }
         while (i < n && src[i] !== "\n") adv();
         continue;
       }

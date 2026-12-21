@@ -3,9 +3,10 @@
 //   hattele run <file.ht> [--release] [--no-verify] [--strict] [-- args...]
 //   hattele check <files...> [--json] [--strict]
 //   hattele verify <file.ht> [--json]
-//   hattele build <file.ht> -o <out> [--exe] [--target js] [--release]   (--exe uses the native JS backend)
+//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust] [--release]   (--exe: JS bundle; --aot: rustc native)
 //   hattele fmt <file.ht | -> [--check]
 //   hattele repl
+//   hattele debug <file.ht>          interactive VM debugger (break/step/print)
 //   hattele disasm <file.ht>
 //   hattele serve          (newline-delimited JSON-RPC on stdio for AI agents)
 //   hattele new <name>
@@ -14,9 +15,10 @@
 
 import { Lexer } from "./lexer.ts";
 import { parseSource } from "./parser.ts";
-import { Checker, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
+import { Checker, collectCheckableFns, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
+import { cpus, homedir } from "node:os";
 import { Compiler, setCheckerUtils, type Bundle } from "./compiler.ts";
-import { VM, VmTrap, serializeBundle, deserializeBundle } from "./vm.ts";
+import { VM, VmTrap, serializeBundle, deserializeBundle, toDisplay } from "./vm.ts";
 // Transpiler is loaded lazily (dynamic import) so cold `check`/`run` (VM) paths
 // don't pay its parse cost at process startup.
 async function loadTranspile(): Promise<(program: any, checker: any) => string> {
@@ -24,7 +26,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
   return m.transpile;
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, extname } from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -222,6 +224,62 @@ export function projectFiles(): string[] | null {
   return [...proj.deps.map((d) => resolve(join(cwd, d))), resolve(join(cwd, proj.entry))];
 }
 
+async function parallelVerify(program: any, checker: Checker): Promise<Obligation[]> {
+  const fns = collectCheckableFns(program);
+  if (fns.length < 16) {
+    checker.verifyAllDeferred();
+    return checker.obligations;
+  }
+  try {
+    const n = Math.min(4, Math.max(1, cpus().length));
+    const chunks: number[][] = Array.from({ length: n }, () => []);
+    fns.forEach((_, i) => chunks[i % n].push(i));
+    const pending = chunks.filter((c) => c.length).map((indices) => new Promise<any[]>((resolve, reject) => {
+      const wk = new Worker(new URL("./worker-verify.ts", import.meta.url), { type: "module" } as any);
+      wk.onmessage = (e: any) => { wk.terminate(); resolve(e.data); };
+      wk.onerror = (err: any) => { wk.terminate(); reject(err); };
+      wk.postMessage({ program, indices });
+    }));
+    const results = await Promise.all(pending);
+    const byIndex = new Map<number, Obligation[]>();
+    for (const res of results) for (const r of res) byIndex.set(r.index, r.obligations);
+    const out: Obligation[] = [];
+    for (let i = 0; i < fns.length; i++) out.push(...(byIndex.get(i) ?? []));
+    return out;
+  } catch {
+    checker.obligations.length = 0;
+    checker.verifyAllDeferred();
+    return checker.obligations;
+  }
+}
+
+async function compileFilesParallel(files: string[], opts: { release?: boolean; verifyCache?: Map<string, Obligation[]> } = {}): Promise<CompileResult> {
+  const { source, program } = loadProgramFromFiles(files);
+  const t0 = performance.now();
+  const hash = sha256(source + (opts.release ? ":release" : ":debug"));
+  const checker = new Checker(program, { verifyCache: opts.verifyCache, deferVerify: true });
+  checker.check();
+  checker.obligations = await parallelVerify(program, checker);
+  const compiler = new Compiler(program, checker, { release: !!opts.release });
+  let bundle: Bundle | undefined;
+  try {
+    bundle = compiler.compile();
+    bundle.source = source;
+  } catch (e: any) {
+    return {
+      ok: false, diagnostics: checker.diags, obligations: checker.obligations,
+      compilerErrors: [{ msg: String(e?.message ?? e), line: 1, col: 1, pos: 0 }],
+      program, checker, source, hash, ms: performance.now() - t0,
+    };
+  }
+  const hasError = checker.diags.some((d) => d.level === "error") || compiler.errors.length > 0 || bundle.main < 0;
+  return {
+    ok: !hasError, diagnostics: checker.diags, obligations: checker.obligations,
+    compilerErrors: compiler.errors, bundle, program, checker,
+    source, hash, ms: performance.now() - t0,
+  };
+}
+
 async function readStdinText(): Promise<string> {
   if (process.stdin.isTTY) return "";
   try {
@@ -231,7 +289,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyExec: boolean; parallel: boolean; aot: boolean }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -261,7 +319,7 @@ function runJsFile(file: string, args: string[]): number {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyExec: false, parallel: false, aot: false };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -277,6 +335,11 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "-o" || a === "--out") f.out = argv[++i] ?? null;
     else if (a === "--input") f.input = argv[++i] ?? null;
     else if (a === "--native") f.native = true;
+    else if (a === "--deny-net") f.denyNet = true;
+    else if (a === "--deny-fs") f.denyFs = true;
+    else if (a === "--deny-exec") f.denyExec = true;
+    else if (a === "--parallel") f.parallel = true;
+    else if (a === "--aot") f.aot = true;
     else if (a === "--target") f.target = argv[++i] ?? null;
     else if (a.startsWith("--target=")) f.target = a.slice("--target=".length);
     else if (a.startsWith("-") && a !== "-") { /* unknown flag: ignore */ }
@@ -293,13 +356,13 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
   const file = files[0];
   if (!file) { process.stderr.write("hattele run: missing file (or a hattele.toml project in this directory)\n"); return 2; }
   let res: CompileResult;
-  try { res = compileFiles(files, { release: flags.release }); }
+  try { res = flags.parallel ? await compileFilesParallel(files, { release: flags.release }) : compileFiles(files, { release: flags.release }); }
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
   printDiagnostics(res, file);
   if (!gate(res, flags, file)) return 1;
   if (flags.native) {
     const transpile = await loadTranspile();
-    const js = transpile(res.program, res.checker!);
+    const js = transpile(res.program, res.checker!, { sourceName: basename(file) });
     const dir = join(process.cwd(), ".hattele-native");
     mkdirSync(dir, { recursive: true });
     const file2 = join(dir, `${sha256(js)}.mjs`);
@@ -312,7 +375,7 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     return runJsFile(file2, flags.args);
   }
   const inputText = flags.input ? readFileSync(flags.input, "utf8") : await readStdinText();
-  const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release });
+  const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, denyNet: flags.denyNet, denyFs: flags.denyFs, denyExec: flags.denyExec });
   try {
     const r = vm.run();
     process.stdout.write(r.stdout);
@@ -327,14 +390,14 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
   }
 }
 
-function cmdCheck(flags: Flags, files: string[]): number {
+async function cmdCheck(flags: Flags, files: string[]): Promise<number> {
   if (!files.length) {
     const pf = projectFiles();
     if (pf) files = pf;
   }
   if (!files.length) { process.stderr.write("hattele check: missing file (or a hattele.toml project in this directory)\n"); return 2; }
   let res: CompileResult;
-  try { res = compileFiles(files, { release: flags.release }); }
+  try { res = flags.parallel ? await compileFilesParallel(files, { release: flags.release }) : compileFiles(files, { release: flags.release }); }
   catch (e: any) {
     if (flags.json) console.log(JSON.stringify({ ok: false, error: e.message }));
     else process.stderr.write(`error: ${e.message}\n`);
@@ -413,6 +476,27 @@ function cmdFmt(flags: Flags, files: string[]): number {
   return 0;
 }
 
+function findRustc(): { cmd: string; toolchainArg: string } | null {
+  const tryVersion = (cmd: string, extra: string[]): boolean => {
+    try {
+      const r = spawnSync(cmd, [...extra, "--version"], { encoding: "utf8" });
+      return !r.error && r.status === 0;
+    } catch { return false; }
+  };
+  const candidates: string[] = [];
+  if (process.env.RUSTC) candidates.push(process.env.RUSTC);
+  candidates.push("rustc");
+  candidates.push(join(homedir(), ".cargo", "bin", process.platform === "win32" ? "rustc.exe" : "rustc"));
+  for (const cmd of candidates) {
+    if (!tryVersion(cmd, [])) continue;
+    if (process.platform === "win32" && tryVersion(cmd, ["+stable-x86_64-pc-windows-gnu"])) {
+      return { cmd, toolchainArg: "+stable-x86_64-pc-windows-gnu" };
+    }
+    return { cmd, toolchainArg: "" };
+  }
+  return null;
+}
+
 async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   const file = files[0];
   if (!file) { process.stderr.write("hattele build: missing file\n"); return 2; }
@@ -425,9 +509,35 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   if (flags.target === "js") {
     const out = flags.out ?? file.replace(/\.ht$/, ".mjs");
     const transpile = await loadTranspile();
-    writeFileSync(out, transpile(res.program, res.checker!));
+    writeFileSync(out, transpile(res.program, res.checker!, { sourceName: basename(file) }));
     console.log(`built ${out} (native JS backend, ${res.hash})`);
     return 0;
+  }
+  if (flags.target === "rust" || flags.aot) {
+    const { transpileRust } = await import("./rust-transpiler.ts");
+    const rs = transpileRust(res.program, res.checker!);
+    if (flags.target === "rust" && !flags.aot) {
+      const out = flags.out ?? file.replace(/\.ht$/, ".rs");
+      writeFileSync(out, rs);
+      console.log(`built ${out} (Rust AOT source, ${res.hash})`);
+      return 0;
+    }
+    const tmpDir = join(process.cwd(), ".hattele-build");
+    mkdirSync(tmpDir, { recursive: true });
+    const rsFile = join(tmpDir, `aot-${res.hash}.rs`);
+    writeFileSync(rsFile, rs);
+    const found = findRustc();
+    if (!found) {
+      process.stderr.write("error: --aot requires rustc on PATH (install Rust via https://rustup.rs) or use --target rust to emit source only\n");
+      return 1;
+    }
+    const out = flags.out ?? file.replace(/\.ht$/, process.platform === "win32" ? ".exe" : "");
+    const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1"];
+    let r = spawnSync(found.cmd, [...baseArgs, "-C", "panic=abort", rsFile, "-o", out], { stdio: "inherit" });
+    if (r.status !== 0) {
+      r = spawnSync(found.cmd, [...baseArgs, rsFile, "-o", out], { stdio: "inherit" });
+    }
+    return r.status ?? 1;
   }
   if (flags.exe) {
     const out = flags.out ?? file.replace(/\.ht$/, ".exe");
@@ -435,7 +545,7 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
     mkdirSync(tmpDir, { recursive: true });
     const launcher = join(tmpDir, `launcher-${res.hash}.mjs`);
     const transpile = await loadTranspile();
-    writeFileSync(launcher, transpile(res.program, res.checker!));
+    writeFileSync(launcher, transpile(res.program, res.checker!, { sourceName: basename(file) }));
     const bun = findBun();
     const r = spawnSync(bun, ["build", launcher, "--compile", "--outfile", out], { stdio: "inherit" });
     return r.status ?? 1;
@@ -466,89 +576,115 @@ function cmdDisasm(flags: Flags, files: string[]): number {
 
 async function cmdRepl(): Promise<number> {
   const { createInterface } = await import("node:readline");
+  const { ReplSession } = await import("./repl.ts");
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "hattele> " });
-  let itemsText = "";
-  let stmtsText = "";
-  let pending = "";
+  const session = new ReplSession();
   console.log("Hattele REPL — type Hattele statements or items. `.exit` to quit. (state is replayed from history)");
-  const tryCompile = (items: string, stmts: string) => {
-    const src = items + "\nfn main() {\n" + stmts + "\n}\n";
-    return compileSource(src);
-  };
   for await (const rawLine of rl) {
-    const line = pending ? pending + "\n" + rawLine : rawLine;
-    const trimmed = line.trim();
-    if (!pending && (trimmed === ".exit" || trimmed === ".quit")) break;
-    if (!trimmed) { rl.prompt(); continue; }
-    const isItem = !pending && /^(#\[|pub\s+fn|fn\s|struct\s|enum\s|impl\s|trait\s|const\s|type\s|use\s|mod\s)/.test(trimmed);
-    const balanceOf = (s: string, open: string, close: string) =>
-      (s.split(open).length - 1) - (s.split(close).length - 1);
-    if (isItem) {
-      const candidate = itemsText + "\n" + line;
-      const probe = compileSource(candidate + "\nfn main() {}\n");
-      if (probe.parseError) {
-        if (balanceOf(line, "{", "}") > 0 || /unterminated/.test(probe.parseError.msg)) { pending = line; rl.prompt(); continue; }
-        console.log(`error: ${probe.parseError.line}:${probe.parseError.col}: ${probe.parseError.msg}`);
-        rl.prompt();
-        continue;
-      }
-      itemsText = candidate;
-      rl.prompt();
-      continue;
-    }
-    // statement / expression: auto-terminate obvious statements lacking ';'
-    let stmtLine = line;
-    const t2 = trimmed;
-    if (!t2.endsWith(";") && !t2.endsWith("}") && !t2.endsWith("{")) {
-      if (/^(let|return|break|continue)\b/.test(t2) || /(\+=|-=|\*=|\/=|%=)/.test(t2) || /(^|[^=<>!+\-*\/%])=(?!=|>)/.test(t2)) {
-        stmtLine = line + ";";
-      }
-    }
-    const braceDepth = balanceOf(line, "{", "}");
-    const parenDepth = balanceOf(line, "(", ")");
-    const candidateStmts = stmtsText + "\n" + stmtLine;
-    const probe = tryCompile(itemsText, candidateStmts);
-    if (probe.parseError && (braceDepth > 0 || parenDepth > 0 || /unterminated/.test(probe.parseError.msg))) {
-      pending = line;
-      rl.prompt();
-      continue;
-    }
-    pending = "";
-    if (probe.parseError) {
-      console.log(`error: ${probe.parseError.line}:${probe.parseError.col}: ${probe.parseError.msg}`);
-      rl.prompt();
-      continue;
-    }
-    const isExprStmt = !/^let\s/.test(trimmed) && !/;\s*$/.test(trimmed) && !/^(return|break|continue)\b/.test(trimmed) && !/^(if|match|while|for|loop)\b/.test(trimmed);
-    if (isExprStmt) {
-      const src = itemsText + "\nfn main() {\n" + stmtsText + "\nprintln!(\"{}\", (" + line + "));\n}\n";
-      const res = compileSource(src);
-      if (!res.ok || !res.bundle) {
-        for (const d of res.diagnostics) console.log(`${d.level}: ${d.msg} (${d.line}:${d.col})`);
-        if (res.parseError) console.log(`error: ${res.parseError.msg}`);
-      } else {
-        const vm = new VM(res.bundle, {});
-        try { const r = vm.run(); process.stdout.write(r.stdout); if (r.stderr) process.stderr.write(r.stderr); }
-        catch (e: any) { console.log(`error: ${e.message}`); }
-      }
-    } else {
-      stmtsText = candidateStmts;
-      const res = tryCompile(itemsText, stmtsText);
-      if (!res.ok || !res.bundle) {
-        stmtsText = stmtsText.slice(0, stmtsText.length - (stmtLine.length + 1));
-        for (const d of res.diagnostics) console.log(`${d.level}: ${d.msg} (${d.line}:${d.col})`);
-        for (const e of res.compilerErrors) console.log(`error: ${e.msg}`);
-        if (res.parseError) console.log(`error: ${res.parseError.msg}`);
-      }
-    }
+    const trimmed = rawLine.trim();
+    if (!session.pending && (trimmed === ".exit" || trimmed === ".quit")) break;
+    const r = session.evalLine(rawLine);
+    if (r.stdout) process.stdout.write(r.stdout);
+    for (const d of r.diagnostics) console.log(d);
+    if (r.pending) process.stdout.write("... ");
     rl.prompt();
   }
   return 0;
 }
 
+class SyncLineReader {
+  private buf: Buffer = Buffer.alloc(0);
+  readLine(): string | null {
+    while (true) {
+      const idx = this.buf.indexOf("\n");
+      if (idx >= 0) {
+        const line = this.buf.subarray(0, idx).toString("utf8").replace(/\r$/, "");
+        this.buf = this.buf.subarray(idx + 1);
+        return line;
+      }
+      const chunk = Buffer.alloc(4096);
+      let n = 0;
+      try { n = readSync(0, chunk, 0, 4096, null); } catch { return null; }
+      if (n === 0) {
+        if (this.buf.length) { const rest = this.buf.toString("utf8"); this.buf = Buffer.alloc(0); return rest; }
+        return null;
+      }
+      this.buf = Buffer.concat([this.buf, chunk.subarray(0, n)]);
+    }
+  }
+}
+
+async function cmdDebug(flags: Flags, files: string[]): Promise<number> {
+  if (!files.length) {
+    const pf = projectFiles();
+    if (pf) files = pf;
+  }
+  if (!files.length) { process.stderr.write("hattele debug: missing file\n"); return 2; }
+  let res: CompileResult;
+  try { res = compileFiles(files, { release: flags.release }); }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  printDiagnostics(res, files[0]);
+  if (!res.ok || !res.bundle) return 1;
+  const breakpoints = new Set<number>();
+  let stepOnce = false;
+  let first = true;
+  let quit = false;
+  const reader = new SyncLineReader();
+  const help = "commands: break <line> | continue | step | print | locals | quit";
+  const onStep = (info: { fn: string; line: number; frame: any }) => {
+    const atBreak = breakpoints.has(info.line);
+    const stepping = stepOnce;
+    if (!first && !atBreak && !stepping) return;
+    first = false;
+    stepOnce = false;
+    while (true) {
+      process.stdout.write(`(hattele) ${info.fn}:${info.line}> `);
+      const raw = reader.readLine();
+      if (raw === null) { breakpoints.clear(); return; }
+      const parts = raw.trim().split(/\s+/).filter(Boolean);
+      const cmd = parts[0] ?? "";
+      if (cmd === "break" || cmd === "b") {
+        const n = parseInt(parts[1] ?? "", 10);
+        if (Number.isInteger(n)) breakpoints.add(n);
+        continue;
+      }
+      if (cmd === "continue" || cmd === "c") return;
+      if (cmd === "step" || cmd === "s") { stepOnce = true; return; }
+      if (cmd === "print" || cmd === "p" || cmd === "locals" || cmd === "l") {
+        const names: string[] = info.frame?.fn?.params ?? [];
+        const locals: any[] = info.frame?.locals ?? [];
+        if (!locals.length) process.stdout.write("  (no locals)\n");
+        locals.forEach((v: any, i: number) => {
+          const nm = names[i] ?? `#${i}`;
+          process.stdout.write(`  ${nm} = ${toDisplay(v)}\n`);
+        });
+        continue;
+      }
+      if (cmd === "quit" || cmd === "q") { quit = true; throw new Error("__debug_quit"); }
+      if (cmd === "help" || cmd === "h") { process.stdout.write(help + "\n"); continue; }
+      if (cmd === "") continue;
+      process.stdout.write(help + "\n");
+    }
+  };
+  const vm = new VM(res.bundle, { args: flags.args, denyNet: flags.denyNet, denyFs: flags.denyFs, denyExec: flags.denyExec, onStep });
+  try {
+    const r = vm.run();
+    process.stdout.write(r.stdout);
+    process.stderr.write(r.stderr);
+    return quit ? 0 : r.exitCode;
+  } catch (e: any) {
+    process.stdout.write(vm.stdout);
+    if (e?.message === "__debug_quit") return 0;
+    if (e instanceof VmTrap) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+    process.stderr.write(`error: ${e?.stack ?? e}\n`);
+    return 1;
+  }
+}
 async function cmdServe(): Promise<number> {
   const cache = new Map<string, CompileResult>();
   const verifyCache = new Map<string, Obligation[]>();
+  const replSessions = new Map<string, any>();
+  let replCounter = 0;
   const getSource = (params: any): string => {
     if (typeof params?.source === "string") return params.source;
     if (typeof params?.path === "string") return readFileSync(params.path, "utf8");
@@ -613,7 +749,7 @@ async function cmdServe(): Promise<number> {
             respond(id, true, { result: { ok: false, cached, error: "verification failed", obligations: failed } });
             break;
           }
-          const vm = new VM(res.bundle, { args: params?.args ?? [], input: params?.input ?? "", release });
+          const vm = new VM(res.bundle, { args: params?.args ?? [], input: params?.input ?? "", release, denyNet: !!params?.denyNet, denyFs: !!params?.denyFs, denyExec: !!params?.denyExec });
           try {
             const r = vm.run();
             respond(id, true, { result: { ok: r.exitCode === 0, stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, cached, wallMs: performance.now() - t0 } });
@@ -652,6 +788,15 @@ async function cmdServe(): Promise<number> {
           });
           break;
         }
+        case "repl_eval": {
+          const { ReplSession } = await import("./repl.ts");
+          const sid = typeof params?.session === "string" ? params.session : `repl-${++replCounter}`;
+          if (!replSessions.has(sid)) replSessions.set(sid, new ReplSession());
+          const sess = replSessions.get(sid);
+          const r = sess.evalLine(String(params?.line ?? ""));
+          respond(id, true, { result: { session: sid, stdout: r.stdout, diagnostics: r.diagnostics, pending: r.pending } });
+          break;
+        }
         default:
           respond(id, false, { error: `unknown method ${method}` });
       }
@@ -672,9 +817,12 @@ const MCP_TOOLS = [
   { name: "hattele_format", description: "Format Hattele source canonically (idempotent).", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_disasm", description: "Disassemble a Hattele program to bytecode listings.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_symbols", description: "List top-level functions, structs, enums and consts in Hattele source.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
+  { name: "hattele_repl", description: "Evaluate one line in a persistent Hattele REPL session (state replays from session history). Pass session id to continue a session.", inputSchema: { type: "object", properties: { line: { type: "string" }, session: {type: "string"} } } },
 ];
 
 async function cmdMcp(): Promise<number> {
+  const replSessions = new Map<string, any>();
+  let replCounter = 0;
   const cache = new Map<string, CompileResult>();
   const verifyCache = new Map<string, Obligation[]>();
   const compileCached = (source: string, release: boolean) => {
@@ -716,7 +864,7 @@ async function cmdMcp(): Promise<number> {
         if (!res.ok || !res.bundle) return { ...jsonText({ ok: false, cached, diagnostics: res.diagnostics, parseError: res.parseError, compilerErrors: res.compilerErrors }), isError: true };
         const failed = res.obligations.filter((o) => o.status === "failed");
         if (failed.length && !a?.lenient) return { ...jsonText({ ok: false, cached, error: "verification failed", obligations: failed }), isError: true };
-        const vm = new VM(res.bundle, { args: a?.args ?? [], input: a?.input ?? "", release });
+        const vm = new VM(res.bundle, { args: a?.args ?? [], input: a?.input ?? "", release, denyNet: !!a?.denyNet, denyFs: !!a?.denyFs, denyExec: !!a?.denyExec });
         try {
           const r = vm.run();
           return jsonText({ ok: r.exitCode === 0, stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, cached });
@@ -746,6 +894,13 @@ async function cmdMcp(): Promise<number> {
           enums: (prog?.items ?? []).filter((i: any) => i.k === "enum").map((i: any) => i.name),
           consts: (prog?.items ?? []).filter((i: any) => i.k === "const").map((i: any) => i.name),
         });
+      }
+      case "hattele_repl": {
+        const { ReplSession } = await import("./repl.ts");
+        const sid = typeof a?.session === "string" ? a.session : `repl-${++replCounter}`;
+        if (!replSessions.has(sid)) replSessions.set(sid, new ReplSession());
+        const r = replSessions.get(sid).evalLine(String(a?.line ?? ""));
+        return jsonText({ session: sid, stdout: r.stdout, diagnostics: r.diagnostics, pending: r.pending });
       }
       default:
         throw Object.assign(new Error(`Unknown tool: ${name}`), { rpcCode: -32602 });
@@ -871,7 +1026,7 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
       results.push({ name: node.name, ok, ms, error: firstErr });
     }
   } else {
-    const vm = new VM(res.bundle!, { args: [] });
+    const vm = new VM(res.bundle!, { args: [], denyNet: flags.denyNet, denyFs: flags.denyFs, denyExec: flags.denyExec });
     for (const node of tests) {
       const t0 = performance.now();
       const idx = res.bundle!.functions.findIndex((fn) => fn.node === node);
@@ -913,6 +1068,7 @@ function cmdDoc(flags: Flags, files: string[]): number {
   const checker = res.checker!;
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const sigLine = (node: any): string => {
+    const docPrefix = node.doc ? `${node.doc}\n` : "";
     const params = (node.params ?? []).map((p: any) => {
       if (p.selfKind) return p.selfKind === "mutref" ? "&mut self" : p.selfKind === "ref" ? "&self" : "self";
       return p.name + (p.ty ? `: ${typeStr(p.ty)}` : "");
@@ -923,7 +1079,7 @@ function cmdDoc(flags: Flags, files: string[]): number {
       for (const r of node.contracts.requires ?? []) sline += `\nrequires { ${formatExpr(r, 0, 0)} }`;
       for (const r of node.contracts.ensures ?? []) sline += `\nensures { ${formatExpr(r, 0, 0)} }`;
     }
-    return sline;
+    return docPrefix + sline;
   };
   const sections: string[] = [];
   const fnItems: any[] = [];
@@ -1063,9 +1219,10 @@ Usage:
   hattele run <file.ht> [--release] [--strict] [--no-verify] [--native] [--input file] [-- args...]   (--native: JIT backend)
   hattele check <files...> [--json] [--strict]
   hattele verify <file.ht> [--json]
-  hattele build <file.ht> -o <out> [--exe] [--target js] [--release]   (--exe uses the native JS backend)
+  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust] [--release]   (--exe: JS bundle; --aot: rustc native)
   hattele fmt <file.ht | -> [--check]
   hattele repl
+  hattele debug <file.ht>  interactive VM debugger (break/step/print)
   hattele disasm <file.ht>
   hattele serve            agent daemon: newline-delimited JSON-RPC on stdio
   hattele mcp              MCP server (Model Context Protocol) for any MCP client
@@ -1092,6 +1249,7 @@ export async function main(argv: string[]): Promise<number> {
     case "build": return cmdBuild(flags, flags.files);
     case "disasm": return cmdDisasm(flags, flags.files);
     case "repl": return cmdRepl();
+    case "debug": return cmdDebug(flags, flags.files);
     case "serve": return cmdServe();
     case "mcp": return cmdMcp();
     case "new": return flags.files[0] ? cmdNew(flags.files[0]) : (process.stderr.write("hattele new: missing name\n"), 2);
