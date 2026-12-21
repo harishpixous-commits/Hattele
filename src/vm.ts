@@ -3,8 +3,11 @@
 // closure cells, and runtime contract checks in debug builds.
 
 import { OP, NATIVES, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join as pathJoin } from "node:path";
+import { createHash } from "node:crypto";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { execSync } from "node:child_process";
 
 export class VmTrap extends Error {
   line?: number;
@@ -894,8 +897,66 @@ export class VM {
       case "serve": {
         return this.trap("serve() requires the native backend — run with --native or build with --exe", fn, ip);
       }
-      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": {
+      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": case "http_get": case "http_post": {
         return this.trap(`${name}() requires the native backend (synchronous SQLite via Bun) — run with --native or build with --exe`, fn, ip);
+      }
+      case "path_exists": return existsSync(String(args[0] ?? ""));
+      case "is_dir": { try { return statSync(String(args[0] ?? "")).isDirectory(); } catch { return false; } }
+      case "list_dir": {
+        try { return makeVariant("Ok", [readdirSync(String(args[0] ?? ""))]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "mkdir": {
+        try { mkdirSync(String(args[0] ?? ""), { recursive: true }); return makeVariant("Ok", [null]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "remove_file": {
+        try { unlinkSync(String(args[0] ?? "")); return makeVariant("Ok", [null]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "path_join": {
+        const a = String(args[0] ?? ""), b = String(args[1] ?? "");
+        if (!a) return b;
+        if (!b) return a;
+        return a.replace(/[\\/]+$/, "") + "/" + b.replace(/^[\\/]+/, "");
+      }
+      case "path_name": {
+        const p = String(args[0] ?? "").replace(/[\\/]+$/, "");
+        const idx = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+        return idx >= 0 ? p.slice(idx + 1) : p;
+      }
+      case "path_ext": {
+        const base = String(args[0] ?? "").split(/[\\/]/).pop() ?? "";
+        const dot = base.lastIndexOf(".");
+        return dot > 0 ? base.slice(dot + 1) : "";
+      }
+      case "set_env": process.env[String(args[0] ?? "")] = String(args[1] ?? ""); return null;
+      case "now_iso": return new Date().toISOString();
+      case "sha256_hex": return createHash("sha256").update(String(args[0] ?? "")).digest("hex");
+      case "base64_encode": return Buffer.from(String(args[0] ?? ""), "utf8").toString("base64");
+      case "base64_decode": {
+        try { return makeVariant("Ok", [Buffer.from(String(args[0] ?? ""), "base64").toString("utf8")]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "gzip_b64": return gzipSync(Buffer.from(String(args[0] ?? ""), "utf8")).toString("base64");
+      case "gunzip_b64": {
+        try { return makeVariant("Ok", [gunzipSync(Buffer.from(String(args[0] ?? ""), "base64")).toString("utf8")]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "regex_test": return new RegExp(String(args[0] ?? "")).test(String(args[1] ?? ""));
+      case "regex_find": {
+        const m = String(args[1] ?? "").match(new RegExp(String(args[0] ?? "")));
+        return m ? m[0] : "";
+      }
+      case "regex_replace": return String(args[1] ?? "").replace(new RegExp(String(args[0] ?? ""), "g"), String(args[2] ?? ""));
+      case "run_command": {
+        try {
+          const out = execSync(String(args[0] ?? ""), { encoding: "utf8" });
+          return makeVariant("Ok", [String(out)]);
+        } catch (e: any) {
+          const errText = e?.stdout ? String(e.stdout) : "";
+          return makeVariant("Err", [errText || String(e?.message ?? e)]);
+        }
       }
       case "respond": {
         return { $t: "Response", status: Number(args[0]) || 0, body: String(args[1] ?? ""), contentType: "text/plain; charset=utf-8", headers: {} };

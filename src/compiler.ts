@@ -30,6 +30,11 @@ export const NATIVES = [
   "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close",
   "respond", "html_response", "json_response", "file_response",
   "with_header", "with_cors", "static_response",
+  "path_exists", "is_dir", "list_dir", "mkdir", "remove_file",
+  "path_join", "path_name", "path_ext", "set_env", "now_iso",
+  "sha256_hex", "base64_encode", "base64_decode",
+  "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command",
+  "http_get", "http_post",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 
@@ -150,7 +155,7 @@ export class Compiler {
       if (!node.body) continue;
       const idx = this.functions.length;
       const fn: CompiledFn = {
-        name: owner ? `${owner}::${node.name}` : node.name,
+        name: owner ? `${owner}::${node.name}` : ((node as any)._ns ? `${(node as any)._ns}::${node.name}` : node.name),
         idx, params: (node.params ?? []).map((p: any) => p.name),
         locals: 0, code: [], consts: [], lines: [], upCount: 0,
         node, owner, selfKind: node.params?.find((p: any) => p.selfKind)?.selfKind ?? null,

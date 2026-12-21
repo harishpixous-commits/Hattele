@@ -120,6 +120,8 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   on the VM (pure values); `serve` itself traps on the VM with a clear error — run
   backend programs with `--native` or as `--exe` builds. See `examples/backend.ht`,
   `examples/webapp.ht`, `examples/spa_backend.ht`, and `docs/FRONTEND.md`.
+- HTTP client (native backend only): `http_get(url) -> Result<str, str>` and
+  `http_post(url, body, contentType) -> Result<str, str>` (via curl subprocess).
 - Database (native backend only, synchronous SQLite via Bun): `db_open(path) -> Db`,
   `db_exec(db, sql) -> Result<(), str>` (DDL/multi-statement, incl.
   `PRAGMA journal_mode=WAL` for synced/WAL durability), `db_run(db, sql, params)`,
@@ -174,6 +176,17 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 - `serve`: see docs/AGENT.md.
 - `disasm`: prints bytecode listings.
 - `new <name>`: scaffolds `main.ht` + `hattele.toml`.
+- `add <path>`: appends a dependency path to `hattele.toml` `deps` (deduplicated).
+- `test <files...>`: runs `#[test]` functions (VM by default, `--native` via transpiled
+  subprocesses, `--json` for structured results); exit 1 if any fail.
+- `doc <file> [-o out.html]`: generates HTML API documentation from signatures/contracts.
+- `lsp`: Language Server (diagnostics incl. failed obligations, hover types,
+  go-to-definition, document symbols, completion) over stdio Content-Length framing.
+- Daemon/MCP incremental verification: `serve`/`mcp` keep a per-function obligation
+  cache keyed by function content + registry fingerprint — unchanged functions skip
+  re-verification across edits in a long-lived session.
+- Namespaces: `mod foo;` file items are also reachable as `foo::name(...)` (bare names
+  still resolve; collisions prefer the qualified form). Types resolve by short name.
 - Projects: with no file argument, `run`/`check` read `hattele.toml` in the current
   directory (`entry = "main.ht"`, optional `deps = ["lib.ht", ...]` — deps are compiled
   as additional roots and resolved with `mod` relative to each file).
@@ -185,4 +198,4 @@ Stable codes: `unknown-name unknown-function unknown-field unknown-method unknow
 unknown-struct unknown-trait missing-field missing-trait-method arity return-type
 branch-type cond-type operand-type assert-type prove-type contract-type ghost-type
 assign-immutable assign-const assign-ref-self assign-target break-outside
-continue-outside non-exhaustive empty-match use-after-move unreachable-arm`.
+continue-outside non-exhaustive empty-match use-after-move unreachable-arm unused-variable`.

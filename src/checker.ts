@@ -75,7 +75,7 @@ export function substType(t: string, map: Map<string, string>): string {
 }
 
 interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string }
-interface VarInfo { ty: string; mut: boolean; moved?: boolean }
+interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any }
 
 export class Checker {
   diags: Diag[] = [];
@@ -90,8 +90,33 @@ export class Checker {
   ownerOfFn = new Map<any, string>();
   traitImpls = new Map<string, string[]>(); // base type -> trait names implemented
 
-  constructor(public program: any) {
+  verifyCache?: Map<string, Obligation[]>;
+  private _registryFp: string | null = null;
+  constructor(public program: any, opts?: { verifyCache?: Map<string, Obligation[]> }) {
+    this.verifyCache = opts?.verifyCache;
     this.collect();
+  }
+  registryFingerprint(): string {
+    if (this._registryFp !== null) return this._registryFp;
+    const parts: string[] = [];
+    for (const [k, sig] of this.fns) parts.push("fn:" + k + "(" + sig.params.map((p: any) => typeStr(p.ty)).join(",") + ")->" + sig.ret);
+    for (const [k, v] of this.structs) parts.push("st:" + k + "[" + [...v.fields.entries()].map(([a, b]) => a + ":" + b).join(",") + "]");
+    for (const [k, vars] of this.enums) parts.push("en:" + k + "[" + [...vars.keys()].join(",") + "]");
+    for (const [k, c] of this.consts) parts.push("co:" + k + "=" + (this.constEval(c.value) ?? "?"));
+    this._registryFp = parts.join(";");
+    return this._registryFp;
+  }
+  verifyFnCached(node: any, owner: string) {
+    if (!this.verifyCache || !node.body) { this.verifyFn(node, owner); return; }
+    const key = this.registryFingerprint() + "\n" + exprSig(node);
+    const hit = this.verifyCache.get(key);
+    if (hit) {
+      for (const o of hit) this.obligations.push({ ...o });
+      return;
+    }
+    const before = this.obligations.length;
+    this.verifyFn(node, owner);
+    this.verifyCache.set(key, this.obligations.slice(before).map((o) => ({ ...o })));
   }
 
   error(msg: string, sp: any, code?: string) {
@@ -188,6 +213,7 @@ export class Checker {
       if (item.k === "fn") {
         const sig = sigOf(item);
         this.fns.set(item.name, sig);
+        if ((item as any)._ns) this.fns.set(`${(item as any)._ns}::${item.name}`, sig);
         this.ownerOfFn.set(item, "");
       } else if (item.k === "trait") {
         const ms = new Map<string, Sig>();
@@ -224,7 +250,12 @@ export class Checker {
           }
         }
       } else if (item.k === "mod" && item.inline) {
-        for (const sub of item.inline) if (sub.k === "fn") { this.fns.set(sub.name, sigOf(sub)); this.ownerOfFn.set(sub, ""); }
+        for (const sub of item.inline) if (sub.k === "fn") {
+          const sig = sigOf(sub);
+          this.fns.set(sub.name, sig);
+          if ((sub as any)._ns) this.fns.set(`${(sub as any)._ns}::${sub.name}`, sig);
+          this.ownerOfFn.set(sub, "");
+        }
       }
     }
   }
@@ -282,8 +313,8 @@ export class Checker {
     const ctx = this.fnCtx(node, node.ret ? this.resolveAlias(typeStr(node.ret)) : "unknown", owner);
     const env = new Map<string, VarInfo>();
     for (const p of node.params) {
-      if (p.selfKind) env.set("self", { ty: owner || "unknown", mut: p.selfKind === "mutref" });
-      else if (p.name !== "_") env.set(p.name, { ty: this.paramType(p, new Set(node.generics ?? [])), mut: !!p.mut });
+      if (p.selfKind) env.set("self", { ty: owner || "unknown", mut: p.selfKind === "mutref", sp: p.sp });
+      else if (p.name !== "_") env.set(p.name, { ty: this.paramType(p, new Set(node.generics ?? [])), mut: !!p.mut, sp: p.sp });
     }
     // contracts scope
     const cenv = [new Map(env)];
@@ -312,8 +343,9 @@ export class Checker {
         break;
       }
     }
-    // verification pass for this function
-    this.verifyFn(node, owner);
+    this.warnUnused(env);
+    // verification pass for this function (per-function obligation cache)
+    this.verifyFnCached(node, owner);
   }
 
   typesCompatible(expected: string, actual: string): boolean {
@@ -367,10 +399,10 @@ export class Checker {
     for (const snap of snaps) {
       for (let i = 0; i < Math.min(scopes.length, snap.length); i++) {
         for (const [k, v] of snap[i]) {
-          if (v.moved) {
-            const cur = scopes[i].get(k);
-            if (cur) cur.moved = true;
-          }
+          const cur = scopes[i].get(k);
+          if (!cur) continue;
+          if (v.moved) cur.moved = true;
+          if (v.used) cur.used = true;
         }
       }
     }
@@ -386,7 +418,7 @@ export class Checker {
   bindPattern(pat: any, ty: string, scopes: Map<string, VarInfo>[], sp: any) {
     const scope = scopes[scopes.length - 1];
     switch (pat.k) {
-      case "pname": scope.set(pat.name, { ty, mut: !!pat.mut }); break;
+      case "pname": scope.set(pat.name, { ty, mut: !!pat.mut, sp: pat.sp }); break;
       case "pwild": break;
       case "pref": this.bindPattern(pat.inner, ty.replace(/^&mut\s|^&/, ""), scopes, sp); break;
       case "ptuple": {
@@ -419,7 +451,7 @@ export class Checker {
         // unit-variant patterns (None, Ok handled above) don't bind; others bind,
         // unless the name is a known unit variant of some enum and capitalized.
         if (found && /^[A-Z]/.test(pat.name) && (found.def.fields?.length ?? 0) === 0) break;
-        scope.set(pat.name, { ty, mut: false });
+        scope.set(pat.name, { ty, mut: false, sp: pat.sp });
         break;
       }
       case "plit": case "prange": break;
@@ -459,6 +491,7 @@ export class Checker {
       }
       case "name": {
         const v = this.lookup(scopes, e.name);
+        if (v) v.used = true;
         if (v && v.moved) this.error("use of moved value: " + e.name, e.sp, "use-after-move");
         if (v) ty = v.ty;
         else if (this.consts.has(e.name)) ty = this.consts.get(e.name)!.ty;
@@ -467,7 +500,7 @@ export class Checker {
           const f = this.findVariant(e.name)!;
           ty = f.enumName === "Option" ? "Option<unknown>" : f.enumName === "Result" ? "Result<unknown, unknown>" : f.enumName;
         } else if (this.fns.has(e.name) || this.methodsHas(e.name)) ty = "closure";
-        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response"].includes(e.name)) ty = "closure";
+        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command"].includes(e.name)) ty = "closure";
         else {
           this.error(`cannot find value \`${e.name}\` in this scope`, e.sp, "unknown-name");
           ty = "unknown";
@@ -871,6 +904,15 @@ export class Checker {
       db_close: "()",
       respond: "Response", html_response: "Response", json_response: "Response", file_response: "Response",
       with_header: "Response", with_cors: "Response", static_response: "Response",
+      path_exists: "bool", is_dir: "bool", list_dir: "Result<Vec<str>, str>",
+      mkdir: "Result<(), str>", remove_file: "Result<(), str>",
+      path_join: "str", path_name: "str", path_ext: "str",
+      set_env: "()", now_iso: "str",
+      sha256_hex: "str", base64_encode: "str", base64_decode: "Result<str, str>",
+      gzip_b64: "str", gunzip_b64: "Result<str, str>",
+      regex_test: "bool", regex_find: "str", regex_replace: "str",
+      run_command: "Result<str, str>",
+      http_get: "Result<str, str>", http_post: "Result<str, str>",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }
@@ -1098,8 +1140,17 @@ export class Checker {
     return name;
   }
 
+  warnUnused(scope: Map<string, VarInfo>) {
+    for (const [name, v] of scope) {
+      if (!v.used && !name.startsWith("_") && name !== "self" && v.sp) {
+        this.warn("unused variable " + name, v.sp, "unused-variable");
+      }
+    }
+  }
+
   inferBlock(block: any, expected: string, scopes: Map<string, VarInfo>[], ctx: any): string {
     scopes.push(new Map());
+    const blockScope = scopes[scopes.length - 1];
     let diverges = false;
     for (const st of block.stmts) {
       if (st.k === "let") {
@@ -1123,6 +1174,7 @@ export class Checker {
     if (block.tail) {
       tt = block.tail.k === "let" ? "()" : this.infer(block.tail, expected, scopes, ctx);
     } else if (diverges) tt = "never";
+    this.warnUnused(blockScope);
     scopes.pop();
     block._ty = tt;
     return tt;
@@ -1384,6 +1436,7 @@ export class Checker {
     const evalB = (e: any, env: Map<string, Interval>): Tri => this.evalBoolInterval(e, env, lenMap, excl);
     const returns: { expr: any; env: Map<string, Interval>; assumptions: any[] }[] = [];
     const baseAssumptions: any[] = [...(node.contracts?.requires ?? [])];
+    const reqRels = assumptionsFromExprs(baseAssumptions);
     const refineEnv = (envIn: Map<string, Interval>, cond: any, polarity: boolean): Map<string, Interval> => {
       const env2 = new Map<string, Interval>();
       for (const [k, v] of envIn) env2.set(k, { ...v });
@@ -1443,6 +1496,31 @@ export class Checker {
       const m = new Map<string, Interval>();
       for (const [k, v] of envIn) m.set(k, { ...v });
       return m;
+    };
+    const applyBodyAssignments = (block: any, env2: Map<string, Interval>): void => {
+      const visitExpr = (x: any): void => {
+        if (!x || typeof x !== "object") return;
+        if (Array.isArray(x)) { x.forEach(visitExpr); return; }
+        if (x.k === "assign") applyAssignInterval(x, env2, evalIv, this);
+        for (const k in x) {
+          if (k === "sp" || k.startsWith("_")) continue;
+          const v = x[k];
+          if (Array.isArray(v)) v.forEach(visitExpr);
+          else if (v && typeof v === "object") visitExpr(v);
+        }
+      };
+      const visitBlock = (b: any): void => {
+        for (const st of b?.stmts ?? []) {
+          if (!st) continue;
+          if (st.k === "let") {
+            if (st.init) { visitExpr(st.init); bindIntervalPattern(st.pat, evalIv(st.init, env2), env2); }
+          } else if (st.k === "exprstmt") visitExpr(st.expr);
+          else if (st.k === "return") { if (st.value) visitExpr(st.value); }
+          else visitExpr(st);
+        }
+        if (b?.tail) visitExpr(b.tail);
+      };
+      visitBlock(block);
     };
     const walkExpr = (e: any, env: Map<string, Interval>, extraRels: { a: string; op: string; b: string }[] = []): void => {
       if (!e || typeof e !== "object") return;
@@ -1527,6 +1605,22 @@ export class Checker {
         }
         add("termination", ok ? "recursive call provably decreases the measure" : "recursive call termination not established (add `decreases { ... }` and step by a positive amount)", e.sp, ok ? "proved" : bad ? "unknown" : "unknown");
       }
+      if ((e.k === "call" || e.k === "method") && e._sig?.node?.contracts?.ensures?.length) {
+        const sigNode = e._sig.node;
+        const env2 = cloneEnv2(env);
+        const sigParams: any[] = sigNode.params ?? [];
+        const offset = e.k === "method" ? 1 : 0;
+        sigParams.forEach((p: any, i: number) => {
+          if (p.selfKind) return;
+          const a = (e.args ?? [])[i - offset];
+          if (a) env2.set(p.name, evalIv(a, env));
+        });
+        env2.set("result", evalIv(e, env));
+        for (const ens of sigNode.contracts.ensures) {
+          const t = this.evalBoolInterval(ens, env2, lenMap, excl, reqRels);
+          if (t === false) add("ensures", "call to " + sigNode.name + " may violate its ensures postcondition", e.sp, "failed");
+        }
+      }
       if (e.k === "for") {
         walkExpr(e.iter, env, extraRels);
         const bodyEnv = cloneEnv2(env);
@@ -1547,6 +1641,11 @@ export class Checker {
           walkExpr(e.invariant, env, extraRels);
           const t = this.evalBoolInterval(e.invariant, seedEnv, lenMap, excl);
           add("loop-invariant", t === true ? "invariant provably holds initially" : t === false ? "invariant is false initially" : "invariant cannot be shown to hold initially", e.invariant.sp ?? e.sp, t === true ? "proved" : t === false ? "failed" : "unknown");
+          const envAfter = cloneEnv2(bodyEnv);
+          applyBodyAssignments(e.body, envAfter);
+          const t2 = this.evalBoolInterval(e.invariant, envAfter, lenMap, excl);
+          if (t2 === true) add("loop-invariant", "invariant preserved by one body step (induction step)", e.invariant.sp ?? e.sp, "proved");
+          else if (t2 === false) add("loop-invariant", "invariant may be broken by the loop body", e.invariant.sp ?? e.sp, "failed");
         }
         return;
       }
@@ -1576,6 +1675,11 @@ export class Checker {
           walkExpr(e.invariant, env, extraRels);
           const t = this.evalBoolInterval(e.invariant, seedEnv, lenMap, excl);
           add("loop-invariant", t === true ? "invariant provably holds initially" : t === false ? "invariant is false initially" : "invariant cannot be shown to hold initially", e.invariant.sp ?? e.sp, t === true ? "proved" : t === false ? "failed" : "unknown");
+          const envAfter = cloneEnv2(seedEnv);
+          applyBodyAssignments(e.body, envAfter);
+          const t2 = this.evalBoolInterval(e.invariant, envAfter, lenMap, excl);
+          if (t2 === true) add("loop-invariant", "invariant preserved by one body step (induction step)", e.invariant.sp ?? e.sp, "proved");
+          else if (t2 === false) add("loop-invariant", "invariant may be broken by the loop body", e.invariant.sp ?? e.sp, "failed");
         }
         if (e.decreases) walkExpr(e.decreases, env, extraRels);
         return;

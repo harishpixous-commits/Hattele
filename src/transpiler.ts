@@ -9,13 +9,20 @@
 import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const PRELUDE = String.raw`
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+const __proc = typeof process !== "undefined" ? process : null;
+const __fs = await import("node:fs").catch(() => null);
+const __crypto = await import("node:crypto").catch(() => null);
+const __zlib = await import("node:zlib").catch(() => null);
+const __cp = await import("node:child_process").catch(() => null);
 const __sqlite = await import("bun:sqlite").catch(() => null);
-const __argv = (process.argv[1] && /\.(mjs|cjs|js|ts)$/.test(process.argv[1])) ? process.argv.slice(2) : process.argv.slice(1);
+function __outWrite(s) { if (__proc && __proc.stdout) __proc.stdout.write(s); else if (typeof console !== "undefined") console.log(String(s).replace(/\n$/, "")); }
+function __errWrite(s) { if (__proc && __proc.stderr) __proc.stderr.write(s); else if (typeof console !== "undefined") console.error(String(s).replace(/\n$/, "")); }
+function __exit(c) { if (__proc && __proc.exit) __proc.exit(c); throw new Error("exit " + c); }
+const __argv = (__proc && __proc.argv && __proc.argv[1] && /\.(mjs|cjs|js|ts)$/.test(__proc.argv[1])) ? __proc.argv.slice(2) : (__proc && __proc.argv ? __proc.argv.slice(1) : []);
 let __inLines = null, __inPos = 0;
 function __input() {
   if (__inLines === null) {
-    try { __inLines = readFileSync(0, "utf8").split(/\r?\n/); if (__inLines.length && __inLines[__inLines.length - 1] === "") __inLines.pop(); }
+    try { __inLines = (__fs ? __fs.readFileSync(0, "utf8") : "").split(/\r?\n/); if (__inLines.length && __inLines[__inLines.length - 1] === "") __inLines.pop(); }
     catch (__e) { __inLines = []; }
   }
   return __inLines[__inPos++] ?? "";
@@ -104,10 +111,10 @@ function __fmt(fmt, ...args) {
   }
   return out;
 }
-function __print(fmt, ...args) { process.stdout.write(__fmt(fmt, ...args) + "\n"); return null; }
-function __printRaw(fmt, ...args) { process.stdout.write(__fmt(fmt, ...args)); return null; }
-function __eprint(fmt, ...args) { process.stderr.write(__fmt(fmt, ...args) + "\n"); return null; }
-function __eprintRaw(fmt, ...args) { process.stderr.write(__fmt(fmt, ...args)); return null; }
+function __print(fmt, ...args) { __outWrite(__fmt(fmt, ...args) + "\n"); return null; }
+function __printRaw(fmt, ...args) { __outWrite(__fmt(fmt, ...args)); return null; }
+function __eprint(fmt, ...args) { __errWrite(__fmt(fmt, ...args) + "\n"); return null; }
+function __eprintRaw(fmt, ...args) { __errWrite(__fmt(fmt, ...args)); return null; }
 function __setF(o, n, v) { o[n] = v; return null; }
 function __setElem(o, i, v) {
   if (Array.isArray(o)) { o[i] = v; return null; }
@@ -119,13 +126,51 @@ function __panic(m) { throw new Error(typeof m === "string" ? m : __disp(m)); }
 function __assert(c, m) { if (!c) throw new Error("assertion failed: " + (typeof m === "string" ? m : __disp(m))); return null; }
 function __assertEq(a, b, m) { if (!__eq(a, b)) throw new Error(m || "assertion failed: left != right"); return null; }
 function __assertNe(a, b, m) { if (__eq(a, b)) throw new Error(m || "assertion failed: left == right"); return null; }
-function __dbg(x) { process.stderr.write(__disp(x) + "\n"); return x; }
-function __env(n) { const v = process.env[String(n ?? "")]; return v === undefined ? "" : v; }
-function __envOr(n, d) { const v = process.env[String(n ?? "")]; return v === undefined ? String(d ?? "") : v; }
+function __dbg(x) { __errWrite(__disp(x) + "\n"); return x; }
+function __env(n) { const v = __proc && __proc.env ? __proc.env[String(n ?? "")] : undefined; return v === undefined ? "" : v; }
+function __envOr(n, d) { const v = __proc && __proc.env ? __proc.env[String(n ?? "")] : undefined; return v === undefined ? String(d ?? "") : v; }
+function __setEnv(n, v) { if (__proc && __proc.env) __proc.env[String(n ?? "")] = String(v ?? ""); return null; }
 function __sleepMs(n) { const end = Date.now() + Math.max(0, Number(n) || 0); while (Date.now() < end) {} return null; }
 function __rand(n) { if (!Number.isInteger(n) || n <= 0) throw new Error("random_i64() expects a positive integer bound"); return Math.floor(Math.random() * n); }
-function __readFile(p) { try { return __variant("Ok", readFileSync(String(p ?? ""), "utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __writeFile(p, c) { try { writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __readFile(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readFileSync(String(p ?? ""), "utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __writeFile(p, c) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __pathExists(p) { try { return !!__fs && __fs.existsSync(String(p ?? "")); } catch (e) { return false; } }
+function __isDir(p) { try { return !!__fs && __fs.statSync(String(p ?? "")).isDirectory(); } catch (e) { return false; } }
+function __listDir(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readdirSync(String(p ?? ""))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __mkdir(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.mkdirSync(String(p ?? ""), { recursive: true }); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __removeFile(p) { try { if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.unlinkSync(String(p ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __pathJoin(a, b) { a = String(a ?? ""); b = String(b ?? ""); if (!a) return b; if (!b) return a; return a.replace(/[\\/]+$/, "") + "/" + b.replace(/^[\\/]+/, ""); }
+function __pathName(p) { p = String(p ?? "").replace(/[\\/]+$/, ""); const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i >= 0 ? p.slice(i + 1) : p; }
+function __pathExt(p) { const base = String(p ?? "").split(/[\\/]/).pop() || ""; const d = base.lastIndexOf("."); return d > 0 ? base.slice(d + 1) : ""; }
+function __nowIso() { return new Date().toISOString(); }
+function __sha256Hex(s) { if (!__crypto) throw new Error("sha256_hex unavailable in this runtime"); return __crypto.createHash("sha256").update(String(s ?? "")).digest("hex"); }
+function __b64Encode(s) { if (typeof Buffer !== "undefined") return Buffer.from(String(s ?? ""), "utf8").toString("base64"); return btoa(unescape(encodeURIComponent(String(s ?? "")))); }
+function __b64Dec(s) { try { if (typeof Buffer !== "undefined") return __variant("Ok", Buffer.from(String(s ?? ""), "base64").toString("utf8")); return __variant("Ok", decodeURIComponent(escape(atob(String(s ?? ""))))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __gzipB64(s) { if (!__zlib) throw new Error("gzip unavailable in this runtime"); return __zlib.gzipSync(Buffer.from(String(s ?? ""), "utf8")).toString("base64"); }
+function __gunzipB64(s) { try { if (!__zlib) return __variant("Err", "gzip unavailable in this runtime"); return __variant("Ok", __zlib.gunzipSync(Buffer.from(String(s ?? ""), "base64")).toString("utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __httpGet(url) {
+  try {
+    if (!__cp) return __variant("Err", "http client unavailable in this runtime");
+    const out = __cp.execFileSync("curl", ["-sS", "-m", "15", String(url ?? "")], { encoding: "utf8" });
+    return __variant("Ok", String(out));
+  } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
+}
+function __httpPost(url, body, contentType) {
+  try {
+    if (!__cp) return __variant("Err", "http client unavailable in this runtime");
+    const out = __cp.execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(contentType ?? "text/plain"), "--data-binary", String(body ?? ""), String(url ?? "")], { encoding: "utf8" });
+    return __variant("Ok", String(out));
+  } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
+}
+function __runCommand(cmd) {
+  try {
+    if (!__cp) return __variant("Err", "process spawning unavailable in this runtime");
+    const out = __cp.execSync(String(cmd ?? ""), { encoding: "utf8" });
+    return __variant("Ok", String(out));
+  } catch (e) {
+    return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e));
+  }
+}
 function __toJson(v) {
   if (v === null || v === undefined) return __variant("Null");
   if (typeof v === "boolean") return __variant("Bool", v);
@@ -173,7 +218,7 @@ function __serve(port, handler) {
       }
     },
   });
-  process.stdout.write("hattele listening on port " + server.port + "\n");
+  __outWrite("hattele listening on port " + server.port + "\n");
   return null;
 }
 function __dbOpen(path) {
@@ -210,9 +255,9 @@ function __staticResponse(dir, path) {
   const clean = raw.split(/[\\/]+/).filter(function (seg) { return seg !== "" && seg !== "." && seg !== ".."; }).join("/");
   const candidate = clean ? d + "/" + clean : d + "/index.html";
   try {
-    if (statSync(candidate).isFile()) return { $t: "Response", status: 200, body: readFileSync(candidate, "utf8"), contentType: __contentTypeFor(candidate), headers: {} };
+    if (__fs && __fs.statSync(candidate).isFile()) return { $t: "Response", status: 200, body: __fs.readFileSync(candidate, "utf8"), contentType: __contentTypeFor(candidate), headers: {} };
   } catch (e) {}
-  try { return { $t: "Response", status: 200, body: readFileSync(d + "/index.html", "utf8"), contentType: "text/html; charset=utf-8", headers: {} }; }
+  try { if (!__fs) throw new Error("fs unavailable"); return { $t: "Response", status: 200, body: __fs.readFileSync(d + "/index.html", "utf8"), contentType: "text/html; charset=utf-8", headers: {} }; }
   catch (e) { return { $t: "Response", status: 404, body: "not found: " + raw, contentType: "text/plain; charset=utf-8", headers: {} }; }
 }
 function __contentTypeFor(p) {
@@ -222,7 +267,7 @@ function __contentTypeFor(p) {
 }
 function __fileResponse(p) {
   const path = String(p ?? "");
-  try { return { $t: "Response", status: 200, body: readFileSync(path, "utf8"), contentType: __contentTypeFor(path), headers: {} }; }
+  try { if (!__fs) throw new Error("fs unavailable"); return { $t: "Response", status: 200, body: __fs.readFileSync(path, "utf8"), contentType: __contentTypeFor(path), headers: {} }; }
   catch (e) { return { $t: "Response", status: 404, body: "not found: " + path, contentType: "text/plain; charset=utf-8", headers: {} }; }
 }
 function __len(o) {
@@ -497,7 +542,10 @@ class Transpiler {
   collectFns(items: any[]) {
     const visit = (list: any[]) => {
       for (const item of list) {
-        if (item.k === "fn" && item.body) this.regFn(item, "", item.name);
+        if (item.k === "fn" && item.body) {
+          const ns = (item as any)._ns as string | undefined;
+          this.regFn(item, ns ?? "", ns ? `${ns}::${item.name}` : item.name);
+        }
         else if (item.k === "impl") {
           const owner = baseType(typeStr(item.forType));
           for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner, `${owner}::${sub.name}`);
@@ -527,7 +575,7 @@ class Transpiler {
     }
     if (this.mainJs) {
       const callArgs = this.mainParams > 0 ? "__argv" : "";
-      parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { if (__e instanceof __Ret) {} else { process.stderr.write("error: " + (__e && __e.message ? __e.message : String(__e)) + "\\n"); process.exit(1); } }`);
+      parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { if (__e instanceof __Ret) {} else { __errWrite("error: " + (__e && __e.message ? __e.message : String(__e)) + "\\n"); __exit(1); } }`);
     }
     return parts.join("\n\n") + "\n";
   }
@@ -628,7 +676,10 @@ class Transpiler {
   genBlock(block: any, mode: "return" | "discard"): string[] {
     this.pushScope();
     const lines: string[] = [];
-    for (const st of block.stmts ?? []) lines.push(...this.genStmt(st));
+    for (const st of block.stmts ?? []) {
+      if (st?.sp?.line) lines.push(`//hattele:${st.sp.line}`);
+      lines.push(...this.genStmt(st));
+    }
     if (block.tail) {
       if (mode === "return") lines.push(...this.genReturnFromExpr(block.tail));
       else lines.push(`${this.genExpr(block.tail)};`);
@@ -1207,7 +1258,7 @@ class Transpiler {
       case "pow": return `Math.pow(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
       case "input": case "read_line": return `__input()`;
       case "args": return `__argv`;
-      case "exit": return `process.exit(${args[0] ?? "0"})`;
+      case "exit": return `__exit(${args[0] ?? "0"})`;
       case "panic": return `__panic(${args[0] ?? '"explicit panic"'})`;
       case "env": return `__env(${args[0] ?? '""'})`;
       case "env_or": return `__envOr(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
@@ -1232,6 +1283,27 @@ class Transpiler {
       case "with_header": return `__withHeader(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
       case "with_cors": return `__withCors(${args[0] ?? "null"})`;
       case "static_response": return `__staticResponse(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "path_exists": return `__pathExists(${args[0] ?? '""'})`;
+      case "is_dir": return `__isDir(${args[0] ?? '""'})`;
+      case "list_dir": return `__listDir(${args[0] ?? '""'})`;
+      case "mkdir": return `__mkdir(${args[0] ?? '""'})`;
+      case "remove_file": return `__removeFile(${args[0] ?? '""'})`;
+      case "path_join": return `__pathJoin(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "path_name": return `__pathName(${args[0] ?? '""'})`;
+      case "path_ext": return `__pathExt(${args[0] ?? '""'})`;
+      case "set_env": return `__setEnv(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "now_iso": return `__nowIso()`;
+      case "sha256_hex": return `__sha256Hex(${args[0] ?? '""'})`;
+      case "base64_encode": return `__b64Encode(${args[0] ?? '""'})`;
+      case "base64_decode": return `__b64Dec(${args[0] ?? '""'})`;
+      case "gzip_b64": return `__gzipB64(${args[0] ?? '""'})`;
+      case "gunzip_b64": return `__gunzipB64(${args[0] ?? '""'})`;
+      case "regex_test": return `(new RegExp(${args[0] ?? '""'})).test(${args[1] ?? '""'})`;
+      case "regex_find": return `(((${args[1] ?? '""'}).match(new RegExp(${args[0] ?? '""'})) || [""])[0])`;
+      case "regex_replace": return `(String(${args[1] ?? '""'}).replace(new RegExp(${args[0] ?? '""'}, "g"), String(${args[2] ?? '""'})))`;
+      case "run_command": return `__runCommand(${args[0] ?? '""'})`;
+      case "http_get": return `__httpGet(${args[0] ?? '""'})`;
+      case "http_post": return `__httpPost(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? '"text/plain"'})`;
       default: return null;
     }
   }

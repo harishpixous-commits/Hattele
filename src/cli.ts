@@ -23,7 +23,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
   const m = await import("./transpiler.ts");
   return m.transpile;
 }
-import { formatProgram } from "./formatter.ts";
+import { formatProgram, formatExpr } from "./formatter.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, extname } from "node:path";
 import { createHash } from "node:crypto";
@@ -51,7 +51,7 @@ export function sha256(s: string): string {
   return createHash("sha256").update(s).digest("hex").slice(0, 16);
 }
 
-export function compileSource(source: string, opts: { release?: boolean; name?: string } = {}): CompileResult {
+export function compileSource(source: string, opts: { release?: boolean; name?: string; verifyCache?: Map<string, Obligation[]> } = {}): CompileResult {
   const t0 = performance.now();
   const hash = sha256(source + (opts.release ? ":release" : ":debug"));
   const lexer = new Lexer();
@@ -66,7 +66,7 @@ export function compileSource(source: string, opts: { release?: boolean; name?: 
       source, hash, ms: performance.now() - t0,
     };
   }
-  const checker = new Checker(program);
+  const checker = new Checker(program, { verifyCache: opts.verifyCache });
   checker.check();
   const compiler = new Compiler(program, checker, { release: !!opts.release });
   let bundle: Bundle | undefined;
@@ -94,9 +94,9 @@ export function loadProgramFromFiles(paths: string[]): { source: string; program
   const imports: any[] = [];
   const crateAttrs: string[] = [];
   let combinedSource = "";
-  const queue = paths.map((p) => resolve(p));
+  const queue = paths.map((p) => ({ file: resolve(p), ns: "" }));
   while (queue.length) {
-    const file = queue.shift()!;
+    const { file, ns } = queue.shift()!;
     if (visited.has(file)) continue;
     visited.add(file);
     if (!existsSync(file)) throw new Error(`file not found: ${file}`);
@@ -113,20 +113,26 @@ export function loadProgramFromFiles(paths: string[]): { source: string; program
         const candidates = [join(dir, `${item.name}.ht`), join(dir, item.name, "mod.ht"), join(dir, item.name, "lib.ht")];
         const found = candidates.find((c) => existsSync(c));
         if (!found) throw new Error(`cannot find module \`${item.name}\` (looked for ${item.name}.ht)`);
-        queue.push(found);
+        queue.push({ file: found, ns: item.name });
       } else if (item.k === "mod" && item.inline) {
-        items.push(...item.inline);
-      } else items.push(item);
+        for (const sub of item.inline) {
+          if (!(sub as any)._ns) (sub as any)._ns = item.name;
+          items.push(sub);
+        }
+      } else {
+        if (ns) (item as any)._ns = ns;
+        items.push(item);
+      }
     }
   }
   return { source: combinedSource, program: { k: "program", items, imports, crateAttrs } };
 }
 
-export function compileFiles(paths: string[], opts: { release?: boolean } = {}): CompileResult {
+export function compileFiles(paths: string[], opts: { release?: boolean; verifyCache?: Map<string, Obligation[]> } = {}): CompileResult {
   const { source, program } = loadProgramFromFiles(paths);
   const t0 = performance.now();
   const hash = sha256(source + (opts.release ? ":release" : ":debug"));
-  const checker = new Checker(program);
+  const checker = new Checker(program, { verifyCache: opts.verifyCache });
   checker.check();
   const compiler = new Compiler(program, checker, { release: !!opts.release });
   let bundle: Bundle | undefined;
@@ -542,6 +548,7 @@ async function cmdRepl(): Promise<number> {
 
 async function cmdServe(): Promise<number> {
   const cache = new Map<string, CompileResult>();
+  const verifyCache = new Map<string, Obligation[]>();
   const getSource = (params: any): string => {
     if (typeof params?.source === "string") return params.source;
     if (typeof params?.path === "string") return readFileSync(params.path, "utf8");
@@ -551,7 +558,7 @@ async function cmdServe(): Promise<number> {
     const key = sha256(source + (release ? ":r" : ":d"));
     const hit = cache.get(key);
     if (hit) return { res: hit, cached: true };
-    const res = compileSource(source, { release });
+    const res = compileSource(source, { release, verifyCache });
     cache.set(key, res);
     return { res, cached: false };
   };
@@ -669,11 +676,12 @@ const MCP_TOOLS = [
 
 async function cmdMcp(): Promise<number> {
   const cache = new Map<string, CompileResult>();
+  const verifyCache = new Map<string, Obligation[]>();
   const compileCached = (source: string, release: boolean) => {
     const key = sha256(source + (release ? ":r" : ":d"));
     const hit = cache.get(key);
     if (hit) return { res: hit, cached: true };
-    const res = compileSource(source, { release });
+    const res = compileSource(source, { release, verifyCache });
     cache.set(key, res);
     return { res, cached: false };
   };
@@ -786,6 +794,197 @@ async function cmdMcp(): Promise<number> {
   return 0;
 }
 
+function cmdAdd(dep: string): number {
+  const tomlPath = join(process.cwd(), "hattele.toml");
+  const quoted = JSON.stringify(dep);
+  if (existsSync(tomlPath)) {
+    let text = readFileSync(tomlPath, "utf8");
+    if (text.includes(quoted)) { console.log(`hattele: ${dep} already in deps`); return 0; }
+    if (/^\s*deps\s*=\s*\[/m.test(text)) {
+      text = text.replace(/^(\s*deps\s*=\s*\[)/m, `$1${quoted}, `);
+    } else {
+      text = text.replace(/\s*$/, "") + `\ndeps = [${quoted}]\n`;
+    }
+    writeFileSync(tomlPath, text);
+  } else {
+    writeFileSync(tomlPath, `# Hattele project\nname = "${basename(process.cwd())}"\nentry = "main.ht"\ndeps = [${quoted}]\n`);
+  }
+  console.log(`added ${dep} to hattele.toml deps`);
+  return 0;
+}
+
+function collectTestFns(program: any): any[] {
+  const out: any[] = [];
+  const visit = (items: any[]) => {
+    for (const item of items ?? []) {
+      if (item.k === "fn" && (item.attrs ?? []).some((a: string) => a === "test" || a.startsWith("test"))) out.push(item);
+      else if (item.k === "mod" && item.inline) visit(item.inline);
+      else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && (sub.attrs ?? []).some((a: string) => a === "test")) out.push(sub);
+    }
+  };
+  visit(program.items ?? []);
+  return out;
+}
+
+async function cmdTest(flags: Flags, files: string[]): Promise<number> {
+  if (!files.length) {
+    const pf = projectFiles();
+    if (pf) files = pf;
+  }
+  if (!files.length) { process.stderr.write("hattele test: missing file (or a hattele.toml project in this directory)\n"); return 2; }
+  let res: CompileResult;
+  try { res = compileFiles(files, { release: flags.release }); }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  const file = files[0];
+  printDiagnostics(res, file);
+  if (!gate(res, flags, file)) return 1;
+  const tests = collectTestFns(res.program);
+  if (!tests.length) {
+    if (flags.json) console.log(JSON.stringify({ ok: true, passed: 0, failed: 0, tests: [] }));
+    else console.log("no #[test] functions found");
+    return 0;
+  }
+  const results: { name: string; ok: boolean; ms: number; error?: string }[] = [];
+  if (flags.native) {
+    const transpile = await loadTranspile();
+    const dir = join(process.cwd(), ".hattele-test");
+    mkdirSync(dir, { recursive: true });
+    for (const node of tests) {
+      const t0 = performance.now();
+      const syntheticMain = {
+        k: "fn", name: "main", generics: [], params: [], ret: null,
+        contracts: { requires: [], ensures: [], decreases: null, invariant: null },
+        body: { k: "block", stmts: [{ k: "exprstmt", expr: { k: "call", f: { k: "name", name: node.name, sp: node.sp }, args: [], sp: node.sp }, sp: node.sp }], tail: null, sp: node.sp },
+        attrs: [], pub: false, unsafe: false, sp: node.sp,
+      };
+      const prog2 = {
+        k: "program",
+        items: [...(res.program.items ?? []).filter((i: any) => !(i.k === "fn" && i.name === "main")), syntheticMain],
+        imports: res.program.imports ?? [], crateAttrs: [],
+      };
+      const f = join(dir, `${sha256(node.name + res.hash)}.mjs`);
+      writeFileSync(f, transpile(prog2, res.checker!));
+      const r = spawnSync(findBun(), ["run", f], { encoding: "utf8" });
+      const ms = performance.now() - t0;
+      const ok = r.status === 0;
+      const firstErr = ok ? undefined : String(r.stderr ?? "").split("\n").filter(Boolean).slice(-1)[0];
+      results.push({ name: node.name, ok, ms, error: firstErr });
+    }
+  } else {
+    const vm = new VM(res.bundle!, { args: [] });
+    for (const node of tests) {
+      const t0 = performance.now();
+      const idx = res.bundle!.functions.findIndex((fn) => fn.node === node);
+      if (idx < 0) {
+        results.push({ name: node.name, ok: false, ms: 0, error: "test function not compiled" });
+        continue;
+      }
+      try {
+        vm.invokeSync(idx, [], []);
+        results.push({ name: node.name, ok: true, ms: performance.now() - t0 });
+      } catch (e: any) {
+        results.push({ name: node.name, ok: false, ms: performance.now() - t0, error: String(e?.message ?? e) });
+      }
+    }
+  }
+  const passed = results.filter((r) => r.ok).length;
+  const failed = results.length - passed;
+  if (flags.json) {
+    console.log(JSON.stringify({ ok: failed === 0, passed, failed, tests: results }, null, 2));
+  } else {
+    for (const r of results) {
+      if (r.ok) console.log(`ok ${r.name} (${r.ms.toFixed(1)} ms)`);
+      else console.log(`FAILED ${r.name}: ${r.error ?? "failed"}`);
+    }
+    console.log(`${passed} passed, ${failed} failed`);
+  }
+  return failed === 0 ? 0 : 1;
+}
+
+function cmdDoc(flags: Flags, files: string[]): number {
+  if (!files.length) {
+    const pf = projectFiles();
+    if (pf) files = pf;
+  }
+  if (!files.length) { process.stderr.write("hattele doc: missing file (or a hattele.toml project in this directory)\n"); return 2; }
+  let res: CompileResult;
+  try { res = compileFiles(files, { release: flags.release }); }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  const checker = res.checker!;
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const sigLine = (node: any): string => {
+    const params = (node.params ?? []).map((p: any) => {
+      if (p.selfKind) return p.selfKind === "mutref" ? "&mut self" : p.selfKind === "ref" ? "&self" : "self";
+      return p.name + (p.ty ? `: ${typeStr(p.ty)}` : "");
+    }).join(", ");
+    let sline = `fn ${node.name}(${params})`;
+    if (node.ret) sline += ` -> ${typeStr(node.ret)}`;
+    if (node.contracts) {
+      for (const r of node.contracts.requires ?? []) sline += `\nrequires { ${formatExpr(r, 0, 0)} }`;
+      for (const r of node.contracts.ensures ?? []) sline += `\nensures { ${formatExpr(r, 0, 0)} }`;
+    }
+    return sline;
+  };
+  const sections: string[] = [];
+  const fnItems: any[] = [];
+  const implGroups = new Map<string, any[]>();
+  for (const item of res.program.items ?? []) {
+    if (item.k === "fn") fnItems.push(item);
+    else if (item.k === "impl") {
+      const owner = baseType(typeStr(item.forType));
+      const arr = implGroups.get(owner) ?? [];
+      for (const sub of item.items) if (sub.k === "fn") arr.push(sub);
+      implGroups.set(owner, arr);
+    } else if (item.k === "mod" && item.inline) {
+      for (const sub of item.inline) if (sub.k === "fn") fnItems.push(sub);
+    }
+  }
+  if (fnItems.length) {
+    sections.push(`<h2>Functions</h2>` + fnItems.map((f: any) => `<pre>${esc(sigLine(f))}</pre>`).join(""));
+  }
+  if (checker.structs.size) {
+    let h = `<h2>Structs</h2>`;
+    for (const [name, def] of checker.structs) {
+      const fields = def.tupleFields
+        ? def.tupleFields.map((t: string, i: number) => `  ${i}: ${esc(t)}`).join("\n")
+        : [...def.fields.entries()].map(([fname, ft]: any) => `  ${fname}: ${esc(ft)}`).join("\n");
+      const ghosts = (def.ghost ?? []).map((g: any) => `\n  ghost ${g.name}: { ${formatExpr(g.expr, 0, 0)} }`).join("");
+      h += `<pre>struct ${esc(name)} {\n${fields}${ghosts ? esc(ghosts) : ghosts}\n}</pre>`;
+    }
+    sections.push(h);
+  }
+  if (checker.enums.size) {
+    let h = `<h2>Enums</h2>`;
+    for (const [name, vars] of checker.enums) {
+      const varsStr = [...vars.entries()].map(([vname, vdef]: any) =>
+        vdef.structFields ? `${vname} { ${[...vdef.structFields.entries()].map(([a, b]: any) => `${a}: ${b}`).join(", ")} }`
+        : vdef.fields?.length ? `${vname}(${vdef.fields.join(", ")})` : vname).join(",\n  ");
+      h += `<pre>enum ${esc(name)} {\n  ${esc(varsStr)}\n}</pre>`;
+    }
+    sections.push(h);
+  }
+  if (checker.consts.size) {
+    let h = `<h2>Constants</h2>`;
+    for (const [name, c] of checker.consts) h += `<pre>const ${esc(name)}: ${esc(c.ty)}</pre>`;
+    sections.push(h);
+  }
+  for (const [owner, methods] of implGroups) {
+    sections.push(`<h2>Impl ${esc(owner)}</h2>` + methods.map((m: any) => `<pre>${esc(sigLine(m))}</pre>`).join(""));
+  }
+  if (checker.traits.size) {
+    let h = `<h2>Traits</h2>`;
+    for (const [name, methods] of checker.traits) {
+      h += `<pre>trait ${esc(name)} {` + [...methods.values()].map((m: any) => `\n  ${esc(sigLine(m.node))}`).join("") + `\n}</pre>`;
+    }
+    sections.push(h);
+  }
+  const out = flags.out ?? "hattele-doc.html";
+  const html = `<!doctype html>\n<html><head><meta charset="utf-8"><title>Hattele documentation</title><style>body{font-family:ui-monospace,monospace;margin:2rem}pre{background:#f6f8fa;padding:.75rem;border-radius:.5rem;overflow:auto}</style></head><body><h1>Hattele documentation</h1>${sections.join("\n")}</body></html>\n`;
+  writeFileSync(out, html);
+  console.log(`wrote ${out}`);
+  return res.ok ? 0 : 1;
+}
+
 function cmdNew(name: string): number {
   const dir = resolve(name);
   mkdirSync(dir, { recursive: true });
@@ -870,6 +1069,10 @@ Usage:
   hattele disasm <file.ht>
   hattele serve            agent daemon: newline-delimited JSON-RPC on stdio
   hattele mcp              MCP server (Model Context Protocol) for any MCP client
+  hattele lsp              Language server (LSP) for editors
+  hattele test <files...>  run #[test] functions [--native] [--json]
+  hattele doc <file>       generate HTML API documentation
+  hattele add <path>       add a dependency path to hattele.toml
   hattele new <name>
   hattele bench [file.ht]
   hattele --version
@@ -892,6 +1095,10 @@ export async function main(argv: string[]): Promise<number> {
     case "serve": return cmdServe();
     case "mcp": return cmdMcp();
     case "new": return flags.files[0] ? cmdNew(flags.files[0]) : (process.stderr.write("hattele new: missing name\n"), 2);
+    case "add": return flags.files[0] ? cmdAdd(flags.files[0]) : (process.stderr.write("hattele add: missing path\n"), 2);
+    case "test": return cmdTest(flags, flags.files);
+    case "doc": return cmdDoc(flags, flags.files);
+    case "lsp": { const m = await import("./lsp.ts"); return m.runLsp(); }
     case "bench": return cmdBench(flags.files[0]);
     default:
       // bare file path: hattele file.ht

@@ -18,6 +18,10 @@ bun run src/cli.ts verify <file.ht> [--json]
 bun run src/cli.ts fmt <file.ht>                # canonical formatting (idempotent)
 bun test                                        # full suite (79 tests)
 bun run benchmarks/bench.ts                     # measured performance table
+bun run src/cli.ts test <files...>              # #[test] runner (--native, --json)
+bun run src/cli.ts doc <file> -o out.html       # API documentation
+bun run src/cli.ts lsp                          # language server (editors)
+bun run src/cli.ts add <path>                   # add dep to hattele.toml
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 ```
 
