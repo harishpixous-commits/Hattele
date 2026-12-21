@@ -9,7 +9,7 @@
 import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const PRELUDE = String.raw`
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 const __sqlite = await import("bun:sqlite").catch(() => null);
 const __argv = (process.argv[1] && /\.(mjs|cjs|js|ts)$/.test(process.argv[1])) ? process.argv.slice(2) : process.argv.slice(1);
 let __inLines = null, __inPos = 0;
@@ -160,7 +160,12 @@ function __serve(port, handler) {
         req.headers.forEach(function (value, key) { headers[key] = value; });
         const request = { $t: "Request", method: req.method, path: url.pathname, query: url.search.slice(1), body: body, headers: headers };
         const r = handler(request);
-        if (r && typeof r === "object" && r.$t === "Response") return new Response(r.body, { status: r.status, headers: { "content-type": r.contentType } });
+        if (r && typeof r === "object" && r.$t === "Response") {
+          const h = new Headers();
+          h.set("content-type", r.contentType);
+          for (const k of Object.keys(r.headers || {})) h.set(k, r.headers[k]);
+          return new Response(r.body, { status: r.status, headers: h });
+        }
         if (r && typeof r === "object" && "$v" in r) return new Response(__jsonStringify(r), { headers: { "content-type": "application/json" } });
         return new Response(typeof r === "string" ? r : __disp(r), { headers: { "content-type": "text/plain; charset=utf-8" } });
       } catch (e) {
@@ -187,9 +192,29 @@ function __rowsToHattele(rows) {
 function __dbQuery(db, sql) { try { return __variant("Ok", __rowsToHattele(db.query(String(sql ?? "")).all())); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __dbQueryP(db, sql, params) { try { return __variant("Ok", __rowsToHattele(db.query(String(sql ?? "")).all(...(params ?? []).map(__fromJson)))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __dbClose(db) { try { db.close(); } catch (e) {} return null; }
-function __respond(status, body) { return { $t: "Response", status: Number(status) || 0, body: String(body ?? ""), contentType: "text/plain; charset=utf-8" }; }
-function __htmlResponse(body) { return { $t: "Response", status: 200, body: String(body ?? ""), contentType: "text/html; charset=utf-8" }; }
-function __jsonResponse(v) { return { $t: "Response", status: 200, body: __jsonStringify(v), contentType: "application/json" }; }
+function __respond(status, body) { return { $t: "Response", status: Number(status) || 0, body: String(body ?? ""), contentType: "text/plain; charset=utf-8", headers: {} }; }
+function __htmlResponse(body) { return { $t: "Response", status: 200, body: String(body ?? ""), contentType: "text/html; charset=utf-8", headers: {} }; }
+function __jsonResponse(v) { return { $t: "Response", status: 200, body: __jsonStringify(v), contentType: "application/json", headers: {} }; }
+function __toResponse(v) {
+  if (v && typeof v === "object" && v.$t === "Response") return v;
+  return { $t: "Response", status: 200, body: v === undefined || v === null ? "" : String(v), contentType: "text/plain; charset=utf-8", headers: {} };
+}
+function __withHeader(r, k, v) { const b = __toResponse(r); return { ...b, headers: { ...(b.headers || {}), [String(k ?? "")]: String(v ?? "") } }; }
+function __withCors(r) {
+  const b = __toResponse(r);
+  return { ...b, headers: { ...(b.headers || {}), "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS", "access-control-allow-headers": "Content-Type, Authorization" } };
+}
+function __staticResponse(dir, path) {
+  const d = String(dir ?? "");
+  const raw = String(path ?? "");
+  const clean = raw.split(/[\\/]+/).filter(function (seg) { return seg !== "" && seg !== "." && seg !== ".."; }).join("/");
+  const candidate = clean ? d + "/" + clean : d + "/index.html";
+  try {
+    if (statSync(candidate).isFile()) return { $t: "Response", status: 200, body: readFileSync(candidate, "utf8"), contentType: __contentTypeFor(candidate), headers: {} };
+  } catch (e) {}
+  try { return { $t: "Response", status: 200, body: readFileSync(d + "/index.html", "utf8"), contentType: "text/html; charset=utf-8", headers: {} }; }
+  catch (e) { return { $t: "Response", status: 404, body: "not found: " + raw, contentType: "text/plain; charset=utf-8", headers: {} }; }
+}
 function __contentTypeFor(p) {
   const ext = String(p).slice(String(p).lastIndexOf(".") + 1).toLowerCase();
   const types = { html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json", svg: "image/svg+xml", ico: "image/x-icon", txt: "text/plain; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", woff2: "font/woff2" };
@@ -197,8 +222,8 @@ function __contentTypeFor(p) {
 }
 function __fileResponse(p) {
   const path = String(p ?? "");
-  try { return { $t: "Response", status: 200, body: readFileSync(path, "utf8"), contentType: __contentTypeFor(path) }; }
-  catch (e) { return { $t: "Response", status: 404, body: "not found: " + path, contentType: "text/plain; charset=utf-8" }; }
+  try { return { $t: "Response", status: 200, body: readFileSync(path, "utf8"), contentType: __contentTypeFor(path), headers: {} }; }
+  catch (e) { return { $t: "Response", status: 404, body: "not found: " + path, contentType: "text/plain; charset=utf-8", headers: {} }; }
 }
 function __len(o) {
   if (Array.isArray(o)) return o.length;
@@ -1204,6 +1229,9 @@ class Transpiler {
       case "html_response": return `__htmlResponse(${args[0] ?? '""'})`;
       case "json_response": return `__jsonResponse(${args[0] ?? "null"})`;
       case "file_response": return `__fileResponse(${args[0] ?? '""'})`;
+      case "with_header": return `__withHeader(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
+      case "with_cors": return `__withCors(${args[0] ?? "null"})`;
+      case "static_response": return `__staticResponse(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
       default: return null;
     }
   }

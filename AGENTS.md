@@ -67,7 +67,8 @@ Agent programmatic access (prefer these over scraping stderr):
   `env/env_or/time_ms/sleep_ms/random_i64`, `exit`,
   `read_file/write_file`, `json_parse/json_stringify` (built-in `Json` enum),
   `serve(port, handler)` HTTP server + `respond/html_response/json_response/
-  file_response` (native backend for serve/DB; helpers also VM), synchronous
+  file_response/with_header/with_cors/static_response` (native backend for
+  serve/DB; helpers also VM; SPA hosting per docs/FRONTEND.md), synchronous
   SQLite `db_open/db_exec/db_run/db_query/db_query_p/db_close` (native only). Macros:
   `println! print! eprintln! format! assert! assert_eq! assert_ne!
   panic! vec![...] dbg! prove!{}`. `println!` format: `{}`, `{name}`,

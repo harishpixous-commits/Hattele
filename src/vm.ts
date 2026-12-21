@@ -3,7 +3,8 @@
 // closure cells, and runtime contract checks in debug builds.
 
 import { OP, NATIVES, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join as pathJoin } from "node:path";
 
 export class VmTrap extends Error {
   line?: number;
@@ -25,6 +26,10 @@ interface Frame {
   callArgs: any[];
 }
 
+export function toResponseObj(v: any): any {
+  if (v && typeof v === "object" && v.$t === "Response") return v;
+  return { $t: "Response", status: 200, body: v === undefined || v === null ? "" : String(v), contentType: "text/plain; charset=utf-8", headers: {} };
+}
 export function makeVariant(name: string, a: any[]): any {
   return { $v: name, a };
 }
@@ -893,13 +898,48 @@ export class VM {
         return this.trap(`${name}() requires the native backend (synchronous SQLite via Bun) — run with --native or build with --exe`, fn, ip);
       }
       case "respond": {
-        return { $t: "Response", status: Number(args[0]) || 0, body: String(args[1] ?? ""), contentType: "text/plain; charset=utf-8" };
+        return { $t: "Response", status: Number(args[0]) || 0, body: String(args[1] ?? ""), contentType: "text/plain; charset=utf-8", headers: {} };
       }
       case "html_response": {
-        return { $t: "Response", status: 200, body: String(args[0] ?? ""), contentType: "text/html; charset=utf-8" };
+        return { $t: "Response", status: 200, body: String(args[0] ?? ""), contentType: "text/html; charset=utf-8", headers: {} };
       }
       case "json_response": {
-        return { $t: "Response", status: 200, body: JSON.stringify(fromJsonValue(args[0])) ?? "null", contentType: "application/json" };
+        return { $t: "Response", status: 200, body: JSON.stringify(fromJsonValue(args[0])) ?? "null", contentType: "application/json", headers: {} };
+      }
+      case "with_header": {
+        const base = toResponseObj(args[0]);
+        return { ...base, headers: { ...(base.headers ?? {}), [String(args[1] ?? "")]: String(args[2] ?? "") } };
+      }
+      case "with_cors": {
+        const base = toResponseObj(args[0]);
+        return {
+          ...base,
+          headers: {
+            ...(base.headers ?? {}),
+            "access-control-allow-origin": "*",
+            "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+            "access-control-allow-headers": "Content-Type, Authorization",
+          },
+        };
+      }
+      case "static_response": {
+        const dir = String(args[0] ?? "");
+        const rawPath = String(args[1] ?? "");
+        const clean = rawPath.split(/[\\/]+/).filter((seg) => seg !== "" && seg !== "." && seg !== "..").join("/");
+        const candidate = clean ? pathJoin(dir, clean) : pathJoin(dir, "index.html");
+        const types: Record<string, string> = { html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json", svg: "image/svg+xml", ico: "image/x-icon", txt: "text/plain; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", woff2: "font/woff2" };
+        const ctFor = (p: string) => types[p.slice(p.lastIndexOf(".") + 1).toLowerCase()] ?? "application/octet-stream";
+        try {
+          if (existsSync(candidate) && statSync(candidate).isFile()) {
+            return { $t: "Response", status: 200, body: readFileSync(candidate, "utf8"), contentType: ctFor(candidate), headers: {} };
+          }
+        } catch { /* fall through to SPA index */ }
+        try {
+          const indexPath = pathJoin(dir, "index.html");
+          return { $t: "Response", status: 200, body: readFileSync(indexPath, "utf8"), contentType: ctFor(indexPath), headers: {} };
+        } catch {
+          return { $t: "Response", status: 404, body: "not found: " + rawPath, contentType: "text/plain; charset=utf-8", headers: {} };
+        }
       }
       case "file_response": {
         const p = String(args[0] ?? "");
@@ -907,9 +947,9 @@ export class VM {
         const types: Record<string, string> = { html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json", svg: "image/svg+xml", ico: "image/x-icon", txt: "text/plain; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", woff2: "font/woff2" };
         try {
           const body = readFileSync(p, "utf8");
-          return { $t: "Response", status: 200, body, contentType: types[ext] ?? "application/octet-stream" };
+          return { $t: "Response", status: 200, body, contentType: types[ext] ?? "application/octet-stream", headers: {} };
         } catch {
-          return { $t: "Response", status: 404, body: "not found: " + p, contentType: "text/plain; charset=utf-8" };
+          return { $t: "Response", status: 404, body: "not found: " + p, contentType: "text/plain; charset=utf-8", headers: {} };
         }
       }
       case "panic": return this.trap(typeof args[0] === "string" ? args[0] : toDisplay(args[0]), fn, ip);

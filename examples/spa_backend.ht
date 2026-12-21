@@ -1,0 +1,13 @@
+fn main() {
+    serve(3000, |req| {
+        if req.method == "OPTIONS" {
+            with_cors(respond(204, ""))
+        } else if req.path == "/api/health" {
+            let mut m: Map<str, Json> = Map::new();
+            m.insert("ok", Json::Bool(true));
+            with_cors(json_response(Json::Obj(m)))
+        } else {
+            static_response("frontend/dist", req.path)
+        }
+    });
+}

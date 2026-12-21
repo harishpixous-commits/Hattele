@@ -77,9 +77,10 @@ where convenient; annotations are checked where present. Full reference:
 `respond`/`html_response`/`json_response`/`file_response` helpers), and a
 **synchronous embedded SQLite database** (`db_open`/`db_exec`/`db_query`/
 `db_run` with bound parameters, WAL mode) — see `examples/backend.ht` and the
-full-stack `examples/webapp.ht` (HTML page + JSON API + database). Hattele can
-serve as a backend/web-app language alongside Python/Rust/Java, with contracts
-checked at compile time and fast agent-loop rebuilds.
+full-stack `examples/webapp.ht` (HTML page + JSON API + database), plus React/
+Angular/Vue SPAs served from the same binary with CORS (`examples/spa_backend.ht`,
+`docs/FRONTEND.md`). Hattele can serve as a backend/web-app language alongside
+Python/Rust/Java, with contracts checked at compile time and fast agent-loop rebuilds.
 
 ## Verification model
 

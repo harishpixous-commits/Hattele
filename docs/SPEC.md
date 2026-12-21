@@ -112,10 +112,14 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   `query`, `body`, `headers`, and returns a response: a `str` (200 text/plain), a
   `Json` value (200 application/json), or a `Response` built by `respond(status, body)`,
   `html_response(body)`, `json_response(v)`, or `file_response(path)` (static files
-  with content type by extension, 404 when missing). The response helpers also work
+  with content type by extension, 404 when missing). `with_header(resp, k, v)` and
+  `with_cors(resp)` add headers to any response (CORS: allow-origin `*`, common
+  methods/headers); `static_response(dir, path)` serves a built SPA directory —
+  the file if present under `dir`, else `dir/index.html` (client-route fallback,
+  `..` segments stripped). The response helpers also work
   on the VM (pure values); `serve` itself traps on the VM with a clear error — run
-  backend programs with `--native` or as `--exe` builds. See `examples/backend.ht`
-  and `examples/webapp.ht`.
+  backend programs with `--native` or as `--exe` builds. See `examples/backend.ht`,
+  `examples/webapp.ht`, `examples/spa_backend.ht`, and `docs/FRONTEND.md`.
 - Database (native backend only, synchronous SQLite via Bun): `db_open(path) -> Db`,
   `db_exec(db, sql) -> Result<(), str>` (DDL/multi-statement, incl.
   `PRAGMA journal_mode=WAL` for synced/WAL durability), `db_run(db, sql, params)`,
