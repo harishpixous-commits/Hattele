@@ -72,6 +72,12 @@ macros (`println!`, `vec!`, `assert!`, `assert_eq!`, `prove! {}`), module files 
 where convenient; annotations are checked where present. Full reference:
 [`docs/SPEC.md`](docs/SPEC.md).
 
+**Backend-ready:** file I/O (`read_file`/`write_file`), JSON (`Json` type,
+`json_parse`/`json_stringify`), and an HTTP server (`serve(port, handler)`,
+native backend) — see `examples/backend.ht`. Hattele can serve as a backend
+language alongside Python/Rust/Java for APIs and services, with contracts
+checked at compile time and fast agent-loop rebuilds.
+
 ## Verification model
 
 Every function may carry contracts; every dangerous operation creates an obligation:

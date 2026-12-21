@@ -3,6 +3,7 @@
 // closure cells, and runtime contract checks in debug builds.
 
 import { OP, NATIVES, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
+import { readFileSync, writeFileSync } from "node:fs";
 
 export class VmTrap extends Error {
   line?: number;
@@ -26,6 +27,37 @@ interface Frame {
 
 export function makeVariant(name: string, a: any[]): any {
   return { $v: name, a };
+}
+export function toJsonValue(v: any): any {
+  if (v === null || v === undefined) return makeVariant("Null", []);
+  if (typeof v === "boolean") return makeVariant("Bool", [v]);
+  if (typeof v === "number") return makeVariant("Num", [v]);
+  if (typeof v === "string") return makeVariant("Str", [v]);
+  if (Array.isArray(v)) return makeVariant("Arr", [v.map(toJsonValue)]);
+  if (typeof v === "object") {
+    const m = new Map<string, any>();
+    for (const k of Object.keys(v)) m.set(k, toJsonValue(v[k]));
+    return makeVariant("Obj", [m]);
+  }
+  return makeVariant("Null", []);
+}
+export function fromJsonValue(v: any): any {
+  if (v && typeof v === "object" && "$v" in v) {
+    switch (v.$v) {
+      case "Null": return null;
+      case "Bool": case "Num": case "Str": return v.a?.[0] ?? null;
+      case "Arr": return (v.a?.[0] ?? []).map(fromJsonValue);
+      case "Obj": {
+        const out: any = {};
+        const m = v.a?.[0];
+        if (m instanceof Map) { for (const [k, val] of m) out[String(k)] = fromJsonValue(val); }
+        else if (m && typeof m === "object") { for (const k of Object.keys(m)) out[k] = fromJsonValue(m[k]); }
+        return out;
+      }
+      default: return null;
+    }
+  }
+  return v ?? null;
 }
 export function isVariant(v: any, name?: string): boolean {
   return !!v && typeof v === "object" && "$v" in v && (name === undefined || v.$v === name);
@@ -837,6 +869,25 @@ export class VM {
         const n = Number(args[0]);
         if (!Number.isInteger(n) || n <= 0) return this.trap("random_i64() expects a positive integer bound", fn, ip);
         return Math.floor(Math.random() * n);
+      }
+      case "read_file": {
+        try { return makeVariant("Ok", [readFileSync(String(args[0] ?? ""), "utf8")]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "write_file": {
+        try { writeFileSync(String(args[0] ?? ""), String(args[1] ?? "")); return makeVariant("Ok", [null]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "json_parse": {
+        try { return makeVariant("Ok", [toJsonValue(JSON.parse(String(args[0] ?? "")))]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "json_stringify": {
+        const v = fromJsonValue(args[0]);
+        return JSON.stringify(v) ?? "null";
+      }
+      case "serve": {
+        return this.trap("serve() requires the native backend — run with --native or build with --exe", fn, ip);
       }
       case "panic": return this.trap(typeof args[0] === "string" ? args[0] : toDisplay(args[0]), fn, ip);
       default: return this.trap(`unknown native \`${name}\``, fn, ip);

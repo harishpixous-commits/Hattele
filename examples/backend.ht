@@ -1,0 +1,11 @@
+fn main() {
+    serve(3000, |req| {
+        if req.path == "/health" {
+            "ok"
+        } else if req.path == "/echo" {
+            req.body
+        } else {
+            "hattele backend: try /health or /echo"
+        }
+    });
+}

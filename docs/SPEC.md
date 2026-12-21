@@ -103,7 +103,16 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   Option/Result `unwrap expect unwrap_or unwrap_or_else is_some is_none is_ok is_err ok map and_then flatten`.
 - Builtin functions: `len(x)`, `str(x)`, `int(x)`, `float(x)`, `abs`, `min`, `max`,
   `sqrt`, `pow`, `input()` (next stdin line, `""` at EOF), `args()` (`Vec<str>` program args), `exit(code)`,
-  `env(name)`, `env_or(name, default)`, `time_ms()`, `sleep_ms(n)`, `random_i64(bound)` (uniform in `[0, bound)`).
+  `env(name)`, `env_or(name, default)`, `time_ms()`, `sleep_ms(n)`, `random_i64(bound)` (uniform in `[0, bound)`),
+  `read_file(path) -> Result<str, str>`, `write_file(path, content) -> Result<(), str>`.
+- JSON: built-in enum `Json { Null, Bool(bool), Num(f64), Str(str), Arr(Vec<Json>), Obj(Map<str, Json>) }`
+  with `json_parse(s) -> Result<Json, str>` and `json_stringify(v) -> str`. Match on variants as usual.
+- Backend servers (native backend only): `serve(port, handler)` starts an HTTP server
+  (Bun runtime). `handler` receives a `Request` value with fields `method`, `path`,
+  `query`, `body`, `headers`, and returns a `str` response body (200, text/plain).
+  On the VM backend `serve` is a compile-checked call that traps at runtime with a
+  clear error — run backend programs with `--native` or as `--exe` builds.
+  See `examples/backend.ht`.
 - Ownership: non-Copy values (structs, enums, `Vec`, `Map`, `String`/`str` variables,
   closures) *move* when passed by value to a function, bound by `let`, assigned, or
   placed in a tuple/array/struct literal. Use after a definite move is a compile error

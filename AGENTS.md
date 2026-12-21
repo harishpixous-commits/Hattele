@@ -64,7 +64,9 @@ Agent programmatic access (prefer these over scraping stderr):
   release wraps. Float integral division is float division (typed, `DivF`).
 - Stdlib highlights: `Vec`/`Map`/`Option`/`Result` methods,
   `len/str/int/float/abs/min/max/sqrt/pow`, `input()`, `args()`,
-  `env/env_or/time_ms/sleep_ms/random_i64`, `exit`. Macros:
+  `env/env_or/time_ms/sleep_ms/random_i64`, `exit`,
+  `read_file/write_file`, `json_parse/json_stringify` (built-in `Json` enum),
+  `serve(port, handler)` HTTP server (native backend only — VM traps). Macros:
   `println! print! eprintln! format! assert! assert_eq! assert_ne!
   panic! vec![...] dbg! prove!{}`. `println!` format: `{}`, `{name}`,
   `{:.2}`, `{:?}`, `{:>8}`/`{:<8}`.

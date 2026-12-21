@@ -9,7 +9,7 @@
 import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const PRELUDE = String.raw`
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 const __argv = (process.argv[1] && /\.(mjs|cjs|js|ts)$/.test(process.argv[1])) ? process.argv.slice(2) : process.argv.slice(1);
 let __inLines = null, __inPos = 0;
 function __input() {
@@ -123,6 +123,51 @@ function __env(n) { const v = process.env[String(n ?? "")]; return v === undefin
 function __envOr(n, d) { const v = process.env[String(n ?? "")]; return v === undefined ? String(d ?? "") : v; }
 function __sleepMs(n) { const end = Date.now() + Math.max(0, Number(n) || 0); while (Date.now() < end) {} return null; }
 function __rand(n) { if (!Number.isInteger(n) || n <= 0) throw new Error("random_i64() expects a positive integer bound"); return Math.floor(Math.random() * n); }
+function __readFile(p) { try { return __variant("Ok", readFileSync(String(p ?? ""), "utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __writeFile(p, c) { try { writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __toJson(v) {
+  if (v === null || v === undefined) return __variant("Null");
+  if (typeof v === "boolean") return __variant("Bool", v);
+  if (typeof v === "number") return __variant("Num", v);
+  if (typeof v === "string") return __variant("Str", v);
+  if (Array.isArray(v)) return __variant("Arr", v.map(__toJson));
+  const m = new Map();
+  for (const k of Object.keys(v)) m.set(k, __toJson(v[k]));
+  return __variant("Obj", m);
+}
+function __fromJson(v) {
+  if (v && typeof v === "object" && "$v" in v) {
+    if (v.$v === "Null") return null;
+    if (v.$v === "Bool" || v.$v === "Num" || v.$v === "Str") return v.a[0];
+    if (v.$v === "Arr") return v.a[0].map(__fromJson);
+    if (v.$v === "Obj") { const out = {}; const m = v.a[0]; if (m instanceof Map) { for (const e of m) out[String(e[0])] = __fromJson(e[1]); } else if (m && typeof m === "object") { for (const k of Object.keys(m)) out[k] = __fromJson(m[k]); } return out; }
+    return null;
+  }
+  return v ?? null;
+}
+function __jsonParse(s) { try { return __variant("Ok", __toJson(JSON.parse(String(s ?? "")))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __jsonStringify(v) { return JSON.stringify(__fromJson(v)) ?? "null"; }
+function __serve(port, handler) {
+  if (typeof Bun === "undefined") throw new Error("serve() requires the Bun runtime (native backend)");
+  const server = Bun.serve({
+    port: Number(port),
+    async fetch(req) {
+      try {
+        const url = new URL(req.url);
+        const body = await req.text();
+        const headers = {};
+        req.headers.forEach(function (value, key) { headers[key] = value; });
+        const request = { $t: "Request", method: req.method, path: url.pathname, query: url.search.slice(1), body: body, headers: headers };
+        const r = handler(request);
+        return new Response(typeof r === "string" ? r : __disp(r), { headers: { "content-type": "text/plain; charset=utf-8" } });
+      } catch (e) {
+        return new Response("internal error: " + String((e && e.message) || e), { status: 500 });
+      }
+    },
+  });
+  process.stdout.write("hattele listening on port " + server.port + "\n");
+  return null;
+}
 function __len(o) {
   if (Array.isArray(o)) return o.length;
   if (o instanceof Map) return o.size;
@@ -1112,6 +1157,11 @@ class Transpiler {
       case "time_ms": return `Date.now()`;
       case "sleep_ms": return `__sleepMs(${args[0] ?? "0"})`;
       case "random_i64": return `__rand(${args[0] ?? "0"})`;
+      case "read_file": return `__readFile(${args[0] ?? '""'})`;
+      case "write_file": return `__writeFile(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "json_parse": return `__jsonParse(${args[0] ?? '""'})`;
+      case "json_stringify": return `__jsonStringify(${args[0] ?? "null"})`;
+      case "serve": return `__serve(${args[0] ?? "3000"}, ${args[1] ?? "null"})`;
       default: return null;
     }
   }
