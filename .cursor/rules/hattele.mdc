@@ -1,0 +1,13 @@
+---
+description: Hattele language conventions (verified Rust-like language for AI agents)
+globs: "**/*.ht"
+alwaysApply: true
+---
+
+Hattele: Rust-like syntax, contracts `requires { }` / `ensures { }`,
+`#[total]`, `prove! { }`. Check before running:
+`bun run src/cli.ts check <file> --json`, verify with `hattele verify`,
+run both backends (`run` and `run --native`) and keep outputs identical.
+Non-Copy values move (use-after-move is an error); `&` params/receivers borrow.
+Full instructions: AGENTS.md. Spec: docs/SPEC.md. MCP tools: hattele_check,
+hattele_run, hattele_verify (see .cursor/mcp.json).

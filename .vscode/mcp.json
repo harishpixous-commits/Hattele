@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "hattele": {
+      "type": "stdio",
+      "command": "bun",
+      "args": ["run", "src/cli.ts", "mcp"]
+    }
+  }
+}

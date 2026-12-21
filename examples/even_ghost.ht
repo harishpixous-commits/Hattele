@@ -1,0 +1,21 @@
+struct Even {
+    n: i64,
+    ghost even: { n % 2 == 0 },
+}
+
+impl Even {
+    pub fn new() -> Even {
+        Even { n: 0 }
+    }
+    pub fn double(&self) -> Even {
+        Even { n: self.n * 2 }
+    }
+    pub fn value(&self) -> i64 {
+        self.n
+    }
+}
+
+fn main() {
+    let e = Even::new();
+    println!("even={}, doubled={}", e.value(), e.double().value());
+}

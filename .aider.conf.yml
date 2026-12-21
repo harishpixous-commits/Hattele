@@ -1,0 +1,6 @@
+# Aider (aider.chat) — shared agent conventions for Hattele.
+read:
+  - AGENTS.md
+  - docs/SPEC.md
+  - llms.txt
+autoTests: bun test 2>&1 | tail -20

@@ -1,0 +1,10 @@
+fn main() {
+    loop {
+        let line = input();
+        if line == "" {
+            break;
+        }
+        println!("{} ({} chars)", line, line.len());
+    }
+    println!("done");
+}

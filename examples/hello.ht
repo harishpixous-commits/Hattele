@@ -1,0 +1,6 @@
+fn main() {
+    println!("Hello from Hattele!");
+    println!("{} + {} = {}", 2, 3, 2 + 3);
+    let name: str = "world";
+    println!("Hello, {}!", name);
+}

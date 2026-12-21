@@ -1,0 +1,37 @@
+fn primes_up_to(limit: i64) -> Vec<i64> {
+    let mut is_prime: Vec<bool> = vec![];
+    let mut i: i64 = 0;
+    while i <= limit {
+        is_prime.push(true);
+        i += 1;
+    }
+    is_prime[0] = false;
+    if limit >= 1 {
+        is_prime[1] = false;
+    }
+    let mut p: i64 = 2;
+    while p * p <= limit {
+        if is_prime[p] {
+            let mut m: i64 = p * p;
+            while m <= limit {
+                is_prime[m] = false;
+                m += p;
+            }
+        }
+        p += 1;
+    }
+    let mut out: Vec<i64> = vec![];
+    let mut k: i64 = 2;
+    while k <= limit {
+        if is_prime[k] {
+            out.push(k);
+        }
+        k += 1;
+    }
+    out
+}
+
+fn main() {
+    let ps = primes_up_to(50);
+    println!("{} primes up to 50: {:?}", ps.len(), ps);
+}

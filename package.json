@@ -1,0 +1,20 @@
+{
+  "name": "hattele",
+  "version": "1.0.0",
+  "description": "Hattele — a Rust-like systems language with built-in mathematical verification and an agent-first, ultra-fast compiler.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "hattele": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "run": "bun run src/cli.ts",
+    "bench": "bun run benchmarks/bench.ts",
+    "build:exe": "bun build src/cli.ts --compile --outfile dist/hattele.exe --minify"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  },
+  "license": "Apache-2.0"
+}

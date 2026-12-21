@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Run test suite
+        run: bun test
+      - name: Check all examples (VM + native parity spot-check)
+        shell: bash
+        run: |
+          for f in examples/*.ht; do
+            echo "== $f"
+            bun run src/cli.ts check "$f" --json > /dev/null || exit 1
+            bun run src/cli.ts run "$f" > /tmp/vm.out || exit 1
+            bun run src/cli.ts run --native "$f" > /tmp/native.out || exit 1
+            diff /tmp/vm.out /tmp/native.out || exit 1
+          done

@@ -1,0 +1,146 @@
+# Hattele
+
+**A Rust-like systems language with built-in mathematical verification and an
+agent-first, ultra-fast compiler.**
+
+Hattele's core discipline: every dangerous operator creates a *proof obligation*,
+functions carry contracts, loops carry invariants and measures — and obligations are
+discharged with fast interval/relational analysis. The result is a compiler built
+for the AI-agent edit-check loop: warm recompiles of typical programs take
+**fractions of a millisecond**, and a persistent agent daemon answers
+identical-source checks from cache.
+
+> Honest performance note: Hattele's measured numbers (this repo, Windows + Bun)
+> are for edit → checked bytecode: ~0.03 ms (hello) to ~0.7 ms (contract-rich
+> program) warm on a loaded machine (about half that unloaded), ~58 ms for a
+> generated 1000-function program, cache hits in the daemon — two to three
+> orders of magnitude under a 100 ms edit→check budget for agent-sized files.
+> At runtime Hattele has two backends: a bytecode VM (debug/reference) and a
+> native JIT backend (`--native`, `--exe`) that transpiles to JS — ~10–25×
+> faster than the VM and within ~3× of hand-written JS on loops, though still
+> not ahead-of-time native code (µs startup, KiB binaries).
+> See `BENCHMARKS.md`.
+
+## Quick start
+
+Requires [Bun](https://bun.sh) ≥ 1.1 (or use the prebuilt `dist/hattele.exe`).
+
+```sh
+bun run src/cli.ts run examples/hello.ht
+bun run src/cli.ts run examples/fib.ht
+bun run src/cli.ts verify examples/vec_contracts.ht
+bun run src/cli.ts check examples/*.ht --json
+bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
+bun test
+bun run benchmarks/bench.ts
+```
+
+Or scaffold a project: `hattele new myapp` → `hattele run myapp/main.ht`.
+
+## Language tour
+
+```hattele
+#[total]
+fn fib(n: i64) -> i64
+    requires { n >= 0 }
+    decreases { n }
+    ensures { result >= 0 }
+{
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+struct Ints { data: Vec<i64> }
+
+impl Ints {
+    #[total]
+    fn at(&self, index: i64) -> i64
+        requires { index >= 0 && index < len(self.data) }
+        ensures { result >= 0 }
+    {
+        self.data[index]          // in bounds — proved from the contract above
+    }
+}
+```
+
+Hattele is Rust-shaped: `let mut`, structs/enums (tuple, struct and unit variants),
+`impl` blocks, traits with default methods, `match` with guards and range patterns,
+closures, `for`/`while`/`loop`, ranges, `as` casts, `?`, generics (erased),
+`Option`/`Result`/`Map`, ownership move-checking (use-after-move is a compile error),
+macros (`println!`, `vec!`, `assert!`, `assert_eq!`, `prove! {}`), module files via
+`mod name;`, project files (`hattele.toml` with `entry`/`deps`), and a system stdlib
+(`env`, `time_ms`, `sleep_ms`, `random_i64`, `input`, `args`). Types are inferred
+where convenient; annotations are checked where present. Full reference:
+[`docs/SPEC.md`](docs/SPEC.md).
+
+## Verification model
+
+Every function may carry contracts; every dangerous operation creates an obligation:
+
+| Construct | Obligation |
+|---|---|
+| `a / b`, `a % b` | `b ≠ 0` |
+| `a + b`, `a - b`, `a * b`, `-a` | result fits the integer type |
+| `a << n`, `a >> n` | `0 ≤ n < 64` |
+| `v[i]` | `0 ≤ i < len(v)` (incl. relational `i < len(v)` from `requires`) |
+| `requires { P }` | assumed at entry; interval bounds feed all other proofs |
+| `ensures { Q }` | checked at every return point (branch-sensitive, `result` substituted) |
+| `ghost` struct fields | invariant re-checked at every construction |
+| `#[total]` + `decreases { m }` | recursive calls / loops must decrease `m` |
+| loop `invariant {}` / `decreases {}` | checked at loop entry (and at runtime in debug) |
+| `prove! { P }` | inline assertion, discharged statically when possible, checked at runtime in debug |
+
+Obligations are reported as **proved / failed / unknown** (`hattele verify`).
+Failed obligations fail the build. Unknown obligations are warnings unless `--strict`.
+In debug builds contracts and `prove!` are also enforced at runtime; `--release`
+strips them (and switches overflow from trap to wrap).
+
+This is deliberately *not* a dependent type theory: Hattele proves the obligations
+that interval + relational reasoning can decide, fast, and says so when it cannot.
+It does not prove compiler correctness down to machine code.
+
+## Built for AI coding agents
+
+`hattele serve` is a persistent daemon speaking newline-delimited JSON-RPC on stdio:
+`compile`, `run`, `check`, `verify`, `format`, `disasm`, `symbols`. Identical sources
+are answered from a content-hash cache; diagnostics and obligations are structured JSON
+with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
+
+## Architecture
+
+```
+.HT source
+  └─ lexer.ts      single pass, interned symbols, spans
+  └─ parser.ts     recursive descent + Pratt expressions, Rust-like grammar
+  └─ checker.ts    type checker (inference) + verifier (interval/relational obligations)
+  └─ compiler.ts   one-pass AST → flat bytecode (constant folding, tail calls, closures)
+  └─ vm.ts         stack VM: frames as arrays, cells for mutable captures,
+                   native-method dispatch, checked arithmetic, runtime contracts
+  └─ transpiler.ts Hattele → optimized JS (native backend: --native / --target js / --exe)
+  └─ formatter.ts  idempotent AST printer
+  └─ cli.ts        run/check/verify/build/fmt/repl/disasm/serve/new/bench
+```
+
+`hattele build --exe` transpiles to JS and bundles it into a standalone Bun-compiled
+binary (JIT speed, process startup included). `hattele build` (default) writes a
+portable `.htb` bytecode bundle. `hattele run --native` executes the transpiled JS
+directly; `hattele build --target js` emits the `.mjs`.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `src/` | lexer, parser, checker+verifier, compiler, VM, formatter, CLI/daemon |
+| `examples/` | hello, fib, features, shapes (traits), vec_contracts, even_ghost, primes, word_frequency, closures, bench_loop, input |
+| `test/` | 78 tests (lexer, parser, execution, verification, formatter, CLI, daemon, native backend, ownership/stdlib/projects) |
+| `benchmarks/bench.ts` | measured numbers (see BENCHMARKS.md) |
+| `docs/SPEC.md` | full language specification |
+| `docs/AGENT.md` | agent daemon protocol |
+
+## Status
+
+Research-grade v1.0: single-file programs and simple `mod` files; generics are erased
+(no monomorphization); integers are exact within ±(2⁵³−1) (overflow traps in debug);
+strings are UTF-8-ish JS strings with codepoint indexing for `chars()`/indexing;
+no unsafe pointers, async, or FFI. Semantics are documented in `docs/SPEC.md`.
+
+Licensed under the Apache License 2.0.

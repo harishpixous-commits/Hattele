@@ -1,0 +1,1161 @@
+// Hattele -> JavaScript transpiler (native backend).
+// The bytecode VM remains the reference/debug backend (checked arithmetic,
+// runtime contracts). The native backend emits optimized JS for Bun's JIT:
+// direct function calls, JS closures, labeled loops, and a self-tail-call
+// trampoline. Contracts/prove! are stripped (release semantics), matching
+// `hattele build --release` on the VM. Output runs under bun or node, and
+// `hattele build --exe` bundles it into a standalone binary via Bun.
+
+import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
+
+const PRELUDE = String.raw`
+import { readFileSync } from "node:fs";
+const __argv = (process.argv[1] && /\.(mjs|cjs|js|ts)$/.test(process.argv[1])) ? process.argv.slice(2) : process.argv.slice(1);
+let __inLines = null, __inPos = 0;
+function __input() {
+  if (__inLines === null) {
+    try { __inLines = readFileSync(0, "utf8").split(/\r?\n/); if (__inLines.length && __inLines[__inLines.length - 1] === "") __inLines.pop(); }
+    catch (__e) { __inLines = []; }
+  }
+  return __inLines[__inPos++] ?? "";
+}
+class __Ret { constructor(v) { this.v = v; } }
+function __ret(v) { throw new __Ret(v); }
+function __try(v) {
+  if (v && typeof v === "object" && "$v" in v) {
+    if (v.$v === "Err" || v.$v === "None") throw new __Ret(v);
+    if (v.$v === "Some" || v.$v === "Ok") return v.a[0];
+  }
+  throw new Error("? operator used on a value that is not Option/Result");
+}
+function __variant(n, ...a) { return { $v: n, a }; }
+function __eq(a, b) {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null || typeof a !== "object") return false;
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
+    for (const [k, v] of a) { if (!b.has(k) || !__eq(v, b.get(k))) return false; }
+    return true;
+  }
+  const aa = Array.isArray(a), bb = Array.isArray(b);
+  if (aa || bb) {
+    if (!aa || !bb || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!__eq(a[i], b[i])) return false;
+    return true;
+  }
+  const ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) { if (!(k in b) || !__eq(a[k], b[k])) return false; }
+  return true;
+}
+function __dbgVal(v) { if (typeof v === "string") return JSON.stringify(v); return __disp(v); }
+function __disp(v) {
+  if (v === null || v === undefined) return "()";
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") return String(v);
+  if (v instanceof Map) return "{" + [...v.entries()].map(function (e) { return __dbgVal(e[0]) + ": " + __dbgVal(e[1]); }).join(", ") + "}";
+  if (Array.isArray(v)) return "[" + v.map(__dbgVal).join(", ") + "]";
+  if (typeof v === "object") {
+    if (typeof v === "function") return "<closure>";
+    if ("$v" in v) {
+      const fields = Object.keys(v).filter(function (k) { return k !== "$v" && k !== "a"; });
+      if (fields.length) return v.$v + " { " + fields.map(function (k) { return k + ": " + __dbgVal(v[k]); }).join(", ") + " }";
+      if (v.a && v.a.length) return v.$v + "(" + v.a.map(__dbgVal).join(", ") + ")";
+      return v.$v;
+    }
+    const name = v.$t || "value";
+    const fields = Object.keys(v).filter(function (k) { return k !== "$t"; });
+    if (!fields.length) return name + " {}";
+    return name + " { " + fields.map(function (k) { return k + ": " + __dbgVal(v[k]); }).join(", ") + " }";
+  }
+  return String(v);
+}
+function __fmt(fmt, ...args) {
+  fmt = String(fmt);
+  let out = "", ai = 0, i = 0;
+  while (i < fmt.length) {
+    const ch = fmt[i];
+    if (ch === "{") {
+      if (fmt[i + 1] === "{") { out += "{"; i += 2; continue; }
+      const close = fmt.indexOf("}", i);
+      if (close < 0) { out += ch; i++; continue; }
+      const spec = fmt.slice(i + 1, close);
+      const val = args[ai++];
+      let text = spec.includes("?") ? __dbgVal(val) : __disp(val);
+      const m = spec.match(/^(?:[A-Za-z0-9_]*)?(?::(.*))?$/);
+      let s = (m && m[1]) || "", prec = null, align = "", w = 0;
+      if (s.startsWith(".")) { const mm = s.match(/^\.(\d+)(.*)$/); if (mm) { prec = parseInt(mm[1], 10); s = mm[2]; } }
+      if (s && (s[0] === "<" || s[0] === ">" || s[0] === "^")) { align = s[0]; s = s.slice(1); }
+      if (s && /^\d+$/.test(s)) w = parseInt(s, 10);
+      if (prec !== null && typeof val === "number") text = val.toFixed(prec);
+      else if (prec !== null && typeof val === "string") text = text.slice(0, prec);
+      if (w > 0 && [...text].length < w) {
+        const pad = w - [...text].length;
+        if (align === "<") text = text + " ".repeat(pad);
+        else if (align === "^") { const l = Math.floor(pad / 2); text = " ".repeat(l) + text + " ".repeat(pad - l); }
+        else text = " ".repeat(pad) + text;
+      }
+      out += text; i = close + 1; continue;
+    }
+    out += ch; i++;
+  }
+  return out;
+}
+function __print(fmt, ...args) { process.stdout.write(__fmt(fmt, ...args) + "\n"); return null; }
+function __printRaw(fmt, ...args) { process.stdout.write(__fmt(fmt, ...args)); return null; }
+function __eprint(fmt, ...args) { process.stderr.write(__fmt(fmt, ...args) + "\n"); return null; }
+function __eprintRaw(fmt, ...args) { process.stderr.write(__fmt(fmt, ...args)); return null; }
+function __setF(o, n, v) { o[n] = v; return null; }
+function __setElem(o, i, v) {
+  if (Array.isArray(o)) { o[i] = v; return null; }
+  if (o && typeof o === "object" && "$v" in o && Array.isArray(o.a)) { o.a[i] = v; return null; }
+  if (o && typeof o === "object") { o[String(i)] = v; return null; }
+  throw new Error("tuple assignment on a non-tuple value");
+}
+function __panic(m) { throw new Error(typeof m === "string" ? m : __disp(m)); }
+function __assert(c, m) { if (!c) throw new Error("assertion failed: " + (typeof m === "string" ? m : __disp(m))); return null; }
+function __assertEq(a, b, m) { if (!__eq(a, b)) throw new Error(m || "assertion failed: left != right"); return null; }
+function __assertNe(a, b, m) { if (__eq(a, b)) throw new Error(m || "assertion failed: left == right"); return null; }
+function __dbg(x) { process.stderr.write(__disp(x) + "\n"); return x; }
+function __env(n) { const v = process.env[String(n ?? "")]; return v === undefined ? "" : v; }
+function __envOr(n, d) { const v = process.env[String(n ?? "")]; return v === undefined ? String(d ?? "") : v; }
+function __sleepMs(n) { const end = Date.now() + Math.max(0, Number(n) || 0); while (Date.now() < end) {} return null; }
+function __rand(n) { if (!Number.isInteger(n) || n <= 0) throw new Error("random_i64() expects a positive integer bound"); return Math.floor(Math.random() * n); }
+function __len(o) {
+  if (Array.isArray(o)) return o.length;
+  if (o instanceof Map) return o.size;
+  if (typeof o === "string") return [...o].length;
+  throw new Error("len() of a value with no length (" + __disp(o) + ")");
+}
+function __push(o, x) { o.push(x); return null; }
+function __pop(o) { return o.length ? __variant("Some", o.pop()) : __variant("None"); }
+function __isEmpty(o) { return __len(o) === 0; }
+function __idx(o, i) {
+  if (o instanceof Map) { if (!o.has(i)) throw new Error("no entry found for key " + __disp(i)); return o.get(i); }
+  if (Array.isArray(o)) { if (typeof i !== "number" || i < 0 || i >= o.length) throw new Error("index out of bounds: the len is " + o.length + " but the index is " + i); return o[i]; }
+  if (typeof o === "string") { const cs = [...o]; if (typeof i !== "number" || i < 0 || i >= cs.length) throw new Error("index out of bounds: the len is " + cs.length + " but the index is " + i); return cs[i]; }
+  if (o && typeof o === "object" && "$v" in o && Array.isArray(o.a)) return o.a[i];
+  throw new Error("cannot index a value of type " + __disp(o));
+}
+function __setIdx(o, i, v) {
+  if (o instanceof Map) { o.set(i, v); return null; }
+  if (Array.isArray(o)) { if (typeof i !== "number" || i < 0 || i >= o.length) throw new Error("index out of bounds: the len is " + o.length + " but the index is " + i); o[i] = v; return null; }
+  throw new Error("indexed assignment on a non-collection value");
+}
+function __elem(o, i) {
+  if (Array.isArray(o)) return o[i];
+  if (o && typeof o === "object") {
+    if ("$v" in o && Array.isArray(o.a)) return o.a[i];
+    return o[String(i)];
+  }
+  throw new Error("tuple index on a non-tuple value");
+}
+function __range(lo, hi, incl) {
+  if (hi === -1) throw new Error("open-ended range cannot be materialized as a collection");
+  const end = incl ? hi : hi - 1;
+  const out = [];
+  if (end - lo > 10000000) throw new Error("range is too large to materialize");
+  for (let i = lo; i <= end; i++) out.push(i);
+  return out;
+}
+function __repeat(e, n) {
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = (e && typeof e === "object") ? (Array.isArray(e) ? [...e] : { ...e }) : e;
+  return out;
+}
+function __div(a, b) {
+  if (typeof a !== "number" || typeof b !== "number") throw new Error("division on non-numbers");
+  if (b === 0) { if (Number.isInteger(a) && Number.isInteger(b)) throw new Error("division by zero"); return a / b; }
+  return (Number.isInteger(a) && Number.isInteger(b)) ? Math.trunc(a / b) : a / b;
+}
+function __mod(a, b) {
+  if (typeof a !== "number" || typeof b !== "number") throw new Error("remainder on non-numbers");
+  if (b === 0) { if (Number.isInteger(a) && Number.isInteger(b)) throw new Error("remainder by zero"); return a % b; }
+  return a % b;
+}
+function __band(a, b) { return Number(BigInt(Math.trunc(a)) & BigInt(Math.trunc(b))); }
+function __bor(a, b) { return Number(BigInt(Math.trunc(a)) | BigInt(Math.trunc(b))); }
+function __bxor(a, b) { return Number(BigInt(Math.trunc(a)) ^ BigInt(Math.trunc(b))); }
+function __shl(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out of range [0, 64)"); return Number(BigInt(Math.trunc(a)) << BigInt(Math.trunc(b))); }
+function __shr(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out of range [0, 64)"); return Number(BigInt(Math.trunc(a)) >> BigInt(Math.trunc(b))); }
+function __toInt(v) {
+  if (typeof v === "number") return Math.trunc(v);
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "string") { const n = v.length === 1 ? v.codePointAt(0) : parseInt(v, 10); if (Number.isNaN(n)) throw new Error("cannot parse int"); return n; }
+  throw new Error("int() expects a number, string, or bool");
+}
+function __toFloat(v) {
+  if (typeof v === "number") return v;
+  if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) throw new Error("cannot parse float"); return n; }
+  throw new Error("float() expects a number or string");
+}
+function __cast(v, t) {
+  let base = String(t).replace(/^&mut\s|^&/, "").trim();
+  const lt = base.indexOf("<"); if (lt >= 0) base = base.slice(0, lt);
+  if (base === "f32" || base === "f64" || base === "float") {
+    if (typeof v === "number") return v;
+    if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) throw new Error("cannot cast string to float"); return n; }
+    if (typeof v === "boolean") return v ? 1 : 0;
+    throw new Error("cannot cast to float");
+  }
+  const bitsMap = { i8: [8, true], i16: [16, true], i32: [32, true], i64: [54, true], u8: [8, false], u16: [16, false], u32: [32, false], u64: [54, false], usize: [54, false], isize: [54, true], int: [54, true] };
+  if (bitsMap[base]) {
+    let n;
+    if (typeof v === "number") n = Math.trunc(v);
+    else if (typeof v === "boolean") n = v ? 1 : 0;
+    else if (typeof v === "string") { n = v.length === 1 ? v.codePointAt(0) : parseInt(v, 10); if (Number.isNaN(n)) throw new Error("cannot cast string to integer"); }
+    else throw new Error("cannot cast to integer");
+    const bits = bitsMap[base][0], signed = bitsMap[base][1];
+    const mod = 1n << BigInt(bits);
+    let r = ((BigInt(n) % mod) + mod) % mod;
+    if (signed && r >= (1n << BigInt(bits - 1))) r -= mod;
+    return Number(r);
+  }
+  if (base === "str" || base === "String") return __disp(v);
+  if (base === "char") { if (typeof v === "number") return String.fromCodePoint(Math.trunc(v)); if (typeof v === "string" && v.length) return [...v][0]; throw new Error("cannot cast to char"); }
+  if (base === "bool") return !!v;
+  return v;
+}
+const __METHODS = {};
+function __reg(k, f) { __METHODS[k] = f; }
+function __cmpVal(a, b) { if (a === b) return 0; if (typeof a === "number" && typeof b === "number") return a < b ? -1 : 1; if (typeof a === "string" && typeof b === "string") return a < b ? -1 : 1; const sa = __disp(a), sb = __disp(b); return sa < sb ? -1 : sa > sb ? 1 : 0; }
+function __gcd(a, b) { a = Math.abs(Math.trunc(a)); b = Math.abs(Math.trunc(b)); while (b) { const t = a % b; a = b; b = t; } return a; }
+function __mapMethod(m, args) {
+  switch (m) {
+    case "len": return this.size;
+    case "is_empty": return this.size === 0;
+    case "insert": { const had = this.has(args[0]); const prev = this.get(args[0]); this.set(args[0], args[1]); return had ? __variant("Some", prev) : __variant("None"); }
+    case "get": return this.has(args[0]) ? __variant("Some", this.get(args[0])) : __variant("None");
+    case "remove": { if (!this.has(args[0])) return __variant("None"); const v = this.get(args[0]); this.delete(args[0]); return __variant("Some", v); }
+    case "contains_key": return this.has(args[0]);
+    case "keys": return [...this.keys()];
+    case "values": return [...this.values()];
+    case "clear": this.clear(); return null;
+    case "clone": return new Map(this);
+    default: throw new Error("no method " + m + " found for Map");
+  }
+}
+function __callm(o, m, ...args) {
+  if (o instanceof Map) return __mapMethod.call(o, m, args);
+  if (o && typeof o === "object" && "$t" in o) {
+    const f = __METHODS[o.$t + "::" + m];
+    if (f) return f(o, ...args);
+    for (const k of Object.keys(__METHODS)) {
+      if (k.endsWith("::" + m)) return __METHODS[k](o, ...args);
+    }
+    throw new Error("no method named " + m + " found for type " + o.$t);
+  }
+  const vn = (o && typeof o === "object" && "$v" in o) ? o.$v : null;
+  switch (m) {
+    case "len": return __len(o);
+    case "is_empty": return __len(o) === 0;
+    case "push": o.push(args[0]); return null;
+    case "pop": return o.length ? __variant("Some", o.pop()) : __variant("None");
+    case "insert": { const i = args[0]; if (i > o.length) throw new Error("insert index out of bounds"); o.splice(i, 0, args[1]); return null; }
+    case "get": { const i = args[0]; if (Array.isArray(o)) return i >= 0 && i < o.length ? __variant("Some", o[i]) : __variant("None"); if (typeof o === "string") { const cs = [...o]; return i >= 0 && i < cs.length ? __variant("Some", cs[i]) : __variant("None"); } return __variant("None"); }
+    case "first": return Array.isArray(o) && o.length ? __variant("Some", o[0]) : __variant("None");
+    case "last": return Array.isArray(o) && o.length ? __variant("Some", o[o.length - 1]) : __variant("None");
+    case "iter": case "into_iter": case "cloned": case "copied": case "collect": case "to_vec": case "as_slice":
+      return Array.isArray(o) ? [...o] : o;
+    case "chars": return [...o];
+    case "split": { const sep = args[0] === undefined ? " " : String(args[0]); return sep === "" ? [...o] : o.split(sep); }
+    case "split_whitespace": return o.split(/\s+/).filter(function (x) { return x.length > 0; });
+    case "lines": return o.split(/\r?\n/);
+    case "trim": return String(o).trim();
+    case "trim_start": return String(o).trimStart();
+    case "trim_end": return String(o).trimEnd();
+    case "to_lowercase": return String(o).toLowerCase();
+    case "to_uppercase": return String(o).toUpperCase();
+    case "contains": return Array.isArray(o) ? o.some(function (x) { return __eq(x, args[0]); }) : String(o).includes(String(args[0]));
+    case "starts_with": return String(o).startsWith(String(args[0]));
+    case "ends_with": return String(o).endsWith(String(args[0]));
+    case "replace": return String(o).split(String(args[0] ?? "")).join(String(args[1] ?? ""));
+    case "repeat": { const n = args[0]; if (typeof o === "string") return o.repeat(n); const out = []; for (let i = 0; i < n; i++) out.push(...o); return out; }
+    case "is_alphabetic": return typeof o === "string" && [...o].length > 0 && [...o].every(function (c) { return /[\p{L}]/u.test(c); });
+    case "is_numeric": return typeof o === "string" && [...o].length > 0 && [...o].every(function (c) { return /[0-9]/.test(c); });
+    case "is_whitespace": return typeof o === "string" && [...o].length > 0 && [...o].every(function (c) { return /\s/.test(c); });
+    case "is_ascii_alphabetic": return /^[A-Za-z]+$/.test(o);
+    case "is_ascii_digit": return /^[0-9]+$/.test(o);
+    case "parse": { const t = String(o).trim(); if (/^[+-]?\d+$/.test(t)) return __variant("Ok", parseInt(t, 10)); const f = Number(t); if (!Number.isNaN(f) && t !== "") return __variant("Ok", f); return __variant("Err", "cannot parse"); }
+    case "join": return o.map(function (x) { return __disp(x); }).join(String(args[0] ?? ""));
+    case "map": return (Array.isArray(o) ? o : [...o]).map(args[0]);
+    case "filter": return o.filter(args[0]);
+    case "fold": { let acc = args[0]; for (const x of o) acc = args[1](acc, x); return acc; }
+    case "reduce": { if (!o.length) throw new Error("reduce of an empty collection"); let acc = o[0]; for (let i = 1; i < o.length; i++) acc = args[0](acc, o[i]); return acc; }
+    case "sum": return o.reduce(function (a, x) { return a + (typeof x === "number" ? x : 0); }, 0);
+    case "count": return __len(o);
+    case "find": { const f = o.find(args[0]); return f === undefined ? __variant("None") : __variant("Some", f); }
+    case "any": return o.some(args[0]);
+    case "all": return o.every(args[0]);
+    case "min": if (Array.isArray(o)) { if (!o.length) return __variant("None"); let mm = o[0]; for (const x of o) if (x < mm) mm = x; return mm; } return Math.min(Number(o), Number(args[0]));
+    case "max": if (Array.isArray(o)) { if (!o.length) return __variant("None"); let mm = o[0]; for (const x of o) if (x > mm) mm = x; return mm; } return Math.max(Number(o), Number(args[0]));
+    case "min_by": case "max_by": { if (!o.length) return __variant("None"); let best = o[0]; for (const x of o) { const c = args[0](x, best); if (m === "min_by" ? c < 0 : c > 0) best = x; } return best; }
+    case "sort": o.sort(__cmpVal); return null;
+    case "sort_by": o.sort(function (a, b) { const c = args[0](a, b); return typeof c === "number" ? c : c ? -1 : 1; }); return null;
+    case "sort_by_key": { const keyed = o.map(function (x) { return [args[0](x), x]; }); keyed.sort(function (a, b) { return __cmpVal(a[0], b[0]); }); o.length = 0; o.push(...keyed.map(function (k) { return k[1]; })); return null; }
+    case "reverse": o.reverse(); return null;
+    case "retain": { for (let i = o.length - 1; i >= 0; i--) if (!args[0](o[i])) o.splice(i, 1); return null; }
+    case "enumerate": return o.map(function (x, i) { return [i, x]; });
+    case "zip": { const other = args[0]; const n = Math.min(o.length, other.length); const out = []; for (let i = 0; i < n; i++) out.push([o[i], other[i]]); return out; }
+    case "abs": return Math.abs(o);
+    case "sqrt": return Math.sqrt(o);
+    case "floor": return Math.floor(Number(o));
+    case "ceil": return Math.ceil(Number(o));
+    case "round": return Math.round(Number(o));
+    case "trunc": return Math.trunc(Number(o));
+    case "fract": { const x = Number(o); return x - Math.trunc(x); }
+    case "sin": return Math.sin(Number(o));
+    case "cos": return Math.cos(Number(o));
+    case "tan": return Math.tan(Number(o));
+    case "ln": return Math.log(Number(o));
+    case "log2": return Math.log2(Number(o));
+    case "log10": return Math.log10(Number(o));
+    case "exp": return Math.exp(Number(o));
+    case "powi": case "powf": case "pow": return Math.pow(Number(o), Number(args[0]));
+    case "signum": return Math.sign(Number(o));
+    case "clamp": return Math.min(Number(args[1]), Math.max(Number(args[0]), Number(o)));
+    case "is_nan": return typeof o === "number" && Number.isNaN(o);
+    case "is_infinite": return typeof o === "number" && !Number.isFinite(o);
+    case "is_finite": return typeof o === "number" && Number.isFinite(o);
+    case "gcd": return __gcd(Number(o), Number(args[0]));
+    case "lcm": { const a = Math.abs(Math.trunc(Number(o))), b = Math.abs(Math.trunc(Number(args[0]))); if (!a || !b) return 0; return (a / __gcd(a, b)) * b; }
+    case "rem_euclid": { const a = Math.trunc(Number(o)), b = Math.trunc(Number(args[0])); const mm = ((a % b) + Math.abs(b)) % Math.abs(b); return b < 0 ? mm - Math.abs(b) : mm; }
+    case "div_euclid": return Math.floor(Math.trunc(Number(o)) / Math.trunc(Number(args[0])));
+    case "wrapping_add": return Number(o) + Number(args[0]);
+    case "wrapping_sub": return Number(o) - Number(args[0]);
+    case "wrapping_mul": return Number(o) * Number(args[0]);
+    case "wrapping_div": return __div(Number(o), Number(args[0]));
+    case "wrapping_rem": return __mod(Number(o), Number(args[0]));
+    case "wrapping_neg": return -Number(o);
+    case "saturating_add": return Number(o) + Number(args[0]);
+    case "saturating_sub": return Number(o) - Number(args[0]);
+    case "saturating_mul": return Number(o) * Number(args[0]);
+    case "saturating_div": return Math.trunc(Number(o) / Number(args[0]));
+    case "saturating_neg": return -Number(o);
+    case "cmp": case "partial_cmp": return __cmpVal(o, args[0]);
+    case "to_string": return __disp(o);
+    case "as_str": return typeof o === "string" ? o : __disp(o);
+    case "clone": case "to_owned": return Array.isArray(o) ? [...o] : (o && typeof o === "object" ? { ...o } : o);
+    case "is_some": return vn === "Some";
+    case "is_none": return vn === "None";
+    case "is_ok": return vn === "Ok";
+    case "is_err": return vn === "Err";
+    case "unwrap": if (vn === "Some" || vn === "Ok") return o.a[0]; if (vn === "None") throw new Error("called Option::unwrap() on a None value"); if (vn === "Err") throw new Error("called Result::unwrap() on an Err value"); return o;
+    case "expect": if (vn === "Some" || vn === "Ok") return o.a[0]; throw new Error(String(args[0] ?? "expect failed"));
+    case "unwrap_or": if (vn === "Some" || vn === "Ok") return o.a[0]; if (vn === "None" || vn === "Err") return args[0] ?? null; return o;
+    case "unwrap_or_else": if (vn === "Some" || vn === "Ok") return o.a[0]; return args[0](o.a ? o.a[0] : undefined);
+    case "ok": if (vn === "Ok") return __variant("Some", o.a[0]); if (vn === "Err") return __variant("None"); return o;
+    case "map": if (vn === "Some" || vn === "Ok") return __variant(vn, args[0](o.a[0])); return o;
+    case "and_then": if (vn === "Some" || vn === "Ok") return args[0](o.a[0]); return o;
+    case "flatten": if ((vn === "Some" || vn === "Ok") && o.a[0] && typeof o.a[0] === "object" && "$v" in o.a[0]) return o.a[0]; return o;
+    case "get_or_insert": return o;
+    default: throw new Error("no method named " + m + " found for value " + __disp(o));
+  }
+}
+`;
+
+interface FnCtx {
+  node: any;
+  jsName: string;
+  paramJs: string[];
+  topName: string | null; // bare name for top-level fns (self-call detection by name)
+  selfTail: boolean;
+  fnLabel: string | null;
+}
+interface LoopCtx { label: string; resVar: string | null; kind: string }
+
+const sanitize = (s: string) => s.replace(/[^A-Za-z0-9_$]/g, "_");
+const ind = (lines: string[], n: number) => lines.map((l) => (l.length ? "  ".repeat(n) + l : l));
+
+export function transpile(program: any, checker: any): string {
+  return new Transpiler(program, checker).emit();
+}
+
+class Transpiler {
+  scopes: Map<string, string>[] = [];
+  fnCtxs: FnCtx[] = [];
+  loopStack: LoopCtx[] = [];
+  uid = 0;
+  tmp = 0;
+  lbl = 0;
+  fnByNode = new Map<any, string>();
+  fnByQualified = new Map<string, string>();
+  fnByBare = new Map<string, string>();
+  bareCounts = new Map<string, number>();
+  fnList: { node: any; jsName: string; qualified: string; owner: string }[] = [];
+  mainJs: string | null = null;
+  mainParams = 0;
+
+  constructor(public program: any, public checker: any) {
+    this.collectFns(program.items ?? []);
+  }
+
+  collectFns(items: any[]) {
+    const visit = (list: any[]) => {
+      for (const item of list) {
+        if (item.k === "fn" && item.body) this.regFn(item, "", item.name);
+        else if (item.k === "impl") {
+          const owner = baseType(typeStr(item.forType));
+          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner, `${owner}::${sub.name}`);
+        } else if (item.k === "trait") {
+          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, item.name, `${item.name}::${sub.name}`);
+        } else if (item.k === "mod" && item.inline) visit(item.inline);
+      }
+    };
+    visit(items);
+  }
+
+  regFn(node: any, owner: string, qualified: string) {
+    const jsName = owner ? `h$${sanitize(owner)}$${sanitize(node.name)}` : `h$${sanitize(node.name)}`;
+    this.fnByNode.set(node, jsName);
+    this.fnByQualified.set(qualified, jsName);
+    this.fnByBare.set(node.name, jsName);
+    this.bareCounts.set(node.name, (this.bareCounts.get(node.name) ?? 0) + 1);
+    this.fnList.push({ node, jsName, qualified, owner });
+    if (!owner && node.name === "main") { this.mainJs = jsName; this.mainParams = (node.params ?? []).length; }
+  }
+
+  emit(): string {
+    const parts: string[] = [PRELUDE.trimEnd()];
+    for (const f of this.fnList) parts.push(this.genFn(f.node, f.jsName, f.owner));
+    for (const f of this.fnList) {
+      if (f.owner) parts.push(`__reg(${JSON.stringify(f.qualified)}, ${f.jsName});`);
+    }
+    if (this.mainJs) {
+      const callArgs = this.mainParams > 0 ? "__argv" : "";
+      parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { if (__e instanceof __Ret) {} else { process.stderr.write("error: " + (__e && __e.message ? __e.message : String(__e)) + "\\n"); process.exit(1); } }`);
+    }
+    return parts.join("\n\n") + "\n";
+  }
+
+  temp(): string { return `__t${this.tmp++}`; }
+  label(): string { return `__loop${this.lbl++}`; }
+  pushScope() { this.scopes.push(new Map()); }
+  popScope() { this.scopes.pop(); }
+  declare(name: string): string {
+    const js = `v$${sanitize(name)}$${this.uid++}`;
+    this.scopes[this.scopes.length - 1].set(name, js);
+    return js;
+  }
+  lookup(name: string): string | null {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const v = this.scopes[i].get(name);
+      if (v) return v;
+    }
+    return null;
+  }
+  get fnCtx(): FnCtx | null { return this.fnCtxs[this.fnCtxs.length - 1] ?? null; }
+
+  isSelfCallNode(e: any): boolean {
+    const ctx = this.fnCtx;
+    if (!ctx || !e) return false;
+    if (e.k === "call") {
+      if (e._sig?.node === ctx.node) return true;
+      if (ctx.topName && e.f?.k === "name" && e.f.name === ctx.topName) return true;
+      return false;
+    }
+    if (e.k === "method") return e._sig?.node === ctx.node;
+    return false;
+  }
+
+  scanSelfTail(x: any, tail: boolean, fnNode: any, topName: string | null): boolean {
+    if (!x || typeof x !== "object") return false;
+    if (Array.isArray(x)) return x.some((y) => this.scanSelfTail(y, false, fnNode, topName));
+    if (x.k === "closure") return false;
+    const selfCall = (e: any) => {
+      if (!e) return false;
+      if (e.k === "call") {
+        if (e._sig?.node === fnNode) return true;
+        if (topName && e.f?.k === "name" && e.f.name === topName) return true;
+      }
+      if (e.k === "method" && e._sig?.node === fnNode) return true;
+      return false;
+    };
+    if (tail && selfCall(x)) return true;
+    if (x.k === "return") return x.value ? selfCall(x.value) : false;
+    if (x.k === "block") {
+      for (const st of x.stmts ?? []) if (this.scanSelfTail(st, false, fnNode, topName)) return true;
+      return x.tail ? this.scanSelfTail(x.tail, true, fnNode, topName) : false;
+    }
+    if (x.k === "if") {
+      return this.scanSelfTail(x.then, true, fnNode, topName) || (x.els ? this.scanSelfTail(x.els, true, fnNode, topName) : false);
+    }
+    if (x.k === "match") return (x.arms ?? []).some((a: any) => this.scanSelfTail(a.body, true, fnNode, topName));
+    for (const k in x) {
+      if (k === "_sig" || k === "sp") continue;
+      const v = x[k];
+      if (v && typeof v === "object" && this.scanSelfTail(v, false, fnNode, topName)) return true;
+    }
+    return false;
+  }
+
+  genFn(node: any, jsName: string, owner: string): string {
+    const savedScopes = this.scopes;
+    const savedLoops = this.loopStack;
+    this.scopes = [new Map()];
+    this.loopStack = [];
+    const params = node.params ?? [];
+    const paramJs: string[] = params.map((p: any, i: number) => this.declare(p.selfKind ? "self" : p.name === "_" ? `_${i}` : p.name));
+    const topName = owner ? null : node.name;
+    const selfTail = this.scanSelfTail(node.body, false, node, topName);
+    const fnLabel = selfTail ? this.label() : null;
+    this.fnCtxs.push({ node, jsName, paramJs, topName, selfTail, fnLabel });
+    const bodyLines = this.genBlock(node.body, "return");
+    this.fnCtxs.pop();
+    this.scopes = savedScopes;
+    this.loopStack = savedLoops;
+    const lines: string[] = [];
+    lines.push(`function ${jsName}(${paramJs.join(", ")}) {`);
+    lines.push(`  try {`);
+    if (selfTail) {
+      lines.push(`    ${fnLabel}: while (true) {`);
+      lines.push(...ind(ind(bodyLines, 1), 1).map((l) => "  " + l));
+      lines.push(`      break ${fnLabel};`);
+      lines.push(`    }`);
+    } else {
+      lines.push(...bodyLines.map((l) => "  " + l));
+    }
+    lines.push(`    return null;`);
+    lines.push(`  } catch (__e) { if (__e instanceof __Ret) return __e.v; throw __e; }`);
+    lines.push(`}`);
+    return lines.join("\n");
+  }
+
+  genBlock(block: any, mode: "return" | "discard"): string[] {
+    this.pushScope();
+    const lines: string[] = [];
+    for (const st of block.stmts ?? []) lines.push(...this.genStmt(st));
+    if (block.tail) {
+      if (mode === "return") lines.push(...this.genReturnFromExpr(block.tail));
+      else lines.push(`${this.genExpr(block.tail)};`);
+    }
+    this.popScope();
+    return lines;
+  }
+
+  genReturnFromExpr(e: any): string[] {
+    if (e.k === "if") return this.genIfLines(e, "return");
+    if (e.k === "match") return this.genMatchLines(e, "return");
+    if (e.k === "block") return this.genBlock(e, "return");
+    const ctx = this.fnCtx;
+    if (ctx && ctx.selfTail && ctx.fnLabel && this.isSelfCallNode(e)) {
+      const argExprs = this.callArgExprs(e);
+      const lines: string[] = [];
+      const temps: string[] = [];
+      argExprs.forEach((a, i) => {
+        const t = this.temp();
+        temps.push(t);
+        lines.push(`const ${t} = ${a};`);
+        void i;
+      });
+      argExprs.forEach((_, i) => lines.push(`${ctx.paramJs[i]} = ${temps[i]};`));
+      lines.push(`continue ${ctx.fnLabel};`);
+      return lines;
+    }
+    return [`return ${this.genExpr(e)};`];
+  }
+
+  callArgExprs(e: any): string[] {
+    if (e.k === "method") return [this.genExpr(e.obj), ...(e.args ?? []).map((a: any) => this.genExpr(a))];
+    return (e.args ?? []).map((a: any) => this.genExpr(a));
+  }
+
+  genStmt(st: any): string[] {
+    if (!st) return [];
+    switch (st.k) {
+      case "let": {
+        const t = this.temp();
+        const lines = [`const ${t} = ${st.init ? this.genExpr(st.init) : "null"};`];
+        lines.push(...this.bindPattern(st.pat, t));
+        return lines;
+      }
+      case "exprstmt": {
+        const e = st.expr;
+        if (e.k === "while" || e.k === "loop" || e.k === "for") return this.genLoopStmt(e, null);
+        if (e.k === "if") return this.genIfLines(e, "discard");
+        if (e.k === "match") return this.genMatchLines(e, "discard");
+        if (e.k === "block") return ["{", ...ind(this.genBlock(e, "discard"), 1), "}"];
+        return [`${this.genExpr(e)};`];
+      }
+      case "return": return st.value ? this.genReturnFromExpr(st.value) : [`return null;`];
+      case "break": {
+        const ctx = this.loopStack[this.loopStack.length - 1];
+        if (!ctx) return [`throw new Error("break outside loop");`];
+        const lines: string[] = [];
+        if (st.value) {
+          const ve = this.genExpr(st.value);
+          if (ctx.resVar) lines.push(`${ctx.resVar} = ${ve};`);
+          else lines.push(`${ve};`);
+        }
+        lines.push(`break ${ctx.label};`);
+        return lines;
+      }
+      case "continue": {
+        const ctx = this.loopStack[this.loopStack.length - 1];
+        if (!ctx) return [`throw new Error("continue outside loop");`];
+        return [`continue ${ctx.label};`];
+      }
+      case "while": case "loop": case "for": return this.genLoopStmt(st, null);
+      default: return [`${this.genExpr(st)};`];
+    }
+  }
+
+  genLoopStmt(e: any, resVar: string | null): string[] {
+    const label = this.label();
+    if (e.k === "while") {
+      this.loopStack.push({ label, resVar: null, kind: "while" });
+      const body = this.genBlock(e.body, "discard");
+      this.loopStack.pop();
+      return [`${label}: while (${this.genExpr(e.cond)}) {`, ...ind(body, 1), `}`];
+    }
+    if (e.k === "loop") {
+      this.loopStack.push({ label, resVar, kind: "loop" });
+      const body = this.genBlock(e.body, "discard");
+      this.loopStack.pop();
+      return [`${label}: while (true) {`, ...ind(body, 1), `}`];
+    }
+    // for
+    const lines: string[] = [];
+    this.loopStack.push({ label, resVar: null, kind: "for" });
+    this.pushScope();
+    if (e.iter.k === "range") {
+      const loT = this.temp(), hiT = this.temp(), iT = this.temp();
+      lines.push(`const ${loT} = ${e.iter.lo ? this.genExpr(e.iter.lo) : "0"};`);
+      lines.push(`const ${hiT} = ${e.iter.hi ? this.genExpr(e.iter.hi) : "0"};`);
+      lines.push(`${label}: for (let ${iT} = ${loT}; ${iT} ${e.iter.incl ? "<=" : "<"} ${hiT}; ${iT}++) {`);
+      lines.push(...ind(this.bindPattern(e.pat, iT), 1));
+      lines.push(...ind(this.genBlock(e.body, "discard"), 1));
+      lines.push(`}`);
+    } else {
+      const arrT = this.temp(), iT = this.temp(), eT = this.temp();
+      lines.push(`const ${arrT} = ${this.genExpr(e.iter)};`);
+      lines.push(`${label}: for (let ${iT} = 0; ${iT} < __len(${arrT}); ${iT}++) {`);
+      lines.push(`  const ${eT} = __idx(${arrT}, ${iT});`);
+      lines.push(...ind(this.bindPattern(e.pat, eT), 1));
+      lines.push(...ind(this.genBlock(e.body, "discard"), 1));
+      lines.push(`}`);
+    }
+    this.popScope();
+    this.loopStack.pop();
+    return lines;
+  }
+
+  isUnitVariantPat(pat: any): boolean {
+    const found = this.checker.findVariant ? this.checker.findVariant(pat.name) : null;
+    if (found && (found.def.fields?.length ?? 0) === 0 && /^[A-Z]/.test(pat.name)) return true;
+    for (const [, vars] of this.checker.enums) {
+      const def = vars.get(pat.name);
+      if (def && def.fields === null && !def.structFields) return true;
+    }
+    return false;
+  }
+
+  bindPattern(pat: any, subj: string): string[] {
+    if (!pat) return [];
+    switch (pat.k) {
+      case "pname": {
+        const js = this.declare(pat.name);
+        return [`let ${js} = ${subj};`];
+      }
+      case "pname_or_variant": {
+        if (this.isUnitVariantPat(pat)) return [];
+        const js = this.declare(pat.name);
+        return [`let ${js} = ${subj};`];
+      }
+      case "ptuple": {
+        const lines: string[] = [];
+        pat.elems.forEach((el: any, i: number) => {
+          const t = this.temp();
+          lines.push(`const ${t} = __elem(${subj}, ${i});`);
+          lines.push(...this.bindPattern(el, t));
+        });
+        return lines;
+      }
+      case "pstruct": {
+        const lines: string[] = [];
+        for (const f of pat.fields) {
+          const t = this.temp();
+          lines.push(`const ${t} = (${subj})[${JSON.stringify(f.name)}];`);
+          lines.push(...this.bindPattern(f.pat, t));
+        }
+        return lines;
+      }
+      case "pvariant": {
+        const lines: string[] = [];
+        (pat.args ?? []).forEach((a: any, i: number) => {
+          const t = this.temp();
+          lines.push(`const ${t} = __elem(${subj}, ${i});`);
+          lines.push(...this.bindPattern(a, t));
+        });
+        return lines;
+      }
+      case "pref": return this.bindPattern(pat.inner, subj);
+      default: return [];
+    }
+  }
+
+  genLit(v: any, kind: string): string {
+    if (kind === "str" || kind === "char") return JSON.stringify(String(v));
+    if (kind === "bool") return v ? "true" : "false";
+    if (kind === "unit") return "null";
+    if (kind === "float") {
+      if (Number.isNaN(v)) return "NaN";
+      if (v === Infinity) return "Infinity";
+      if (v === -Infinity) return "-Infinity";
+      return String(v);
+    }
+    return String(v);
+  }
+
+  genPatTest(pat: any, subj: string): string {
+    switch (pat.k) {
+      case "plit": return `__eq(${subj}, ${this.genLit(pat.v, pat.litKind)})`;
+      case "prange": return `(${subj} >= ${this.genLit(pat.lo, pat.litKind)} && ${subj} ${pat.incl ? "<=" : "<"} ${this.genLit(pat.hi, pat.litKind)})`;
+      case "pvariant": {
+        const vname = pat.path[pat.path.length - 1];
+        const parts = [`(${subj} && ${subj}.$v === ${JSON.stringify(vname)})`];
+        (pat.args ?? []).forEach((a: any, i: number) => {
+          const t = this.genPatTest(a, `${subj}.a[${i}]`);
+          if (t !== "true") parts.push(t);
+        });
+        return parts.join(" && ");
+      }
+      case "pstruct": {
+        const vname = pat.path[pat.path.length - 1];
+        const isVar = [...this.checker.enums.values()].some((vars: any) => vars.has(vname));
+        const parts: string[] = [];
+        if (isVar) parts.push(`(${subj} && ${subj}.$v === ${JSON.stringify(vname)})`);
+        for (const f of pat.fields) {
+          const t = this.genPatTest(f.pat, `(${subj})[${JSON.stringify(f.name)}]`);
+          if (t !== "true") parts.push(t);
+        }
+        return parts.length ? parts.join(" && ") : "true";
+      }
+      case "pname_or_variant": {
+        if (this.isUnitVariantPat(pat)) return `(${subj} && ${subj}.$v === ${JSON.stringify(pat.name)})`;
+        return "true";
+      }
+      case "ptuple": {
+        const parts: string[] = [];
+        pat.elems.forEach((el: any, i: number) => {
+          const t = this.genPatTest(el, `__elem(${subj}, ${i})`);
+          if (t !== "true") parts.push(t);
+        });
+        return parts.length ? parts.join(" && ") : "true";
+      }
+      case "pref": return this.genPatTest(pat.inner, subj);
+      default: return "true";
+    }
+  }
+
+  constValueExpr(node: any): string {
+    if (node?.k === "lit") return this.genLit(node.v, node.litKind);
+    const cv = this.checker.constEval ? this.checker.constEval(node) : null;
+    if (cv !== null) return String(cv);
+    return this.genExpr(node);
+  }
+
+  isSimple(e: any): boolean {
+    if (!e) return false;
+    switch (e.k) {
+      case "lit": case "name": return true;
+      case "field": return this.isSimple(e.obj);
+      case "index": return this.isSimple(e.obj) && this.isSimple(e.idx);
+      case "unary": case "ref": case "cast": case "try": return this.isSimple(e.expr);
+      default: return false;
+    }
+  }
+
+  genExpr(e: any): string {
+    if (!e) return "null";
+    switch (e.k) {
+      case "lit": return this.genLit(e.v, e.litKind);
+      case "name": return this.genName(e);
+      case "path": return this.genPath(e);
+      case "unary": {
+        if (e.op === "*") return this.genExpr(e.expr);
+        if (e.op === "~") return `__bxor(${this.genExpr(e.expr)}, -1)`;
+        return `(${e.op}${this.genExpr(e.expr)})`;
+      }
+      case "ref": return this.genExpr(e.expr);
+      case "cast": return `__cast(${this.genExpr(e.expr)}, ${JSON.stringify(typeStr(e.ty))})`;
+      case "binary": {
+        const l = this.genExpr(e.l), r = this.genExpr(e.r);
+        const fl = family(e.l?._ty ?? "unknown"), fr = family(e.r?._ty ?? "unknown");
+        const prim = (f: string) => f === "int" || f === "float" || f === "bool" || f === "str" || f === "char";
+        const bothInt = fl === "int" && fr === "int";
+        const anyFloat = fl === "float" || fr === "float";
+        const simple = this.isSimple(e.l) && this.isSimple(e.r);
+        switch (e.op) {
+          case "&&": return `(!!(${l}) && !!(${r}))`;
+          case "||": return `(!!(${l}) || !!(${r}))`;
+          case "==": return prim(fl) && prim(fr) ? `(${l} === ${r})` : `__eq(${l}, ${r})`;
+          case "!=": return prim(fl) && prim(fr) ? `(${l} !== ${r})` : `!__eq(${l}, ${r})`;
+          case "/":
+            if (anyFloat && prim(fl) && prim(fr)) return `(${l} / ${r})`;
+            if (bothInt && simple) return `(${r} === 0 ? __div(${l}, ${r}) : Math.trunc(${l} / ${r}))`;
+            return `__div(${l}, ${r})`;
+          case "%":
+            if (anyFloat && prim(fl) && prim(fr)) return `(${l} % ${r})`;
+            if (bothInt && simple) return `(${r} === 0 ? __mod(${l}, ${r}) : ${l} % ${r})`;
+            return `__mod(${l}, ${r})`;
+          case "&": return `__band(${l}, ${r})`;
+          case "|": return `__bor(${l}, ${r})`;
+          case "^": return `__bxor(${l}, ${r})`;
+          case "<<": return `__shl(${l}, ${r})`;
+          case ">>": return `__shr(${l}, ${r})`;
+          default: return `(${l} ${e.op} ${r})`;
+        }
+      }
+      case "assign": return this.genAssign(e);
+      case "call": return this.genCall(e);
+      case "method": return this.genMethod(e);
+      case "field": {
+        const o = this.genExpr(e.obj);
+        if (/^\d+$/.test(e.name)) return `__elem(${o}, ${parseInt(e.name, 10)})`;
+        return `(${o})[${JSON.stringify(e.name)}]`;
+      }
+      case "index": {
+        const ot: string = e.obj?._ty ?? "unknown";
+        const o = this.genExpr(e.obj), ix = this.genExpr(e.idx);
+        if ((baseType(ot) === "Vec" || ot.startsWith("[")) && this.isSimple(e.obj) && this.isSimple(e.idx)) {
+          return `(${ix} >= 0 && ${ix} < ${o}.length ? ${o}[${ix}] : __idx(${o}, ${ix}))`;
+        }
+        return `__idx(${o}, ${ix})`;
+      }
+      case "tuple": return `[${e.elems.map((x: any) => this.genExpr(x)).join(", ")}]`;
+      case "array": return `[${e.elems.map((x: any) => this.genExpr(x)).join(", ")}]`;
+      case "arrayrepeat": return `__repeat(${this.genExpr(e.elem)}, ${this.genExpr(e.count)})`;
+      case "range": return `__range(${e.lo ? this.genExpr(e.lo) : "0"}, ${e.hi ? this.genExpr(e.hi) : "-1"}, ${e.incl ? 1 : 0})`;
+      case "structlit": return this.genStructLit(e);
+      case "block": {
+        const savedLoops = this.loopStack;
+        void savedLoops;
+        const lines = this.genBlock(e, "return");
+        return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
+      }
+      case "if": return this.genIfExpr(e);
+      case "match": return this.genMatchExpr(e);
+      case "while": case "loop": case "for": {
+        const lines: string[] = [];
+        let resVar: string | null = null;
+        if (e.k === "loop") { resVar = this.temp(); lines.push(`let ${resVar} = null;`); }
+        lines.push(...this.genLoopStmt(e, resVar));
+        lines.push(`return ${resVar ?? "null"};`);
+        return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
+      }
+      case "closure": {
+        const savedCtx = this.fnCtxs;
+        this.fnCtxs = [];
+        const savedLoops = this.loopStack;
+        this.loopStack = [];
+        this.pushScope();
+        const paramJs = (e.params ?? []).map((p: any, i: number) => this.declare(p.name === "_" ? `_${i}` : p.name));
+        let bodyStr: string;
+        if (e.body.k === "block") {
+          const lines = this.genBlock(e.body, "return");
+          lines.push(`return null;`);
+          bodyStr = `{\n${ind(lines, 1).join("\n")}\n}`;
+        } else {
+          bodyStr = `(${this.genExpr(e.body)})`;
+        }
+        this.popScope();
+        this.fnCtxs = savedCtx;
+        this.loopStack = savedLoops;
+        return `((${paramJs.join(", ")}) => ${bodyStr})`;
+      }
+      case "macro": return this.genMacro(e);
+      case "prove": return "null";
+      case "try": return `__try(${this.genExpr(e.expr)})`;
+      case "return": return `__ret(${e.value ? this.genExpr(e.value) : "null"})`;
+      case "break": return `__ret(null)`;
+      case "continue": return `null`;
+      default: return "null";
+    }
+  }
+
+  genIfLines(e: any, mode: "return" | "discard"): string[] {
+    const lines: string[] = [`if (${this.genExpr(e.cond)}) {`];
+    lines.push(...ind(this.genBlock(e.then, mode), 1));
+    if (!e.els) {
+      if (mode === "return") lines.push(`  return null;`);
+    } else if (e.els.k === "if") {
+      lines.push(`} else {`);
+      lines.push(...ind(this.genIfLines(e.els, mode), 1));
+    } else {
+      lines.push(`} else {`);
+      lines.push(...ind(this.genBlock(e.els, mode), 1));
+    }
+    lines.push(`}`);
+    return lines;
+  }
+
+  genMatchLines(e: any, mode: "return" | "discard"): string[] {
+    const scrut = this.temp();
+    const matched = mode === "discard" ? this.temp() : null;
+    const lines: string[] = [`const ${scrut} = ${this.genExpr(e.scrut)};`];
+    if (matched) lines.push(`let ${matched} = false;`);
+    for (const arm of e.arms) {
+      for (const pat of arm.pats) {
+        this.pushScope();
+        const cond = this.genPatTest(pat, scrut);
+        const bindLines = this.bindPattern(pat, scrut);
+        const guardStr = arm.guard ? this.genExpr(arm.guard) : null;
+        const bodyLines: string[] = [];
+        if (mode === "return") {
+          if (arm.body.k === "block") bodyLines.push(...this.genBlock(arm.body, "return"));
+          else bodyLines.push(...this.genReturnFromExpr(arm.body));
+        } else {
+          if (arm.body.k === "block") bodyLines.push(...this.genBlock(arm.body, "discard"));
+          else bodyLines.push(`${this.genExpr(arm.body)};`);
+        }
+        this.popScope();
+        lines.push(matched ? `if (!${matched} && ${cond}) {` : `if (${cond}) {`);
+        lines.push(...ind(bindLines, 1));
+        if (guardStr) {
+          lines.push(`  if (${guardStr}) {`);
+          lines.push(...ind(bodyLines, 2));
+          if (matched) lines.push(`    ${matched} = true;`);
+          lines.push(`  }`);
+        } else {
+          lines.push(...ind(bodyLines, 1));
+          if (matched) lines.push(`  ${matched} = true;`);
+        }
+        lines.push(`}`);
+      }
+    }
+    if (matched) lines.push(`if (!${matched}) throw new Error("non-exhaustive match");`);
+    else lines.push(`throw new Error("non-exhaustive match");`);
+    return lines;
+  }
+
+  genIfExpr(e: any): string {
+    const thenSimple = !e.then.stmts?.length;
+    const elsSimple = !e.els || e.els.k === "if" || (e.els.k === "block" && !e.els.stmts?.length);
+    const cond = this.genExpr(e.cond);
+    if (thenSimple && elsSimple) {
+      const t = e.then.tail ? this.genExpr(e.then.tail) : "null";
+      const f = !e.els ? "null" : e.els.k === "if" ? this.genIfExpr(e.els) : e.els.tail ? this.genExpr(e.els.tail) : "null";
+      return `(${cond} ? ${t} : ${f})`;
+    }
+    void cond;
+    const lines = this.genIfLines(e, "return");
+    return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
+  }
+
+  genMatchExpr(e: any): string {
+    const lines = this.genMatchLines(e, "return");
+    return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
+  }
+
+  genName(e: any): string {
+    const local = this.lookup(e.name);
+    if (local) return local;
+    if (this.checker.consts.has(e.name)) return this.constValueExpr(this.checker.consts.get(e.name).value);
+    const found = this.checker.findVariant ? this.checker.findVariant(e.name) : null;
+    if (found && (found.def.fields?.length ?? 0) === 0 && /^[A-Z]/.test(e.name)) return `__variant(${JSON.stringify(e.name)})`;
+    for (const [, vars] of this.checker.enums) {
+      const def = vars.get(e.name);
+      if (def && def.fields === null && !def.structFields) return `__variant(${JSON.stringify(e.name)})`;
+    }
+    const sdef = this.checker.structs.get(e.name);
+    if (sdef && !sdef.tupleFields && sdef.fields.size === 0) return `{$t: ${JSON.stringify(e.name)}}`;
+    const byBare = this.fnByBare.get(e.name);
+    if (byBare && (this.bareCounts.get(e.name) ?? 0) === 1) return byBare;
+    const builtins: Record<string, string> = { len: "__len", str: "__disp", int: "__toInt", float: "__toFloat" };
+    if (builtins[e.name]) return builtins[e.name];
+    return "null";
+  }
+
+  genPath(e: any): string {
+    const joined = e.parts.join("::");
+    if (this.checker.consts.has(joined)) return this.constValueExpr(this.checker.consts.get(joined).value);
+    const last = e.parts[e.parts.length - 1];
+    const found = this.checker.findVariant ? this.checker.findVariant(last) : null;
+    if (found && (found.def.fields?.length ?? 0) === 0) return `__variant(${JSON.stringify(last)})`;
+    for (const [, vars] of this.checker.enums) {
+      const def = vars.get(last);
+      if (def && def.fields === null && !def.structFields) return `__variant(${JSON.stringify(last)})`;
+    }
+    const q = this.fnByQualified.get(joined);
+    if (q) return q;
+    const bare = this.fnByBare.get(last);
+    if (bare && (this.bareCounts.get(last) ?? 0) === 1) return bare;
+    return "null";
+  }
+
+  genAssign(e: any): string {
+    const t = e.target;
+    const plain = e.op === "=";
+    const arith = (cur: string, val: string): string => {
+      switch (e.op) {
+        case "=": return val;
+        case "+=": return `(${cur} + ${val})`;
+        case "-=": return `(${cur} - ${val})`;
+        case "*=": return `(${cur} * ${val})`;
+        case "/=": return `__div(${cur}, ${val})`;
+        case "%=": return `__mod(${cur}, ${val})`;
+        case "<<=": return `__shl(${cur}, ${val})`;
+        case ">>=": return `__shr(${cur}, ${val})`;
+        default: return val;
+      }
+    };
+    if (t.k === "name" || (t.k === "unary" && t.op === "*")) {
+      const name = t.k === "name" ? t.name : t.expr?.name;
+      const js = name ? this.lookup(name) : null;
+      const val = this.genExpr(e.value);
+      if (!js) return `(${val})`;
+      if (plain) return `(${js} = ${val})`;
+      return `(${js} = ${arith(js, val)})`;
+    }
+    if (t.k === "field") {
+      const o = this.genExpr(t.obj);
+      const val = this.genExpr(e.value);
+      if (/^\d+$/.test(t.name)) {
+        const idx = parseInt(t.name, 10);
+        if (plain) return `__setElem(${o}, ${idx}, ${val})`;
+        return `((__o, __v) => { __setElem(__o, ${idx}, ${arith(`__elem(__o, ${idx})`, "__v")}); return null; })(${o}, ${val})`;
+      }
+      if (plain) return `__setF(${o}, ${JSON.stringify(t.name)}, ${val})`;
+      return `((__o) => { __o[${JSON.stringify(t.name)}] = ${arith(`__o[${JSON.stringify(t.name)}]`, val)}; return null; })(${o})`;
+    }
+    if (t.k === "index") {
+      const o = this.genExpr(t.obj), idx = this.genExpr(t.idx), val = this.genExpr(e.value);
+      if (plain) return `__setIdx(${o}, ${idx}, ${val})`;
+      return `((__o, __i, __v) => { __setIdx(__o, __i, ${arith("__idx(__o, __i)", "__v")}); return null; })(${o}, ${idx}, ${val})`;
+    }
+    // destructuring assignment fallback: evaluate value, discard
+    return `(${this.genExpr(e.value)})`;
+  }
+
+  genStructLit(e: any): string {
+    const name = e.path[e.path.length - 1];
+    const prefix = e.path.length > 1 ? e.path[e.path.length - 2] : null;
+    const byName = new Map(e.fields.map((f: any) => [f.name, f.value]));
+    if (prefix && this.checker.enums.has(prefix) && this.checker.enums.get(prefix).has(name)) {
+      const def = this.checker.enums.get(prefix).get(name);
+      const fieldNames: string[] = def.structFields ? [...def.structFields.keys()] : [];
+      const parts = fieldNames.map((fn_) => `${JSON.stringify(fn_)}: ${byName.has(fn_) ? this.genExpr(byName.get(fn_)) : "null"}`);
+      return `{$v: ${JSON.stringify(name)}, a: [], ${parts.join(", ")}}`;
+    }
+    const sdef = this.checker.structs.get(name);
+    if (!sdef) return `[${e.fields.map((f: any) => this.genExpr(f.value)).join(", ")}]`;
+    const fieldOrder: string[] = sdef.tupleFields ? sdef.tupleFields.map((_: any, i: number) => String(i)) : [...sdef.fields.keys()];
+    const parts = fieldOrder.map((fn_) => `${JSON.stringify(fn_)}: ${byName.has(fn_) ? this.genExpr(byName.get(fn_)) : "null"}`);
+    return `{$t: ${JSON.stringify(name)}${parts.length ? ", " : ""}${parts.join(", ")}}`;
+  }
+
+  genCall(e: any): string {
+    const f = e.f;
+    const argStrs = () => (e.args ?? []).map((a: any) => this.genExpr(a));
+    if (f.k === "name" || f.k === "path") {
+      const parts = f.k === "path" ? f.parts : [f.name];
+      const last = parts[parts.length - 1];
+      const prefix = parts.length > 1 ? parts[parts.length - 2] : null;
+      // local closure variable shadows everything
+      if (f.k === "name") {
+        const local = this.lookup(f.name);
+        if (local) return `(${local})(${argStrs().join(", ")})`;
+      }
+      // Map::new / Vec::new / String::new
+      if (last === "new" && prefix === "Map") return `new Map()`;
+      if (last === "new" && prefix === "Vec") return `[]`;
+      if (last === "new" && prefix === "String") return `""`;
+      // variant constructors
+      if (["Some", "Ok", "Err", "None"].includes(last)) return `__variant(${JSON.stringify(last)}${e.args.length ? ", " + argStrs().join(", ") : ""})`;
+      if (prefix && this.checker.enums.has(prefix) && this.checker.enums.get(prefix).has(last)) {
+        return `__variant(${JSON.stringify(last)}${e.args.length ? ", " + argStrs().join(", ") : ""})`;
+      }
+      // tuple struct construction
+      const sdef = this.checker.structs.get(last);
+      if (sdef?.tupleFields) {
+        const parts2 = argStrs().map((a: string, i: number) => `${JSON.stringify(String(i))}: ${a}`);
+        return `{$t: ${JSON.stringify(last)}, ${parts2.join(", ")}}`;
+      }
+      // builtins (mirror checker precedence)
+      if (f.k === "name") {
+        const b = this.genBuiltinCall(f.name, e);
+        if (b !== null) return b;
+      }
+      // direct known function
+      if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
+        return `${this.fnByNode.get(e._sig.node)}(${argStrs().join(", ")})`;
+      }
+      const q = this.fnByQualified.get(parts.join("::"));
+      if (q) return `${q}(${argStrs().join(", ")})`;
+      // indirect value call fallback
+      return `(${this.genExpr(f)})(${argStrs().join(", ")})`;
+    }
+    return `(${this.genExpr(f)})(${argStrs().join(", ")})`;
+  }
+
+  genBuiltinCall(name: string, e: any): string | null {
+    const args = (e.args ?? []).map((a: any) => this.genExpr(a));
+    switch (name) {
+      case "len": return `__len(${args[0] ?? "null"})`;
+      case "str": return `__disp(${args[0] ?? "null"})`;
+      case "int": return `__toInt(${args[0] ?? "null"})`;
+      case "float": return `__toFloat(${args[0] ?? "null"})`;
+      case "abs": return `Math.abs(${args[0] ?? "null"})`;
+      case "sqrt": return `Math.sqrt(${args[0] ?? "0"})`;
+      case "min": return `Math.min(${args.join(", ")})`;
+      case "max": return `Math.max(${args.join(", ")})`;
+      case "pow": return `Math.pow(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
+      case "input": case "read_line": return `__input()`;
+      case "args": return `__argv`;
+      case "exit": return `process.exit(${args[0] ?? "0"})`;
+      case "panic": return `__panic(${args[0] ?? '"explicit panic"'})`;
+      case "env": return `__env(${args[0] ?? '""'})`;
+      case "env_or": return `__envOr(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "time_ms": return `Date.now()`;
+      case "sleep_ms": return `__sleepMs(${args[0] ?? "0"})`;
+      case "random_i64": return `__rand(${args[0] ?? "0"})`;
+      default: return null;
+    }
+  }
+
+  genMethod(e: any): string {
+    const obj = this.genExpr(e.obj);
+    const args = (e.args ?? []).map((a: any) => this.genExpr(a));
+    if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
+      return `${this.fnByNode.get(e._sig.node)}(${[obj, ...args].join(", ")})`;
+    }
+    const ot: string = e.obj?._ty ?? "unknown";
+    const b = baseType(ot);
+    const nativeCategory = b === "Vec" || b === "str" || b === "String" || b === "Map" || ot.startsWith("[") || ["i64","i32","u64","usize","f64","f32","bool","char","Option","Result"].includes(b);
+    if (nativeCategory || ["len","is_empty","push","pop","count"].includes(e.name)) {
+      if (e.name === "len" && !this.checker.structs.has(b)) return `__len(${obj})`;
+      if (e.name === "count" && !this.checker.structs.has(b)) return `__len(${obj})`;
+      if (e.name === "is_empty" && !this.checker.structs.has(b)) return `__isEmpty(${obj})`;
+      if (e.name === "push" && !this.checker.structs.has(b)) return `__push(${obj}, ${args[0] ?? "null"})`;
+      if (e.name === "pop" && !this.checker.structs.has(b)) return `__pop(${obj})`;
+    }
+    if ((b === "Vec" || ot.startsWith("[")) && e.name === "map" && args[0]) return `(${obj}).map(${args[0]})`;
+    if ((b === "Vec" || ot.startsWith("[")) && e.name === "filter" && args[0]) return `(${obj}).filter(${args[0]})`;
+    if ((b === "Vec" || ot.startsWith("[")) && e.name === "sum") {
+      const elem = typeArgsOf(ot)[0] ?? "";
+      if (family(elem) === "int" || family(elem) === "float") return `(${obj}).reduce((__a, __x) => __a + __x, 0)`;
+    }
+    return `__callm(${obj}, ${JSON.stringify(e.name)}${args.length ? ", " + args.join(", ") : ""})`;
+  }
+
+  genMacro(e: any): string {
+    const argStrs = () => (e.args ?? []).map((a: any) => this.genExpr(a));
+    switch (e.name) {
+      case "println": return `__print(${argStrs().join(", ")})`;
+      case "print": return `__printRaw(${argStrs().join(", ")})`;
+      case "eprintln": return `__eprint(${argStrs().join(", ")})`;
+      case "eprint": return `__eprintRaw(${argStrs().join(", ")})`;
+      case "format": return `__fmt(${argStrs().join(", ")})`;
+      case "assert": return `__assert(${argStrs()[0] ?? "true"}, ${argStrs()[1] ?? '"assertion failed"'})`;
+      case "assert_eq": return `__assertEq(${argStrs()[0] ?? "null"}, ${argStrs()[1] ?? "null"}${e.args[2] ? ", " + argStrs()[2] : ""})`;
+      case "assert_ne": return `__assertNe(${argStrs()[0] ?? "null"}, ${argStrs()[1] ?? "null"}${e.args[2] ? ", " + argStrs()[2] : ""})`;
+      case "panic": case "todo": case "unreachable": return `__panic(${argStrs()[0] ?? JSON.stringify(e.name)})`;
+      case "vec": return `[${argStrs().join(", ")}]`;
+      case "dbg": return `__dbg(${argStrs()[0] ?? "null"})`;
+      default: return "null";
+    }
+  }
+}

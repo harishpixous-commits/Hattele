@@ -1,0 +1,166 @@
+# The Hattele Language — Specification (v1.0)
+
+Hattele is a Rust-like, statically-checked systems language with first-class
+contracts and machine-checked proof obligations. Source files use `.ht`.
+Semicolons terminate statements; the last expression of a block is its value
+(no semicolon). `//` and nested `/* */` comments.
+
+## 1. Items
+
+```
+item      := attr* visibility? (function | struct | enum | impl | trait | const | type | mod | use)
+visibility:= 'pub'
+attr      := '#[' ident ( '(' ... ')' )? ']'        // #[total] #[never_panics] #[unconfined] #[derive(...)]
+crateAttr := '#![' ... ']'                          // #![total] at file head
+```
+
+- `fn name<Generics>(params) -> Type contracts? block`
+- `const NAME: Type = expr;` (type required)
+- `type Alias<...> = Type;`
+- `struct Name<...> { field: Type, ghost g: { expr }, }` | tuple `struct Name(Type, ...);` | unit `struct Name;`
+- `enum Name { Variant, Variant(Type, ...), Variant { field: Type } }`
+- `impl<...> [Trait for] Type { fn/const/type items }`
+- `trait Name<...> { fn sig; fn sig { default body } const ...; }`
+- `mod name;` loads `name.ht` / `name/mod.ht`; `mod name { items }` inline; `use a::b;` recorded, names are global in v1.
+
+### Functions and contracts
+
+```
+#[total] pub fn at(&self, i: i64) -> i64
+    requires { i >= 0 && i < len(self.data) }
+    ensures  { result >= 0 }
+    decreases { i }            // termination measure (with #[total])
+{ ... }
+```
+
+Contract clauses: `requires { boolExpr }` (assumed on entry, enforced at runtime in
+debug), `ensures { boolExpr }` (`result` names the return value; `x.old`/`x.new`/`x.now`
+name a reference's before/after/current value — in v1 all three evaluate the current
+value), `invariant { boolExpr }`, `decreases { intExpr }`.
+Attributes: `#[total]` (no panics + terminates — verified as far as obligations allow),
+`#[never_panics]`, `#[unconfined]` (I/O allowed; documentation-level in v1),
+`#![total]` / `#![never_panics]` crate defaults; trait default method bodies are used
+when an impl omits them.
+
+Parameters: `name: Type`, `mut name: Type`, `&self`, `&mut self`, `self`. Type
+annotations may be omitted (inferred); return types may be omitted.
+
+## 2. Types
+
+`i8 i16 i32 i64 u8 u16 u32 u64 usize isize f32 f64 bool char str`
+`Vec<T>`, `Option<T>`, `Result<T, E>`, `Map<K, V>`, `[T; N]`, `[T]`, `(A, B, ...)`, `()`,
+`&T`, `&mut T`, `dyn Trait`, generic names `T`, user struct/enum/alias names, paths.
+
+References are erased at runtime (values are shared where the host semantics requires);
+the checker distinguishes `&self` (no field assignment) from `&mut self`.
+
+## 3. Expressions (precedence low → high)
+
+assignment `= += -= *= /= %= <<= >>=` · range `.. ..=` · `||` · `&&` ·
+`== !=` · `< <= > >=` · `|` · `^` · `&` · `<< >>` · `+ -` · `* / %` ·
+`as` cast · unary `- ! ~ * & &mut` · postfix calls/index/field/method/`?`
+
+Forms: literals (int decimal/hex/oct/bin with `_`, floats, strings with `\n \t \r \\ \" \0 \u{...}` and
+line continuations, raw strings `r"..."`/`r#"..."#`, chars), names/paths, tuple `(a, b)`,
+array `[a, b]`, repeat `[v; n]`, struct literals `Name { f: v, g }`, blocks, `if/else if/else`,
+`match`, `while`, `loop`, `for pat in expr`, closures `|a, b| expr` / `|a| { block }`,
+calls `f(x)`, associated `Type::method(x)`, methods `x.m(y)`, turbofish `x.m::<T>(y)`,
+fields `x.f`, tuple index `x.0`, indexing `v[i]`, slicing via ranges in `for`,
+casts `e as T`, `return e`, `break e`, `continue`,
+macros `println!(...) print! eprintln! format! assert!(c, msg) assert_eq!(a, b) assert_ne!(a, b) panic!(msg) vec![...] dbg!(e) prove! { e }`.
+`Map<K, V>` methods: `new insert get remove contains_key keys values clear len is_empty clone`; `m[k]` indexing panics on missing keys.
+
+### Patterns
+
+`name`, `mut name`, `_`, literals, ranges `0..=9`, tuples `(a, b)`, struct
+`Name { f, g: pat, .. }`, variants `Enum::Var(pat)` / `Some(pat)` / unit `None`,
+references `&pat`, or-patterns `A | B` (match arms, with optional `if guard`).
+Match exhaustiveness is checked for enums and `bool`.
+
+### Loops and termination annotations
+
+`while c invariant { P } decreases { m } { ... }`, `loop invariant { P } decreases { m } { ... }`,
+`for x in iter invariant { P } { ... }`. Bounded `for` over ranges/collections
+terminates by construction; `while`/`loop` in `#[total]` functions need a decreasing
+variant (syntactic check: `m -= k` / `m = m - k` shapes).
+
+## 4. Semantics notes
+
+- Integers are exact in the JS safe range ±(2⁵³−1). Debug arithmetic traps on overflow,
+  division/remainder by zero, bad shifts, out-of-bounds indexing. `--release` wraps
+  (`wrapping_*` methods always wrap; `saturating_*` clamp).
+- Float division by zero yields ±∞ (IEEE), as in Rust.
+- Strings are immutable; `+` concatenates; indexing yields `char` (codepoint);
+  `s[i]` bounds are codepoint indices.
+- `Vec<T>` is a growable array. Methods include (non-exhaustive): `len is_empty push pop
+  insert get first last iter into_iter cloned collect map filter fold reduce sum count
+  find any all min max sort sort_by sort_by_key reverse retain enumerate zip join
+  contains`, string methods `chars split split_whitespace lines trim trim_start trim_end
+  to_lowercase to_uppercase starts_with ends_with contains replace repeat is_alphabetic
+  is_numeric is_whitespace parse as_str to_string`, numeric `abs sqrt floor ceil round
+  trunc fract sin cos tan ln log2 log10 exp pow powi powf signum clamp gcd lcm
+  rem_euclid div_euclid wrapping_* saturating_* is_nan is_finite is_infinite cmp`,
+  Option/Result `unwrap expect unwrap_or unwrap_or_else is_some is_none is_ok is_err ok map and_then flatten`.
+- Builtin functions: `len(x)`, `str(x)`, `int(x)`, `float(x)`, `abs`, `min`, `max`,
+  `sqrt`, `pow`, `input()` (next stdin line, `""` at EOF), `args()` (`Vec<str>` program args), `exit(code)`,
+  `env(name)`, `env_or(name, default)`, `time_ms()`, `sleep_ms(n)`, `random_i64(bound)` (uniform in `[0, bound)`).
+- Ownership: non-Copy values (structs, enums, `Vec`, `Map`, `String`/`str` variables,
+  closures) *move* when passed by value to a function, bound by `let`, assigned, or
+  placed in a tuple/array/struct literal. Use after a definite move is a compile error
+  (`use-after-move`); a move in any branch of `if`/`match` makes later use an error.
+  `Copy` types: integers, floats, `bool`, `char`, unit, shared references `&T`,
+  tuples/arrays of Copy elements, ranges. Borrowing never moves: `&`-typed parameters,
+  method receivers, `clone()`, indexing/field reads, and macro arguments.
+- `?` unwraps `Option`/`Result`, returning `None`/`Err` from the enclosing function.
+- Integer `as` casts truncate/wrap to the target width (i64/usize wrap in the ±2⁵³ envelope);
+  float→int truncates; char↔int uses codepoints; anything→`str` uses display formatting.
+- Closures capture by value, except variables declared `mut` or assigned, which are
+  captured by cell (shared, mutable) when a nested closure captures them.
+- Tail-recursive self calls are optimized to loops.
+
+## 5. Verification (normative-ish)
+
+The verifier computes intervals for program variables. `requires` clauses seed
+intervals (`x > c`, `x <= c`, `x == c`, `len(v) > c`, `i < len(v)` relations,
+`x != c` exclusions). Obligations (§README table) are classified **proved** (intervals
+decide), **failed** (intervals refute), or **unknown**. Ensures clauses are checked at
+every return point with `result` substituted by the returning expression, branch
+conditions contributing relational assumptions (`x < y` proves `y >= x`).
+Ghost invariants are evaluated at struct construction. `#![total]` makes termination
+obligations errors in `--strict` mode via unknowns.
+
+Limits: no dependent types, no separation logic, no proof that the compiler preserves
+semantics, no FFI/unsafe proofs. Unknown ≠ unsafe — unknown means "interval analysis
+could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the warning
+(non-strict) / debug runtime checks.
+
+## 6. Tooling semantics
+
+- `check`: errors on type errors and failed obligations; `--strict` also on unknowns.
+  `--json` emits `{ok, diagnostics[{file,line,column,severity,message,code}], obligations, summary, hash, functions, compileMs}`.
+- `run`: like check, then executes; program exit code propagates (`exit(n)`, trap → 1).
+  `--release` strips contracts/`prove!` and wraps overflow. `--no-verify` skips the gate.
+- `build`: writes a `.htb` bytecode bundle (JSON); `--target js` writes transpiled
+  JS; `--exe` writes a standalone binary from the transpiled JS (Bun-compiled).
+- `run --native`: transpiles to JS and executes it under Bun/Node (release
+  semantics: contracts and `prove!` stripped, integer ops are JS-number ops).
+  The VM (default) is the reference backend with checked arithmetic and runtime
+  contracts. Both backends must agree on program output for valid programs
+  (parity is test-covered over all examples).
+- `fmt`: canonical formatting; `--check` verifies. Formatting is idempotent.
+- `repl`: statements/items accumulate and replay (toy semantics; see CLI source).
+- `serve`: see docs/AGENT.md.
+- `disasm`: prints bytecode listings.
+- `new <name>`: scaffolds `main.ht` + `hattele.toml`.
+- Projects: with no file argument, `run`/`check` read `hattele.toml` in the current
+  directory (`entry = "main.ht"`, optional `deps = ["lib.ht", ...]` — deps are compiled
+  as additional roots and resolved with `mod` relative to each file).
+- `bench`: compile/run timing summary.
+
+## 7. Diagnostics
+
+Stable codes: `unknown-name unknown-function unknown-field unknown-method unknown-variant
+unknown-struct unknown-trait missing-field missing-trait-method arity return-type
+branch-type cond-type operand-type assert-type prove-type contract-type ghost-type
+assign-immutable assign-const assign-ref-self assign-target break-outside
+continue-outside non-exhaustive empty-match use-after-move unreachable-arm`.

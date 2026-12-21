@@ -1,0 +1,99 @@
+# AGENTS.md — working with the Hattele codebase
+
+Hattele is a Rust-like programming language with built-in mathematical
+verification, built for AI coding agents (Claude, Codex, Gemini, Copilot,
+Cursor, Aider, and any MCP client). This file is agent-agnostic: every
+agent that reads `AGENTS.md` (the open agents.md convention) gets the same
+instructions. Claude Code: see `CLAUDE.md`. MCP clients: this repo ships
+`.mcp.json` / `.cursor/mcp.json` / `.vscode/mcp.json` configs for the
+`hattele mcp` server.
+
+## Commands (run from repo root)
+
+```sh
+bun run src/cli.ts run examples/fib.ht          # VM backend (reference)
+bun run src/cli.ts run --native examples/fib.ht # JIT backend (must agree on output)
+bun run src/cli.ts check <files...> [--json] [--strict]
+bun run src/cli.ts verify <file.ht> [--json]
+bun run src/cli.ts fmt <file.ht>                # canonical formatting (idempotent)
+bun test                                        # full suite (79 tests)
+bun run benchmarks/bench.ts                     # measured performance table
+bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
+```
+
+Windows/PowerShell note: the global `bun` shim is a `.ps1` and may be blocked
+by execution policy — invoke `bun.cmd` instead (e.g. `& bun.cmd test`).
+Inside Bun (`bun test`, tests) `process.execPath` is the bun binary; use that
+to spawn the CLI, never hardcode `bun`.
+
+Agent programmatic access (prefer these over scraping stderr):
+
+- **MCP**: `hattele mcp` — tools `hattele_check`, `hattele_run`,
+  `hattele_verify`, `hattele_format`, `hattele_disasm`, `hattele_symbols`.
+- **Daemon**: `hattele serve` — newline JSON-RPC (`compile` cached by
+  content hash, `run`, `format`, ...). See `docs/AGENT.md`.
+- **CLI JSON**: `check --json`, `verify --json` emit structured diagnostics
+  with stable `code` strings (listed in `docs/SPEC.md` §7).
+
+## Workflow for any Hattele change
+
+1. `hattele check <file> --json` — fix errors and **failed** obligations.
+   `unknown` obligations are warnings unless `--strict`.
+2. `hattele run <file>` **and** `hattele run --native <file>` — outputs must
+   match exactly (both backends are parity-tested in `test/native.test.ts`).
+3. `hattele fmt <file>` then `hattele fmt <file> --check`.
+4. `bun test` — all suites must pass (lexer, parser, VM, verifier, formatter,
+   CLI, daemon, MCP, native backend, ownership/stdlib/projects).
+
+## Language essentials (full spec: `docs/SPEC.md`)
+
+- Rust-like syntax: `fn`, `struct`, `enum`, `impl`, `trait`, `match`,
+  closures `|x| ...`, `let mut`, ranges `a..b` / `a..=b`, `as` casts, `?`.
+- Contracts on functions: `requires { P }`, `ensures { Q }` (`result` =
+  return value), `decreases { m }`, attributes `#[total]`,
+  `#[never_panics]`; loop annotations `invariant { P } decreases { m }`;
+  `prove! { P }` inline; `ghost name: { P }` proof-only struct fields.
+- Every dangerous operator creates a verification obligation: division
+  (divisor ≠ 0), overflow, shifts, indexing. The verifier answers
+  proved/failed/unknown via interval + relational analysis. Strengthen
+  `requires` bounds (`x >= 0 && x <= 100`, `i < len(v)`) to discharge them.
+- Ownership: non-Copy values move on pass/let/assign/struct-literal;
+  use-after-move is a compile error. `&` params, receivers, `clone()`,
+  and macro arguments borrow. Copy: ints, floats, bool, char, `&T`.
+- Integers are exact within ±(2⁵³−1); debug arithmetic traps on overflow,
+  release wraps. Float integral division is float division (typed, `DivF`).
+- Stdlib highlights: `Vec`/`Map`/`Option`/`Result` methods,
+  `len/str/int/float/abs/min/max/sqrt/pow`, `input()`, `args()`,
+  `env/env_or/time_ms/sleep_ms/random_i64`, `exit`. Macros:
+  `println! print! eprintln! format! assert! assert_eq! assert_ne!
+  panic! vec![...] dbg! prove!{}`. `println!` format: `{}`, `{name}`,
+  `{:.2}`, `{:?}`, `{:>8}`/`{:<8}`.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/lexer.ts` | single-pass lexer, interned symbols |
+| `src/parser.ts` | recursive-descent + Pratt parser, contracts syntax |
+| `src/checker.ts` | type checker + interval/relational verifier + ownership moves |
+| `src/compiler.ts` | AST → bytecode (VM backend) |
+| `src/vm.ts` | stack VM, checked arithmetic, runtime contracts |
+| `src/transpiler.ts` | AST → JS (native/JIT backend, `--exe`) |
+| `src/formatter.ts` | idempotent AST printer |
+| `src/cli.ts` | CLI + `serve` daemon + `mcp` server + REPL |
+| `examples/*.ht` | 11 runnable examples (keep VM/native parity) |
+| `test/*.test.ts` | suites incl. native parity + MCP protocol |
+| `docs/SPEC.md`, `docs/AGENT.md` | language spec, daemon protocol |
+| `llms.txt` | llms.txt index for LLM consumption |
+| `skills/hattele/SKILL.md` | Agent Skill (Claude & compatible agents) |
+
+## Rules
+
+- Never claim Hattele proves programs to machine-code bytes. Hattele
+  proves decidable obligations and says `unknown` otherwise. Honesty in
+  docs/benchmarks is a feature.
+- Performance claims must come from `benchmarks/bench.ts` runs on the
+  current machine (see `BENCHMARKS.md` for methodology and caveats).
+- Keep both backends in parity; a change to checker annotations (`_ty`,
+  `_sig`) can affect both VM (`DivF`) and transpiler (fast paths) codegen.
+- `dist/*.exe` (~110 MB Bun binaries) must never be committed — see `.gitignore`.

@@ -1,0 +1,1240 @@
+// Hattele stack VM — executes compiler bytecode with frame arrays (no env objects),
+// inline native-method dispatch, checked arithmetic (debug) / wrapping (release),
+// closure cells, and runtime contract checks in debug builds.
+
+import { OP, NATIVES, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
+
+export class VmTrap extends Error {
+  line?: number;
+  constructor(msg: string, line?: number) { super(msg); this.line = line; }
+}
+class ExitSignal extends Error { constructor(public code: number) { super("exit"); } }
+
+export interface RunOptions {
+  args?: string[];
+  input?: string;
+  release?: boolean;
+  maxSteps?: number;
+  onOut?: (s: string) => void;
+  onErr?: (s: string) => void;
+}
+
+interface Frame {
+  fn: CompiledFn; ip: number; locals: any[]; stack: any[]; upvals: any[];
+  callArgs: any[];
+}
+
+export function makeVariant(name: string, a: any[]): any {
+  return { $v: name, a };
+}
+export function isVariant(v: any, name?: string): boolean {
+  return !!v && typeof v === "object" && "$v" in v && (name === undefined || v.$v === name);
+}
+export function isErrVariant(v: any): boolean { return isVariant(v, "Err"); }
+export function isNoneVariant(v: any): boolean { return isVariant(v, "None"); }
+
+export function eqVal(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null || typeof a !== "object") return false;
+  const aa = Array.isArray(a), bb = Array.isArray(b);
+  if (aa || bb) {
+    if (!aa || !bb || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!eqVal(a[i], b[i])) return false;
+    return true;
+  }
+  const ka = Object.keys(a).filter((k) => k !== "$t" || true);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!(k in b)) return false;
+    if (!eqVal(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+export function wrapI64(v: number): number {
+  if (!Number.isInteger(v)) return v;
+  const MOD = 2 ** 54;
+  let r = v % MOD;
+  if (r > I64_MAX) r -= MOD;
+  else if (r < -(2 ** 53)) r += MOD;
+  return r;
+}
+
+export function toDisplay(v: any): string {
+  if (v === null || v === undefined) return "()";
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") return String(v);
+  if (v instanceof Map) return `{${[...v.entries()].map(([k, val]) => `${toDisplayDebug(k)}: ${toDisplayDebug(val)}`).join(", ")}}`;
+  if (Array.isArray(v)) return `[${v.map(toDisplayDebug).join(", ")}]`;
+  if (typeof v === "object") {
+    if ("$fn" in v) return "<closure>";
+    if ("$v" in v) {
+      const fields = Object.keys(v).filter((k) => k !== "$v" && k !== "a");
+      if (fields.length) return `${v.$v} { ${fields.map((k) => `${k}: ${toDisplayDebug(v[k])}`).join(", ")} }`;
+      if (v.a && v.a.length) return `${v.$v}(${v.a.map(toDisplayDebug).join(", ")})`;
+      return v.$v;
+    }
+    if ("v" in v && Object.keys(v).length === 1 && ("$cell" in v || true) && v.$cell === true) return toDisplayDebug(v.v);
+    const name = v.$t ?? "value";
+    const fields = Object.keys(v).filter((k) => k !== "$t");
+    if (!fields.length) return `${name} {{}}`.replace("{{}}", "{}");
+    return `${name} { ${fields.map((k) => `${k}: ${toDisplayDebug(v[k])}`).join(", ")} }`;
+  }
+  return String(v);
+}
+function toDisplayDebug(v: any): string {
+  if (typeof v === "string") return JSON.stringify(v);
+  return toDisplay(v);
+}
+
+export function formatHattele(fmt: string, args: any[]): string {
+  let out = "";
+  let argi = 0;
+  let i = 0;
+  const n = fmt.length;
+  while (i < n) {
+    const ch = fmt[i];
+    if (ch === "{") {
+      if (fmt[i + 1] === "{") { out += "{"; i += 2; continue; }
+      const close = fmt.indexOf("}", i);
+      if (close < 0) { out += ch; i++; continue; }
+      const spec = fmt.slice(i + 1, close);
+      const val = args[argi++];
+      let text = spec.includes("?") ? toDisplayDebug(val) : toDisplay(val);
+      let body = spec.replace(/^[A-Za-z0-9_]*/, "");
+      body = body.replace(/^:/, "");
+      if (body.startsWith(".")) body = body.slice(1);
+      const precMatch = body.match(/^(\d+)?/);
+      let width = 0, fillNeg = false;
+      // parse spec after optional precision/fill/alignment like {:.2} {:<8} {:>5} {:05}
+      const m = spec.match(/^(?:[A-Za-z0-9_]*)?(?::(.*))?$/);
+      const inner = m?.[1] ?? "";
+      let prec: number | null = null;
+      let align = "";
+      let w = 0;
+      let s = inner;
+      if (s.startsWith(".")) {
+        const mm = s.match(/^\.(\d+)(.*)$/);
+        if (mm) { prec = parseInt(mm[1], 10); s = mm[2]; }
+      }
+      if (s && (s[0] === "<" || s[0] === ">" || s[0] === "^")) { align = s[0]; s = s.slice(1); }
+      if (s && /^\d+$/.test(s)) w = parseInt(s, 10);
+      if (prec !== null && typeof val === "number") text = val.toFixed(prec);
+      else if (prec !== null && typeof val === "string") text = text.slice(0, prec);
+      void precMatch; void width; void fillNeg;
+      if (w > 0 && [...text].length < w) {
+        const pad = w - [...text].length;
+        if (align === "<") text = text + " ".repeat(pad);
+        else if (align === "^") {
+          const l = Math.floor(pad / 2);
+          text = " ".repeat(l) + text + " ".repeat(pad - l);
+        } else text = " ".repeat(pad) + text;
+      }
+      out += text;
+      i = close + 1;
+      continue;
+    }
+    if (ch === "}" && fmt[i + 1] === "}") { out += "}"; i += 2; continue; }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+export class VM {
+  byName = new Map<string, CompiledFn>();
+  stdout = "";
+  stderr = "";
+  private inputLines: string[];
+  private inputPos = 0;
+  private steps = 0;
+  private depth = 0;
+  release: boolean;
+  maxSteps: number;
+
+  constructor(public bundle: Bundle, public opts: RunOptions = {}) {
+    for (const fn of bundle.functions) this.byName.set(fn.name, fn);
+    this.release = opts.release ?? !!bundle.release;
+    this.maxSteps = opts.maxSteps ?? Infinity;
+    this.inputLines = (opts.input ?? "").split(/\r?\n/);
+    // drop trailing empty from final newline handling: keep as-is except exact-end
+    if (this.inputLines.length && this.inputLines[this.inputLines.length - 1] === "") this.inputLines.pop();
+  }
+
+  writeOut(s: string) { this.stdout += s; this.opts.onOut?.(s); }
+  writeErr(s: string) { this.stderr += s; this.opts.onErr?.(s); }
+
+  runMain(): any {
+    if (this.bundle.main < 0) throw new VmTrap("no `main` function in program");
+    const mainFn = this.bundle.functions[this.bundle.main];
+    const args: any[] = mainFn.params.length ? [this.opts.args ?? []] : [];
+    return this.invokeSync(this.bundle.main, args, []);
+  }
+
+  invokeCallable(cal: any, args: any[]): any {
+    if (cal && typeof cal === "object" && "$fn" in cal) {
+      return this.invokeSync(cal.$fn, args, cal.caps ?? []);
+    }
+    throw new VmTrap("attempt to call a non-function value");
+  }
+
+  invokeSync(fnIdx: number, args: any[], upvals: any[]): any {
+    const fn = this.bundle.functions[fnIdx];
+    if (!fn) throw new VmTrap(`no such function #${fnIdx}`);
+    this.depth++;
+    if (this.depth > 20000) { this.depth--; throw new VmTrap("stack overflow (call depth exceeded)"); }
+    try {
+      // runtime contracts (debug only)
+      if (!this.release && fn.contractRequires !== undefined) {
+        const reqFn = this.bundle.functions[fn.contractRequires];
+        const locals = new Array(reqFn.locals).fill(null);
+        args.forEach((a, i) => (locals[i] = a));
+        if (reqFn.params.length > args.length) for (let i = args.length; i < reqFn.params.length; i++) locals[i] = null;
+        const ok = this.runContractChunk(reqFn, locals, []);
+        if (!ok) throw new VmTrap(`contract violation: \`requires\` of ${fn.name} was not satisfied`);
+      }
+      const frame: Frame = this.newFrame(fn, args, upvals);
+      const result = this.runLoop(frame);
+      if (!this.release && fn.contractEnsures) {
+        for (const ei of fn.contractEnsures) {
+          const eFn = this.bundle.functions[ei];
+          const locals = new Array(eFn.locals).fill(null);
+          args.forEach((a, i) => (locals[i] = a));
+          locals[args.length] = result;
+          const ok = this.runContractChunk(eFn, locals, []);
+          if (!ok) throw new VmTrap(`contract violation: \`ensures\` of ${fn.name} does not hold for the returned value`);
+        }
+      }
+      return result;
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private runContractChunk(fn: CompiledFn, locals: any[], upvals: any[]): boolean {
+    const frame: Frame = { fn, ip: 0, locals, stack: [], upvals, callArgs: [] };
+    const r = this.runLoop(frame);
+    return r === true || r === 1;
+  }
+
+  private newFrame(fn: CompiledFn, args: any[], upvals: any[]): Frame {
+    const locals = new Array(fn.locals).fill(null);
+    args.forEach((a, i) => (locals[i] = a));
+    return { fn, ip: 0, locals, stack: [], upvals, callArgs: [...args] };
+  }
+
+  trap(msg: string, fn: CompiledFn, ip: number): never {
+    const line = fn.lines?.[ip];
+    const where = line ? ` (in ${fn.name}, line ${line})` : ` (in ${fn.name})`;
+    throw new VmTrap(msg + where, line);
+  }
+
+  private runLoop(initial: Frame): any {
+    const frames: Frame[] = [initial];
+    let frame = initial;
+    const code0 = frame.fn.code;
+    void code0;
+    try {
+      for (;;) {
+        if (++this.steps > this.maxSteps) throw new VmTrap("step limit exceeded");
+        const fn = frame.fn;
+        const code: number[] = fn.code as number[];
+        const consts = fn.consts;
+        const stack = frame.stack;
+        const locals = frame.locals;
+        const ip0 = frame.ip;
+        const op = code[frame.ip++];
+        switch (op) {
+          case OP.Const: {
+            const ci = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            stack.push(consts[ci]);
+            break;
+          }
+          case OP.Load: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; stack.push(locals[s]); break; }
+          case OP.Store: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; locals[s] = stack.pop(); break; }
+          case OP.LoadCell: {
+            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const c = locals[s];
+            stack.push(c && typeof c === "object" ? c.v : c);
+            break;
+          }
+          case OP.StoreCell: {
+            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const v = stack.pop();
+            const c = locals[s];
+            if (c && typeof c === "object") c.v = v; else locals[s] = { $cell: true, v };
+            break;
+          }
+          case OP.LoadUp: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; stack.push(frame.upvals[s]); break; }
+          case OP.StoreUp: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; frame.upvals[s] = stack.pop(); break; }
+          case OP.LoadUpCell: {
+            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const c = frame.upvals[s];
+            stack.push(c && typeof c === "object" ? c.v : c);
+            break;
+          }
+          case OP.StoreUpCell: {
+            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const v = stack.pop();
+            const c = frame.upvals[s];
+            if (c && typeof c === "object") c.v = v; else frame.upvals[s] = { $cell: true, v };
+            break;
+          }
+          case OP.MakeCell: { stack.push({ $cell: true, v: stack.pop() }); break; }
+          case OP.Pop: stack.pop(); break;
+          case OP.Dup: stack.push(stack[stack.length - 1]); break;
+          case OP.Dup2: { const b = stack[stack.length - 1], a = stack[stack.length - 2]; stack.push(a, b); break; }
+          case OP.Add: case OP.Sub: case OP.Mul: case OP.Div: case OP.Mod: {
+            const b = stack.pop(), a = stack.pop();
+            stack.push(this.arith(op, a, b, fn, ip0));
+            break;
+          }
+          case OP.DivF: {
+            const b = stack.pop(), a = stack.pop();
+            if (typeof a !== "number" || typeof b !== "number") return this.trap("division on non-numbers", fn, ip0);
+            stack.push(a / b);
+            break;
+          }
+          case OP.ModF: {
+            const b = stack.pop(), a = stack.pop();
+            if (typeof a !== "number" || typeof b !== "number") return this.trap("remainder on non-numbers", fn, ip0);
+            stack.push(a % b);
+            break;
+          }
+          case OP.AddW: case OP.SubW: case OP.MulW: case OP.DivW: case OP.ModW: {
+            const b = stack.pop(), a = stack.pop();
+            stack.push(this.arithW(op, a, b, fn, ip0));
+            break;
+          }
+          case OP.Neg: {
+            const a = stack.pop();
+            if (typeof a !== "number") return this.trap("cannot negate a non-number", fn, ip0);
+            const r = -a;
+            if (!this.release && Number.isInteger(a) && (r < I64_MIN || r > I64_MAX)) return this.trap("overflow in negation", fn, ip0);
+            stack.push(r);
+            break;
+          }
+          case OP.NegW: { const a = stack.pop(); stack.push(typeof a === "number" ? wrapI64(-a) : a); break; }
+          case OP.Not: { const a = stack.pop(); stack.push(!a); break; }
+          case OP.BitAnd: case OP.BitOr: case OP.BitXor: case OP.Shl: case OP.Shr: {
+            const b = stack.pop(), a = stack.pop();
+            stack.push(this.bitOp(op, a, b, fn, ip0));
+            break;
+          }
+          case OP.Eq: { const b = stack.pop(), a = stack.pop(); stack.push(eqVal(a, b)); break; }
+          case OP.Ne: { const b = stack.pop(), a = stack.pop(); stack.push(!eqVal(a, b)); break; }
+          case OP.Lt: case OP.Le: case OP.Gt: case OP.Ge: {
+            const b = stack.pop(), a = stack.pop();
+            stack.push(this.compare(op, a, b));
+            break;
+          }
+          case OP.Jump: {
+            frame.ip = (code[frame.ip] | (code[frame.ip + 1] << 8) | (code[frame.ip + 2] << 16) | (code[frame.ip + 3] << 24)) >>> 0;
+            break;
+          }
+          case OP.JumpIfFalse: {
+            const target = (code[frame.ip] | (code[frame.ip + 1] << 8) | (code[frame.ip + 2] << 16) | (code[frame.ip + 3] << 24)) >>> 0;
+            frame.ip += 4;
+            if (!stack.pop()) frame.ip = target;
+            break;
+          }
+          case OP.JumpIfTrue: {
+            const target = (code[frame.ip] | (code[frame.ip + 1] << 8) | (code[frame.ip + 2] << 16) | (code[frame.ip + 3] << 24)) >>> 0;
+            frame.ip += 4;
+            if (stack.pop()) frame.ip = target;
+            break;
+          }
+          case OP.Call: {
+            const fidx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const argc = code[frame.ip++];
+            const base = stack.length - argc;
+            const args = stack.slice(base); stack.length = base;
+            const callee = this.bundle.functions[fidx];
+            // contracts for callee (debug): requires checked here; ensures at Return
+            if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
+            const nf = this.newFrame(callee, args, []);
+            frames.push(nf); frame = nf;
+            break;
+          }
+          case OP.TailCall: {
+            const fidx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const argc = code[frame.ip++];
+            const base = stack.length - argc;
+            const args = stack.slice(base); stack.length = base;
+            const callee = this.bundle.functions[fidx];
+            if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
+            const nf = this.newFrame(callee, args, frame.upvals.length && fidx === frame.fn.idx ? frame.upvals : []);
+            frames[frames.length - 1] = nf; frame = nf;
+            break;
+          }
+          case OP.CallValue: {
+            const argc = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const base = stack.length - argc;
+            const args = stack.slice(base);
+            const cal = stack[base - 1];
+            stack.length = base - 1;
+            if (cal && typeof cal === "object" && "$fn" in cal) {
+              const callee = this.bundle.functions[cal.$fn];
+              if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
+              const nf = this.newFrame(callee, args, cal.caps ?? []);
+              frames.push(nf); frame = nf;
+            } else {
+              return this.trap("attempt to call a non-function value", fn, ip0);
+            }
+            break;
+          }
+          case OP.CallNative: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const argc = code[frame.ip++];
+            const base = stack.length - argc;
+            const args = stack.slice(base); stack.length = base;
+            const r = this.callNative(NATIVES[ni], args, fn, ip0);
+            stack.push(r === undefined ? null : r);
+            break;
+          }
+          case OP.MethodCall: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const argc = code[frame.ip++];
+            const base = stack.length - (argc + 1);
+            const all = stack.slice(base); stack.length = base;
+            const receiver = all[0];
+            const args = all.slice(1);
+            const r = this.callMethod(receiver, consts[ni], args, fn, ip0);
+            // callMethod may return a marker {__callFn, __args, __upvals} for direct fn dispatch
+            if (r && typeof r === "object" && "__callFn" in r) {
+              const callee = this.bundle.functions[r.__callFn];
+              const callArgs = r.__args;
+              if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, callArgs);
+              const nf = this.newFrame(callee, callArgs, r.__upvals ?? []);
+              frames.push(nf); frame = nf;
+            } else {
+              stack.push(r === undefined ? null : r);
+            }
+            break;
+          }
+          case OP.Return: {
+            const result = stack.length ? stack.pop() : null;
+            // ensures checks for the returning frame (debug)
+            if (!this.release && frame.fn.contractEnsures && frames.length >= 1) {
+              // only when this frame was invoked via Call (callArgs recorded)
+              this.checkEnsures(frame.fn, frame.callArgs, result);
+            }
+            frames.pop();
+            if (!frames.length) return result ?? null;
+            frame = frames[frames.length - 1];
+            frame.stack.push(result ?? null);
+            break;
+          }
+          case OP.Closure: {
+            const fidx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const ncap = code[frame.ip++];
+            const caps: any[] = [];
+            for (let i = 0; i < ncap; i++) {
+              const kind = code[frame.ip++];
+              const idx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+              if (kind === 0) caps.push(locals[idx]);
+              else if (kind === 1) {
+                const c = locals[idx];
+                caps.push(c && typeof c === "object" && "$cell" in c ? c : { $cell: true, v: c });
+              }
+              else if (kind === 2) caps.push(frame.upvals[idx]);
+              else caps.push(frame.upvals[idx]);
+            }
+            stack.push({ $fn: fidx, caps });
+            break;
+          }
+          case OP.MakeArray: {
+            const cnt = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const elems = stack.splice(stack.length - cnt, cnt);
+            stack.push(elems);
+            break;
+          }
+          case OP.MakeRepeat: {
+            const count = stack.pop(), elem = stack.pop();
+            const n = this.toIndex(count, fn, ip0);
+            const arr = new Array(n);
+            for (let i = 0; i < n; i++) arr[i] = elem && typeof elem === "object" ? shallowClone(elem) : elem;
+            stack.push(arr);
+            break;
+          }
+          case OP.MakeTuple: {
+            const cnt = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const elems = stack.splice(stack.length - cnt, cnt);
+            stack.push(elems);
+            break;
+          }
+          case OP.MakeStruct: {
+            const si = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const cnt = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const sdef = this.bundle.structs[si];
+            const vals = stack.splice(stack.length - cnt, cnt);
+            const obj: any = { $t: sdef?.name ?? "?" };
+            (sdef?.fields ?? []).forEach((fname: string, i: number) => { obj[fname] = vals[i] ?? null; });
+            stack.push(obj);
+            break;
+          }
+          case OP.LoadField: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const obj = stack.pop();
+            stack.push(this.loadField(obj, consts[ni], fn, ip0));
+            break;
+          }
+          case OP.StoreField: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const val = stack.pop(), obj = stack.pop();
+            if (!obj || typeof obj !== "object") return this.trap("field assignment on a non-object value", fn, ip0);
+            obj[consts[ni]] = val;
+            break;
+          }
+          case OP.LoadElem: {
+            const idx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const obj = stack.pop();
+            stack.push(this.loadElem(obj, idx, fn, ip0));
+            break;
+          }
+          case OP.Index: {
+            const idx = stack.pop(), obj = stack.pop();
+            stack.push(this.index(obj, idx, fn, ip0));
+            break;
+          }
+          case OP.StoreIndex: {
+            const val = stack.pop(), idx = stack.pop(), obj = stack.pop();
+            this.storeIndex(obj, idx, val, fn, ip0);
+            break;
+          }
+          case OP.Len: {
+            const obj = stack.pop();
+            stack.push(this.lenOf(obj, fn, ip0));
+            break;
+          }
+          case OP.Range: {
+            const incl = code[frame.ip++];
+            const hi = stack.pop(), lo = stack.pop();
+            if (typeof lo !== "number" || typeof hi !== "number" || hi === -1 && lo !== -1) {
+              // hi === -1 encodes open-ended when lo present & compiler used sentinel
+              if (hi === -1) return this.trap("open-ended range cannot be materialized as a collection", fn, ip0);
+            }
+            const arr: number[] = [];
+            const end = incl ? hi : hi - 1;
+            if (typeof lo === "number" && typeof end === "number") {
+              if (end - lo > 10_000_000) return this.trap("range is too large to materialize", fn, ip0);
+              for (let i = lo; i <= end; i++) arr.push(i);
+            }
+            stack.push(arr);
+            break;
+          }
+          case OP.BuildVariant: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const argc = code[frame.ip++];
+            const vals = stack.splice(stack.length - argc, argc);
+            stack.push(makeVariant(consts[ni], vals));
+            break;
+          }
+          case OP.BuildVariantFields: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const argc = code[frame.ip++];
+            const vals = stack.splice(stack.length - argc, argc);
+            const vname = consts[ni];
+            const vdef = this.bundle.variants?.find((v) => v.name === vname);
+            const obj: any = { $v: vname, a: [] };
+            (vdef?.fields ?? []).forEach((fname: string, i: number) => { obj[fname] = vals[i] ?? null; });
+            stack.push(obj);
+            break;
+          }
+          case OP.IsVariant: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const v = stack.pop();
+            stack.push(!!(v && typeof v === "object" && v.$v === consts[ni]));
+            break;
+          }
+          case OP.Assert2: {
+            frame.ip += 2; // const idx unused (message is on the stack)
+            const msg = stack.pop();
+            const cond = stack.pop();
+            if (!cond) return this.trap(`assertion failed: ${typeof msg === "string" ? msg : toDisplay(msg)}`, fn, ip0);
+            break;
+          }
+          case OP.TryOp: {
+            const v = stack.pop();
+            if (v && typeof v === "object" && "$v" in v) {
+              if (v.$v === "Err" || v.$v === "None") {
+                // return v from current frame
+                if (!this.release && frame.fn.contractEnsures) this.checkEnsures(frame.fn, frame.callArgs, v);
+                frames.pop();
+                if (!frames.length) return v;
+                frame = frames[frames.length - 1];
+                frame.stack.push(v);
+                break;
+              }
+              if (v.$v === "Some" || v.$v === "Ok") { stack.push(v.a?.[0] ?? null); break; }
+            }
+            return this.trap("`?` operator used on a value that is not Option/Result", fn, ip0);
+          }
+          case OP.Cast: {
+            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const v = stack.pop();
+            stack.push(this.cast(v, consts[ni], fn, ip0));
+            break;
+          }
+          default:
+            return this.trap(`unknown opcode ${op} at ${ip0}`, fn, ip0);
+        }
+      }
+    } catch (e) {
+      if (e instanceof ExitSignal) throw e;
+      throw e;
+    }
+  }
+
+  checkRequires(callee: CompiledFn, args: any[]) {
+    if (this.release || callee.contractRequires === undefined) return;
+    const reqFn = this.bundle.functions[callee.contractRequires];
+    const locals = new Array(reqFn.locals).fill(null);
+    args.forEach((a, i) => (locals[i] = a));
+    const ok = this.runContractChunk(reqFn, locals, []);
+    if (!ok) throw new VmTrap(`contract violation: \`requires\` of ${callee.name} was not satisfied`);
+  }
+  checkEnsures(fn: CompiledFn, args: any[], result: any) {
+    if (this.release || !fn.contractEnsures) return;
+    for (const ei of fn.contractEnsures) {
+      const eFn = this.bundle.functions[ei];
+      const locals = new Array(eFn.locals).fill(null);
+      args.forEach((a, i) => (locals[i] = a));
+      locals[args.length] = result;
+      const ok = this.runContractChunk(eFn, locals, []);
+      if (!ok) throw new VmTrap(`contract violation: \`ensures\` of ${fn.name} does not hold for the returned value`);
+    }
+  }
+
+  arith(op: number, a: any, b: any, fn: CompiledFn, ip: number): any {
+    if (op === OP.Add && (typeof a === "string" || typeof b === "string")) {
+      return toDisplay(a) + toDisplay(b);
+    }
+    if (typeof a !== "number" || typeof b !== "number") {
+      return this.trap(`arithmetic on non-numbers (${toDisplay(a)} and ${toDisplay(b)})`, fn, ip);
+    }
+    let r: number;
+    switch (op) {
+      case OP.Add: r = a + b; break;
+      case OP.Sub: r = a - b; break;
+      case OP.Mul: r = a * b; break;
+      case OP.Div: {
+        if (b === 0) {
+          if (Number.isInteger(a) && Number.isInteger(b)) return this.trap("division by zero", fn, ip);
+          r = a / b; break;
+        }
+        r = Number.isInteger(a) && Number.isInteger(b) ? Math.trunc(a / b) : a / b;
+        break;
+      }
+      case OP.Mod: {
+        if (b === 0) {
+          if (Number.isInteger(a) && Number.isInteger(b)) return this.trap("remainder by zero", fn, ip);
+          r = a % b; break;
+        }
+        r = a % b;
+        break;
+      }
+      default: r = NaN;
+    }
+    if (!this.release && Number.isInteger(a) && Number.isInteger(b) && Number.isInteger(r)) {
+      if (r < I64_MIN || r > I64_MAX) return this.trap("overflow: arithmetic result exceeds the checked i64 envelope (use wrapping_* / saturating_* methods or --release)", fn, ip);
+    }
+    if (this.release && Number.isInteger(a) && Number.isInteger(b) && Number.isInteger(r)) {
+      return wrapI64(r);
+    }
+    return r;
+  }
+
+  arithW(op: number, a: any, b: any, fn: CompiledFn, ip: number): any {
+    if (typeof a !== "number" || typeof b !== "number") return this.trap("arithmetic on non-numbers", fn, ip);
+    let r: number;
+    switch (op) {
+      case OP.AddW: r = a + b; break;
+      case OP.SubW: r = a - b; break;
+      case OP.MulW: r = a * b; break;
+      case OP.DivW: if (b === 0) return this.trap("division by zero", fn, ip); r = Math.trunc(a / b); break;
+      case OP.ModW: if (b === 0) return this.trap("remainder by zero", fn, ip); r = a % b; break;
+      default: r = NaN;
+    }
+    return Number.isInteger(r) ? wrapI64(r) : r;
+  }
+
+  bitOp(op: number, a: any, b: any, fn: CompiledFn, ip: number): any {
+    if (typeof a !== "number" || typeof b !== "number") return this.trap("bitwise operation on non-integers", fn, ip);
+    const ai = BigInt(Math.trunc(a)), bi = BigInt(Math.trunc(b));
+    let r: bigint;
+    switch (op) {
+      case OP.BitAnd: r = ai & bi; break;
+      case OP.BitOr: r = ai | bi; break;
+      case OP.BitXor: r = ai ^ bi; break;
+      case OP.Shl: {
+        if (bi < 0n || bi >= 64n) return this.trap("shift amount out of range [0, 64)", fn, ip);
+        r = ai << bi; break;
+      }
+      case OP.Shr: {
+        if (bi < 0n || bi >= 64n) return this.trap("shift amount out of range [0, 64)", fn, ip);
+        r = ai >> bi; break;
+      }
+      default: r = 0n;
+    }
+    return Number(r);
+  }
+
+  compare(op: number, a: any, b: any): boolean {
+    if (typeof a === "number" && typeof b === "number") {
+      switch (op) { case OP.Lt: return a < b; case OP.Le: return a <= b; case OP.Gt: return a > b; case OP.Ge: return a >= b; }
+    }
+    if (typeof a === "string" && typeof b === "string") {
+      switch (op) { case OP.Lt: return a < b; case OP.Le: return a <= b; case OP.Gt: return a > b; case OP.Ge: return a >= b; }
+    }
+    return false;
+  }
+
+  toIndex(v: any, fn: CompiledFn, ip: number): number {
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return this.trap(`expected a non-negative integer index, got ${toDisplay(v)}`, fn, ip);
+    return v;
+  }
+
+  lenOf(obj: any, fn: CompiledFn, ip: number): number {
+    if (Array.isArray(obj)) return obj.length;
+    if (obj instanceof Map) return obj.size;
+    if (typeof obj === "string") return [...obj].length;
+    return this.trap(`len() of a value with no length (${toDisplay(obj)})`, fn, ip);
+  }
+
+  index(obj: any, idx: any, fn: CompiledFn, ip: number): any {
+    if (obj instanceof Map) {
+      if (!obj.has(idx)) return this.trap(`no entry found for key ${toDisplay(idx)}`, fn, ip);
+      return obj.get(idx);
+    }
+    const i = this.toIndex(idx, fn, ip);
+    if (Array.isArray(obj)) {
+      if (i >= obj.length) return this.trap(`index out of bounds: the len is ${obj.length} but the index is ${i}`, fn, ip);
+      return obj[i];
+    }
+    if (typeof obj === "string") {
+      const chars = [...obj];
+      if (i >= chars.length) return this.trap(`index out of bounds: the len is ${chars.length} but the index is ${i}`, fn, ip);
+      return chars[i];
+    }
+    if (obj && typeof obj === "object" && "$v" in obj && Array.isArray(obj.a)) {
+      if (i >= obj.a.length) return this.trap("variant index out of bounds", fn, ip);
+      return obj.a[i];
+    }
+    return this.trap(`cannot index a value of type ${toDisplay(obj)}`, fn, ip);
+  }
+
+  storeIndex(obj: any, idx: any, val: any, fn: CompiledFn, ip: number) {
+    const i = this.toIndex(idx, fn, ip);
+    if (Array.isArray(obj)) {
+      if (i >= obj.length) return this.trap(`index out of bounds: the len is ${obj.length} but the index is ${i}`, fn, ip);
+      obj[i] = val;
+      return;
+    }
+    return this.trap("indexed assignment on a non-collection value", fn, ip);
+  }
+
+  loadField(obj: any, name: string, fn: CompiledFn, ip: number): any {
+    if (name === "old" || name === "new" || name === "now") return obj;
+    if (obj === null || obj === undefined) return this.trap(`cannot access field \`${name}\` of ()`, fn, ip);
+    if (typeof obj === "object") {
+      if (name in obj) return obj[name];
+      // tuple-struct numeric fields stored under "0".."n"
+      return this.trap(`no field \`${name}\` on ${obj.$t ?? obj.$v ?? "value"}`, fn, ip);
+    }
+    return this.trap(`cannot access field \`${name}\` on ${toDisplay(obj)}`, fn, ip);
+  }
+
+  loadElem(obj: any, idx: number, fn: CompiledFn, ip: number): any {
+    if (Array.isArray(obj)) {
+      if (idx >= obj.length) return this.trap("tuple index out of bounds", fn, ip);
+      return obj[idx];
+    }
+    if (obj && typeof obj === "object") {
+      if ("$v" in obj && Array.isArray(obj.a)) {
+        if (idx >= obj.a.length) return this.trap("variant field index out of bounds", fn, ip);
+        return obj.a[idx];
+      }
+      const key = String(idx);
+      if (key in obj) return obj[key];
+    }
+    return this.trap("tuple index on a non-tuple value", fn, ip);
+  }
+
+  cast(v: any, target: string, fn: CompiledFn, ip: number): any {
+    const t = target.replace(/^&mut\s|^&/, "").trim();
+    const base = t.includes("<") ? t.slice(0, t.indexOf("<")) : t;
+    if (base === "f32" || base === "f64" || base === "float") {
+      if (typeof v === "number") return v;
+      if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) return this.trap(`cannot cast string to float`, fn, ip); return n; }
+      if (typeof v === "boolean") return v ? 1 : 0;
+      if (typeof v === "string") return v.length ? v.codePointAt(0)! : 0;
+      return this.trap(`cannot cast ${toDisplay(v)} to ${t}`, fn, ip);
+    }
+    if (["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"].includes(base)) {
+      let n: number;
+      if (typeof v === "number") n = Math.trunc(v);
+      else if (typeof v === "boolean") n = v ? 1 : 0;
+      else if (typeof v === "string") {
+        if (v.length === 1) { /* char */ }
+        const p = v.length === 1 ? v.codePointAt(0)! : parseInt(v, 10);
+        if (Number.isNaN(p)) return this.trap("cannot cast string to integer", fn, ip);
+        n = p;
+      } else return this.trap(`cannot cast ${toDisplay(v)} to ${t}`, fn, ip);
+      return wrapToBits(n, base);
+    }
+    if (base === "str" || base === "String" || base === "string") return toDisplay(v);
+    if (base === "char") {
+      if (typeof v === "number") return String.fromCodePoint(Math.trunc(v));
+      if (typeof v === "string" && v.length) return [...v][0];
+      return this.trap(`cannot cast ${toDisplay(v)} to char`, fn, ip);
+    }
+    if (base === "bool") return !!v;
+    return v;
+  }
+
+  callNative(name: string, args: any[], fn: CompiledFn, ip: number): any {
+    switch (name) {
+      case "println_fmt": this.writeOut(formatHattele(args[0] ? String(args[0]) : "", args.slice(1)) + "\n"); return null;
+      case "print_fmt": this.writeOut(formatHattele(args[0] ? String(args[0]) : "", args.slice(1))); return null;
+      case "eprintln_fmt": this.writeErr(formatHattele(args[0] ? String(args[0]) : "", args.slice(1)) + "\n"); return null;
+      case "format_fmt": return formatHattele(args[0] ? String(args[0]) : "", args.slice(1));
+      case "len": return args[0] === undefined ? 0 : this.lenOf(args[0], fn, ip);
+      case "str": return toDisplay(args[0]);
+      case "int": {
+        const v = args[0];
+        if (typeof v === "number") return Math.trunc(v);
+        if (typeof v === "boolean") return v ? 1 : 0;
+        if (typeof v === "string") { const n = parseInt(v, 10); return Number.isNaN(n) ? this.trap(`cannot parse int from "${v}"`, fn, ip) : n; }
+        return this.trap("int() expects a number, string, or bool", fn, ip);
+      }
+      case "float": {
+        const v = args[0];
+        if (typeof v === "number") return v;
+        if (typeof v === "string") { const n = parseFloat(v); return Number.isNaN(n) ? this.trap(`cannot parse float from "${v}"`, fn, ip) : n; }
+        return this.trap("float() expects a number or string", fn, ip);
+      }
+      case "abs": return typeof args[0] === "number" ? Math.abs(args[0]) : this.trap("abs() expects a number", fn, ip);
+      case "min": return args.reduce((m: any, x: any) => (x < m ? x : m));
+      case "max": return args.reduce((m: any, x: any) => (x > m ? x : m));
+      case "sqrt": return typeof args[0] === "number" ? Math.sqrt(args[0]) : this.trap("sqrt() expects a number", fn, ip);
+      case "pow": return Math.pow(Number(args[0]), Number(args[1]));
+      case "input": case "read_line": {
+        if (this.inputPos < this.inputLines.length) return this.inputLines[this.inputPos++];
+        return "";
+      }
+      case "args": return [...(this.opts.args ?? [])];
+      case "exit": throw new ExitSignal(typeof args[0] === "number" ? Math.trunc(args[0]) : 0);
+      case "map_new": return new Map();
+      case "env": return process.env[String(args[0] ?? "")] ?? "";
+      case "env_or": { const v = process.env[String(args[0] ?? "")]; return v === undefined ? String(args[1] ?? "") : v; }
+      case "time_ms": return Date.now();
+      case "sleep_ms": { const end = Date.now() + Math.max(0, Number(args[0]) || 0); while (Date.now() < end) { /* busy-wait: VM is synchronous */ } return null; }
+      case "random_i64": {
+        const n = Number(args[0]);
+        if (!Number.isInteger(n) || n <= 0) return this.trap("random_i64() expects a positive integer bound", fn, ip);
+        return Math.floor(Math.random() * n);
+      }
+      case "panic": return this.trap(typeof args[0] === "string" ? args[0] : toDisplay(args[0]), fn, ip);
+      default: return this.trap(`unknown native \`${name}\``, fn, ip);
+    }
+  }
+
+  callMethod(receiver: any, name: string, args: any[], fn: CompiledFn, ip: number): any {
+    if (receiver instanceof Map) {
+      switch (name) {
+        case "len": return receiver.size;
+        case "is_empty": return receiver.size === 0;
+        case "insert": {
+          const had = receiver.has(args[0]);
+          const prev = receiver.get(args[0]);
+          receiver.set(args[0], args[1]);
+          return had ? makeVariant("Some", [prev]) : makeVariant("None", []);
+        }
+        case "get": return receiver.has(args[0]) ? makeVariant("Some", [receiver.get(args[0])]) : makeVariant("None", []);
+        case "remove": {
+          if (!receiver.has(args[0])) return makeVariant("None", []);
+          const v = receiver.get(args[0]); receiver.delete(args[0]);
+          return makeVariant("Some", [v]);
+        }
+        case "contains_key": return receiver.has(args[0]);
+        case "keys": return [...receiver.keys()];
+        case "values": return [...receiver.values()];
+        case "clear": receiver.clear(); return null;
+        case "clone": return new Map(receiver);
+        default: return this.trap(`no method \`${name}\` found for Map`, fn, ip);
+      }
+    }
+    // struct / trait methods by $t
+    if (receiver && typeof receiver === "object" && "$t" in receiver) {
+      const direct = this.byName.get(`${receiver.$t}::${name}`);
+      if (direct) {
+        if (!this.release && direct.contractRequires !== undefined) this.checkRequires(direct, [receiver, ...args]);
+        return { __callFn: direct.idx, __args: [receiver, ...args], __upvals: [] };
+      }
+      // trait default fallback: any Trait::name
+      for (const [k, f] of this.byName) {
+        if (k.endsWith(`::${name}`) && f.owner && f.owner !== receiver.$t) {
+          return { __callFn: f.idx, __args: [receiver, ...args], __upvals: [] };
+        }
+      }
+    }
+    return this.nativeMethod(receiver, name, args, fn, ip);
+  }
+
+  private nativeMethod(receiver: any, name: string, args: any[], fn: CompiledFn, ip: number): any {
+    const r = receiver;
+    const invoke = (cal: any, a: any[]) => this.invokeCallable(cal, a);
+    const variantOf = () => (r && typeof r === "object" && "$v" in r ? r.$v : null);
+    switch (name) {
+      case "len": return this.lenOf(r, fn, ip);
+      case "is_empty": return this.lenOf(r, fn, ip) === 0;
+      case "push": {
+        if (Array.isArray(r)) { r.push(args[0]); return null; }
+        return this.trap("push on a non-Vec value", fn, ip);
+      }
+      case "pop": {
+        if (Array.isArray(r)) { if (!r.length) return makeVariant("None", []); return makeVariant("Some", [r.pop()]); }
+        return this.trap("pop on a non-Vec value", fn, ip);
+      }
+      case "insert": {
+        if (Array.isArray(r)) { const i = this.toIndex(args[0], fn, ip); if (i > r.length) return this.trap("insert index out of bounds", fn, ip); r.splice(i, 0, args[1]); return null; }
+        return this.trap("insert on a non-Vec value", fn, ip);
+      }
+      case "get": {
+        const i = typeof args[0] === "number" ? Math.trunc(args[0]) : NaN;
+        if (Array.isArray(r)) return i >= 0 && i < r.length ? makeVariant("Some", [r[i]]) : makeVariant("None", []);
+        if (typeof r === "string") { const cs = [...r]; return i >= 0 && i < cs.length ? makeVariant("Some", [cs[i]]) : makeVariant("None", []); }
+        return makeVariant("None", []);
+      }
+      case "first": return Array.isArray(r) && r.length ? makeVariant("Some", [r[0]]) : makeVariant("None", []);
+      case "last": return Array.isArray(r) && r.length ? makeVariant("Some", [r[r.length - 1]]) : makeVariant("None", []);
+      case "iter": case "into_iter": case "cloned": case "copied": case "collect": case "to_owned": case "clone": case "to_vec": case "as_slice":
+        if (Array.isArray(r)) return [...r];
+        return r;
+      case "chars": return typeof r === "string" ? [...r] : this.trap("chars() on a non-string", fn, ip);
+      case "split": {
+        if (typeof r !== "string") return this.trap("split on a non-string", fn, ip);
+        const sep = args[0] === undefined ? " " : String(args[0]);
+        return sep === "" ? [...r] : r.split(sep);
+      }
+      case "split_whitespace": return typeof r === "string" ? r.split(/\s+/).filter((s) => s.length > 0) : this.trap("split_whitespace on a non-string", fn, ip);
+      case "lines": return typeof r === "string" ? r.split(/\r?\n/) : this.trap("lines on a non-string", fn, ip);
+      case "trim": return String(r).trim();
+      case "trim_start": return String(r).trimStart();
+      case "trim_end": return String(r).trimEnd();
+      case "to_lowercase": return String(r).toLowerCase();
+      case "to_uppercase": return String(r).toUpperCase();
+      case "contains": {
+        if (Array.isArray(r)) return r.some((x) => eqVal(x, args[0]));
+        if (typeof r === "string") return r.includes(String(args[0]));
+        return false;
+      }
+      case "starts_with": return typeof r === "string" && r.startsWith(String(args[0]));
+      case "ends_with": return typeof r === "string" && r.endsWith(String(args[0]));
+      case "replace": return String(r).split(String(args[0] ?? "")).join(String(args[1] ?? ""));
+      case "repeat": {
+        const n = this.toIndex(args[0], fn, ip);
+        if (typeof r === "string") return r.repeat(n);
+        if (Array.isArray(r)) { const out: any[] = []; for (let i = 0; i < n; i++) out.push(...r); return out; }
+        return this.trap("repeat() on an unsupported value", fn, ip);
+      }
+      case "is_alphabetic": return typeof r === "string" && [...r].length > 0 && [...r].every((c) => /[\p{L}]/u.test(c));
+      case "is_numeric": return typeof r === "string" && [...r].length > 0 && [...r].every((c) => /[0-9]/.test(c));
+      case "is_whitespace": return typeof r === "string" && [...r].length > 0 && [...r].every((c) => /\s/.test(c));
+      case "is_ascii_alphabetic": return typeof r === "string" && /^[A-Za-z]+$/.test(r);
+      case "is_ascii_digit": return typeof r === "string" && /^[0-9]+$/.test(r);
+      case "parse": {
+        if (typeof r !== "string") return makeVariant("Err", ["parse on non-string"]);
+        const t = r.trim();
+        const asInt = /^[+-]?\d+$/.test(t);
+        if (asInt) return makeVariant("Ok", [parseInt(t, 10)]);
+        const f = Number(t);
+        if (!Number.isNaN(f) && t !== "") return makeVariant("Ok", [f]);
+        return makeVariant("Err", [`cannot parse "${r}"`]);
+      }
+      case "join": {
+        if (!Array.isArray(r)) return this.trap("join on a non-Vec value", fn, ip);
+        return r.map((x) => toDisplay(x)).join(String(args[0] ?? ""));
+      }
+      case "map": {
+        if (!Array.isArray(r) && typeof r !== "string") return this.trap("map on an unsupported value", fn, ip);
+        const arr = Array.isArray(r) ? r : [...r];
+        return arr.map((x) => invoke(args[0], [x]));
+      }
+      case "filter": {
+        if (!Array.isArray(r)) return this.trap("filter on a non-Vec value", fn, ip);
+        return r.filter((x) => invoke(args[0], [x]));
+      }
+      case "fold": {
+        if (!Array.isArray(r)) return this.trap("fold on a non-Vec value", fn, ip);
+        let acc = args[0];
+        for (const x of r) acc = invoke(args[1], [acc, x]);
+        return acc;
+      }
+      case "reduce": {
+        if (!Array.isArray(r) || !r.length) return this.trap("reduce of an empty collection", fn, ip);
+        let acc = r[0];
+        for (let i = 1; i < r.length; i++) acc = invoke(args[0], [acc, r[i]]);
+        return acc;
+      }
+      case "sum": {
+        if (!Array.isArray(r)) return this.trap("sum on a non-Vec value", fn, ip);
+        return r.reduce((a: number, x: any) => a + (typeof x === "number" ? x : 0), 0);
+      }
+      case "count": {
+        if (Array.isArray(r)) return r.length;
+        if (typeof r === "string") return [...r].length;
+        return this.lenOf(r, fn, ip);
+      }
+      case "find": {
+        if (!Array.isArray(r)) return makeVariant("None", []);
+        const f = r.find((x) => invoke(args[0], [x]));
+        return f === undefined ? makeVariant("None", []) : makeVariant("Some", [f]);
+      }
+      case "any": {
+        if (!Array.isArray(r)) return false;
+        return r.some((x) => invoke(args[0], [x]));
+      }
+      case "all": {
+        if (!Array.isArray(r)) return true;
+        return r.every((x) => invoke(args[0], [x]));
+      }
+      case "min": {
+        if (Array.isArray(r)) {
+          if (!r.length) return makeVariant("None", []);
+          let m = r[0];
+          for (const x of r) if (x < m) m = x;
+          return m;
+        }
+        return Math.min(Number(r), Number(args[0]));
+      }
+      case "max": {
+        if (Array.isArray(r)) {
+          if (!r.length) return makeVariant("None", []);
+          let m = r[0];
+          for (const x of r) if (x > m) m = x;
+          return m;
+        }
+        return Math.max(Number(r), Number(args[0]));
+      }
+      case "min_by": case "max_by": {
+        if (!Array.isArray(r) || !r.length) return makeVariant("None", []);
+        let best = r[0];
+        for (const x of r) {
+          const c = invoke(args[0], [x, best]);
+          if (name === "min_by" ? c < 0 : c > 0) best = x;
+        }
+        return best;
+      }
+      case "sort": {
+        if (!Array.isArray(r)) return this.trap("sort on a non-Vec value", fn, ip);
+        r.sort(cmpVal);
+        return null;
+      }
+      case "sort_by": {
+        if (!Array.isArray(r)) return this.trap("sort_by on a non-Vec value", fn, ip);
+        r.sort((a, b) => {
+          const c = invoke(args[0], [a, b]);
+          if (typeof c === "number") return c;
+          if (typeof c === "boolean") return c ? -1 : 1;
+          return 0;
+        });
+        return null;
+      }
+      case "sort_by_key": {
+        if (!Array.isArray(r)) return this.trap("sort_by_key on a non-Vec value", fn, ip);
+        const keyed = r.map((x) => [invoke(args[0], [x]), x] as const);
+        keyed.sort((a, b) => cmpVal(a[0], b[0]));
+        r.length = 0; r.push(...keyed.map((k) => k[1]));
+        return null;
+      }
+      case "reverse": {
+        if (!Array.isArray(r)) return this.trap("reverse on a non-Vec value", fn, ip);
+        r.reverse();
+        return null;
+      }
+      case "retain": {
+        if (!Array.isArray(r)) return this.trap("retain on a non-Vec value", fn, ip);
+        for (let i = r.length - 1; i >= 0; i--) if (!invoke(args[0], [r[i]])) r.splice(i, 1);
+        return null;
+      }
+      case "enumerate": {
+        if (!Array.isArray(r)) return this.trap("enumerate on a non-Vec value", fn, ip);
+        return r.map((x, i) => [i, x]);
+      }
+      case "zip": {
+        if (!Array.isArray(r) || !Array.isArray(args[0])) return this.trap("zip expects two collections", fn, ip);
+        const other = args[0];
+        const n = Math.min(r.length, other.length);
+        const out: any[] = [];
+        for (let i = 0; i < n; i++) out.push([r[i], other[i]]);
+        return out;
+      }
+      case "abs": return typeof r === "number" ? Math.abs(r) : this.trap("abs on a non-number", fn, ip);
+      case "sqrt": return typeof r === "number" ? Math.sqrt(r) : this.trap("sqrt on a non-number", fn, ip);
+      case "floor": return Math.floor(Number(r));
+      case "ceil": return Math.ceil(Number(r));
+      case "round": return Math.round(Number(r));
+      case "trunc": return Math.trunc(Number(r));
+      case "fract": { const x = Number(r); return x - Math.trunc(x); }
+      case "sin": return Math.sin(Number(r));
+      case "cos": return Math.cos(Number(r));
+      case "tan": return Math.tan(Number(r));
+      case "ln": return Math.log(Number(r));
+      case "log2": return Math.log2(Number(r));
+      case "log10": return Math.log10(Number(r));
+      case "exp": return Math.exp(Number(r));
+      case "powi": return Math.pow(Number(r), Number(args[0]));
+      case "powf": return Math.pow(Number(r), Number(args[0]));
+      case "pow": return Math.pow(Number(r), Number(args[0]));
+      case "signum": return Math.sign(Number(r));
+      case "clamp": {
+        const lo = Number(args[0]), hi = Number(args[1]);
+        return Math.min(hi, Math.max(lo, Number(r)));
+      }
+      case "is_nan": return typeof r === "number" && Number.isNaN(r);
+      case "is_infinite": return typeof r === "number" && !Number.isFinite(r);
+      case "is_finite": return typeof r === "number" && Number.isFinite(r);
+      case "gcd": { let a = Math.abs(Math.trunc(Number(r))), b = Math.abs(Math.trunc(Number(args[0]))); while (b) { const t = a % b; a = b; b = t; } return a; }
+      case "lcm": {
+        const a = Math.abs(Math.trunc(Number(r))), b = Math.abs(Math.trunc(Number(args[0])));
+        if (!a || !b) return 0;
+        let x = a, y = b;
+        while (y) { const t = x % y; x = y; y = t; }
+        return (a / x) * b;
+      }
+      case "rem_euclid": { const a = Math.trunc(Number(r)), b = Math.trunc(Number(args[0])); const m = ((a % b) + Math.abs(b)) % Math.abs(b); return b < 0 ? m - Math.abs(b) : m; }
+      case "div_euclid": { const a = Math.trunc(Number(r)), b = Math.trunc(Number(args[0])); return Math.floor(a / b); }
+      case "wrapping_add": return this.arithW(OP.AddW, r, args[0], fn, ip);
+      case "wrapping_sub": return this.arithW(OP.SubW, r, args[0], fn, ip);
+      case "wrapping_mul": return this.arithW(OP.MulW, r, args[0], fn, ip);
+      case "wrapping_div": return this.arithW(OP.DivW, r, args[0], fn, ip);
+      case "wrapping_rem": return this.arithW(OP.ModW, r, args[0], fn, ip);
+      case "wrapping_neg": return typeof r === "number" ? wrapI64(-r) : r;
+      case "saturating_add": return clampI64(Number(r) + Number(args[0]));
+      case "saturating_sub": return clampI64(Number(r) - Number(args[0]));
+      case "saturating_mul": return clampI64(Number(r) * Number(args[0]));
+      case "saturating_div": { if (Number(args[0]) === 0) return this.trap("division by zero", fn, ip); return clampI64(Math.trunc(Number(r) / Number(args[0]))); }
+      case "saturating_neg": return clampI64(-Number(r));
+      case "cmp": return cmpVal(r, args[0]);
+      case "partial_cmp": return cmpVal(r, args[0]);
+      case "to_string": return toDisplay(r);
+      case "as_str": return typeof r === "string" ? r : toDisplay(r);
+      case "is_some": return variantOf() === "Some";
+      case "is_none": return variantOf() === "None";
+      case "is_ok": return variantOf() === "Ok";
+      case "is_err": return variantOf() === "Err";
+      case "unwrap": {
+        const v = variantOf();
+        if (v === "Some" || v === "Ok") return r.a?.[0] ?? null;
+        if (v === "None") return this.trap("called `Option::unwrap()` on a `None` value", fn, ip);
+        if (v === "Err") return this.trap(`called \`Result::unwrap()\` on an \`Err\` value: ${toDisplay(r.a?.[0])}`, fn, ip);
+        return r;
+      }
+      case "expect": {
+        const v = variantOf();
+        if (v === "Some" || v === "Ok") return r.a?.[0] ?? null;
+        return this.trap(String(args[0] ?? "expect failed"), fn, ip);
+      }
+      case "unwrap_or": {
+        const v = variantOf();
+        if (v === "Some" || v === "Ok") return r.a?.[0] ?? null;
+        if (v === "None" || v === "Err") return args[0] ?? null;
+        return r;
+      }
+      case "unwrap_or_else": {
+        const v = variantOf();
+        if (v === "Some" || v === "Ok") return r.a?.[0] ?? null;
+        return invoke(args[0], [r.a?.[0]]);
+      }
+      case "ok": {
+        const v = variantOf();
+        if (v === "Ok") return makeVariant("Some", [r.a?.[0]]);
+        if (v === "Err") return makeVariant("None", []);
+        return r;
+      }
+      case "map": {
+        const v = variantOf();
+        if (v === "Some" || v === "Ok") return makeVariant(v, [invoke(args[0], [r.a?.[0]])]);
+        if (v === "None" || v === "Err") return r;
+        return this.trap("map on an unsupported value", fn, ip);
+      }
+      case "and_then": {
+        const v = variantOf();
+        if (v === "Some" || v === "Ok") return invoke(args[0], [r.a?.[0]]);
+        return r;
+      }
+      case "flatten": {
+        const v = variantOf();
+        if ((v === "Some" || v === "Ok") && r.a?.[0] && typeof r.a[0] === "object" && "$v" in r.a[0]) return r.a[0];
+        return r;
+      }
+      case "get_or_insert": return r;
+      default:
+        if (r && typeof r === "object" && "$t" in r) return this.trap(`no method \`${name}\` found for type ${r.$t}`, fn, ip);
+        return this.trap(`no method \`${name}\` found for value ${toDisplay(r)}`, fn, ip);
+    }
+  }
+
+  run(): { value: any; stdout: string; stderr: string; exitCode: number } {
+    try {
+      const value = this.runMain();
+      return { value, stdout: this.stdout, stderr: this.stderr, exitCode: 0 };
+    } catch (e) {
+      if (e instanceof ExitSignal) return { value: null, stdout: this.stdout, stderr: this.stderr, exitCode: e.code };
+      throw e;
+    }
+  }
+}
+
+function cmpVal(a: any, b: any): number {
+  if (a === b) return 0;
+  if (typeof a === "number" && typeof b === "number") return a < b ? -1 : 1;
+  if (typeof a === "string" && typeof b === "string") return a < b ? -1 : 1;
+  const sa = toDisplay(a), sb = toDisplay(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+function clampI64(v: number): number {
+  if (v > I64_MAX) return I64_MAX;
+  if (v < I64_MIN) return I64_MIN;
+  return v;
+}
+function shallowClone(v: any): any {
+  if (Array.isArray(v)) return [...v];
+  if (v && typeof v === "object") return { ...v };
+  return v;
+}
+export function wrapToBits(n: number, typeName: string): number {
+  const bits: Record<string, number> = { i8: 8, i16: 16, i32: 32, i64: 54, u8: 8, u16: 16, u32: 32, u64: 54, usize: 54, isize: 54, int: 54 };
+  const signedMap: Record<string, boolean> = { i8: true, i16: true, i32: true, i64: true, u8: false, u16: false, u32: false, u64: false, usize: false, isize: true, int: true };
+  const bitsN = bits[typeName] ?? 54;
+  const mod = 1n << BigInt(bitsN);
+  let r = ((BigInt(Math.trunc(n)) % mod) + mod) % mod;
+  if (signedMap[typeName] && r >= (1n << BigInt(bitsN - 1))) r -= mod;
+  return Number(r);
+}
+
+export function serializeBundle(bundle: Bundle): string {
+  const plain = {
+    main: bundle.main,
+    structs: bundle.structs,
+    variants: bundle.variants,
+    release: bundle.release,
+    source: bundle.source,
+    functions: bundle.functions.map((f) => ({
+      name: f.name, idx: f.idx, params: f.params, locals: f.locals,
+      code: f.code, consts: f.consts, lines: f.lines, upCount: f.upCount,
+      contractRequires: f.contractRequires, contractEnsures: f.contractEnsures,
+      isMain: f.isMain,
+    })),
+  };
+  return JSON.stringify(plain);
+}
+export function deserializeBundle(json: string): Bundle {
+  const plain = JSON.parse(json);
+  return plain as Bundle;
+}

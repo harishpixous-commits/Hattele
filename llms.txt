@@ -1,0 +1,48 @@
+# Hattele
+
+> Hattele is a Rust-like systems programming language with built-in mathematical verification (contracts, proof obligations for overflow/division/indexing, ghost invariants, termination measures), an ownership move-checker, two execution backends (checked bytecode VM and JIT native transpiler with identical output), and agent-native tooling: structured JSON diagnostics, a persistent compile daemon, and an MCP server — built for all AI coding agents (Claude, Codex, Gemini, Copilot, Cursor, Aider), not one vendor.
+
+Hattele source files use `.ht`. Programs are checked, verified, and run with:
+
+- `hattele run <file.ht>` / `hattele run --native <file.ht>` (outputs identical)
+- `hattele check <files...> --json` and `hattele verify <file> --json` (structured diagnostics + obligations)
+- `hattele fmt <file>`, `hattele build <file> [--target js] [--exe]`, `hattele repl`, `hattele disasm`
+- `hattele serve` (newline JSON-RPC daemon, content-hash cached) and `hattele mcp` (Model Context Protocol server: tools `hattele_check`, `hattele_run`, `hattele_verify`, `hattele_format`, `hattele_disasm`, `hattele_symbols`), with client configs in `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`
+- Run with Bun: `bun run src/cli.ts <cmd>` (Windows: `bun.cmd` if the ps1 shim is blocked)
+
+Language essentials: Rust-shaped `fn/struct/enum/impl/trait/match`, closures, ranges, `as` casts, `?`, generics (erased), `Vec/Option/Result/Map`, macros (`println! vec! assert! assert_eq! prove!{}`), and contracts:
+
+```hattele
+#[total]
+fn at(&self, i: i64) -> i64
+    requires { i >= 0 && i < len(self.data) }
+    ensures { result >= 0 }
+{ self.data[i] }
+```
+
+Non-Copy values move (use-after-move is a compile error); integers are exact within ±(2⁵³−1); the verifier reports obligations as proved/failed/unknown. Warm agent-loop compiles measure ~0.03–0.7 ms for small programs (see BENCHMARKS.md for measured numbers and caveats).
+
+## Docs
+
+- [Language specification](docs/SPEC.md): full grammar, types, semantics, verification model, diagnostics codes
+- [Agent daemon protocol](docs/AGENT.md): `hattele serve` JSON-RPC methods and MCP tools
+- [Shared agent instructions](AGENTS.md): commands, workflow, layout, rules for any coding agent
+- [Benchmarks](BENCHMARKS.md): measured compile/runtime numbers with methodology and caveats
+- [README](README.md): quick start, language tour, architecture
+
+## Examples
+
+- [hello](examples/hello.ht)
+- [fib with contracts](examples/fib.ht)
+- [features tour](examples/features.ht)
+- [shapes, enums and traits](examples/shapes.ht)
+- [Vec contracts](examples/vec_contracts.ht)
+- [ghost invariants](examples/even_ghost.ht)
+- [primes sieve](examples/primes.ht)
+- [word frequency](examples/word_frequency.ht)
+- [closures](examples/closures.ht)
+- [input loop](examples/input.ht)
+
+## Skill
+
+- [Hattele Agent Skill](skills/hattele/SKILL.md): portable skill for Claude and other skills-compatible agents

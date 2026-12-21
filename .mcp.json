@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "hattele": {
+      "command": "bun",
+      "args": ["run", "src/cli.ts", "mcp"],
+      "env": {}
+    }
+  }
+}

@@ -1,0 +1,55 @@
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Point {
+    pub fn new(x: i64, y: i64) -> Point {
+        Point { x, y }
+    }
+    pub fn sum(&self) -> i64 {
+        self.x + self.y
+    }
+    pub fn move_by(&mut self, dx: i64, dy: i64) {
+        self.x += dx;
+        self.y += dy;
+    }
+}
+
+enum Shape {
+    Circle(i64),
+    Rect(i64, i64),
+    Dot,
+}
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Shape::Circle(r) => r * r * 3,
+        Shape::Rect(w, h) => w * h,
+        Shape::Dot() => 0,
+    }
+}
+
+fn main() {
+    let mut p = Point::new(3, 4);
+    println!("sum={}", p.sum());
+    p.move_by(10, 20);
+    println!("moved sum={}", p.sum());
+    println!("areas {} {} {}", area(Shape::Circle(2)), area(Shape::Rect(3, 5)), area(Shape::Dot));
+    let mut v: Vec<i64> = vec![1, 2, 3];
+    v.push(4);
+    let doubled = v.iter().map(|x| x * 2).collect::<Vec<i64>>();
+    println!("len={} doubled={:?}", v.len(), doubled);
+    let mut total: i64 = 0;
+    for i in 0..=10 {
+        total += i;
+    }
+    println!("sum 0..=10 = {}", total);
+    let opt: Option<i64> = Some(42);
+    match opt {
+        Some(x) => println!("got {}", x),
+        None => println!("none"),
+    }
+    let add5 = |x: i64| x + 5;
+    println!("add5(37) = {}", add5(37));
+}

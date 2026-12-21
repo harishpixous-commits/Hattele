@@ -1,0 +1,17 @@
+fn main() {
+    let factor: i64 = 3;
+    let triple = |x: i64| x * factor;
+    println!("triple(7) = {}", triple(7));
+    let mut total: i64 = 0;
+    let mut add = |n: i64| {
+        total += n;
+    };
+    add(5);
+    add(37);
+    println!("total = {}", total);
+    let mut v: Vec<i64> = vec![1, 2, 3, 4];
+    let squares = v.iter().map(|x| x * x).collect::<Vec<i64>>();
+    let big = squares.iter().filter(|x| *x > 5).collect::<Vec<i64>>();
+    println!("squares={:?} big={:?}", squares, big);
+    println!("sum={}", squares.iter().sum());
+}

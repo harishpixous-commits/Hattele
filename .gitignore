@@ -1,0 +1,16 @@
+# Build artifacts (Bun standalone binaries are ~110 MB — never commit)
+dist/
+.hattele-build/
+.hattele-native/
+*.exe
+*.htb
+
+# Test scratch
+test/_tmp_*
+test/_native_tmp_*
+
+# Generic
+node_modules/
+coverage/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,50 @@
+const TEXT: str = "The rain fell on the roof, and the rain fell on the road. The road was long, and the night was longer. Was anyone still awake? Only the lighthouse keeper was!";
+
+struct WordCount {
+    word: str,
+    count: i64,
+}
+
+fn normalize(word: str) -> str {
+    let kept = word.chars().filter(|c| c.is_alphabetic()).collect::<Vec<char>>();
+    let mut out: str = "";
+    for ch in kept.iter() {
+        out += ch.to_lowercase();
+    }
+    out
+}
+
+fn count_words(words: Vec<str>) -> Vec<WordCount> {
+    let mut counts: Vec<WordCount> = vec![];
+    for word in words.iter() {
+        let mut found: bool = false;
+        let mut i: i64 = 0;
+        while i < counts.len() {
+            if counts[i].word == word {
+                counts[i].count += 1;
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found {
+            counts.push(WordCount { word, count: 1 });
+        }
+    }
+    counts
+}
+
+fn main() {
+    let words = TEXT.split_whitespace().map(normalize).collect::<Vec<str>>();
+    let letters: i64 = words.iter().map(|w| w.len()).sum();
+    println!("Words: {}", words.len());
+    println!("Average word length: {:.2}", (letters as f64 / words.len()) as f64);
+    let counts = count_words(words);
+    let mut rank: i64 = 0;
+    for entry in counts.iter() {
+        if rank < 5 {
+            println!("{}. {:<12} {}", rank + 1, entry.word, "#".repeat(entry.count));
+        }
+        rank += 1;
+    }
+}

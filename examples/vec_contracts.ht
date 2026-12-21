@@ -1,0 +1,36 @@
+struct Ints {
+    data: Vec<i64>,
+}
+
+impl Ints {
+    pub fn new() -> Ints {
+        Ints { data: vec![] }
+    }
+    pub fn push(&mut self, value: i64) {
+        self.data.push(value);
+    }
+    pub fn len(&self) -> i64 {
+        self.data.len()
+    }
+        #[total]
+pub fn at(&self, index: i64) -> i64
+        requires { index >= 0 && index < len(self.data) }
+        ensures { result >= 0 } {
+        self.data[index]
+    }
+    pub fn sum(&self) -> i64 {
+        let mut total: i64 = 0;
+        for v in self.data.iter() {
+            total += v;
+        }
+        total
+    }
+}
+
+fn main() {
+    let mut v = Ints::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    println!("len={} at(1)={} sum={}", v.len(), v.at(1), v.sum());
+}
