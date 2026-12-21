@@ -109,10 +109,19 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   with `json_parse(s) -> Result<Json, str>` and `json_stringify(v) -> str`. Match on variants as usual.
 - Backend servers (native backend only): `serve(port, handler)` starts an HTTP server
   (Bun runtime). `handler` receives a `Request` value with fields `method`, `path`,
-  `query`, `body`, `headers`, and returns a `str` response body (200, text/plain).
-  On the VM backend `serve` is a compile-checked call that traps at runtime with a
-  clear error — run backend programs with `--native` or as `--exe` builds.
-  See `examples/backend.ht`.
+  `query`, `body`, `headers`, and returns a response: a `str` (200 text/plain), a
+  `Json` value (200 application/json), or a `Response` built by `respond(status, body)`,
+  `html_response(body)`, `json_response(v)`, or `file_response(path)` (static files
+  with content type by extension, 404 when missing). The response helpers also work
+  on the VM (pure values); `serve` itself traps on the VM with a clear error — run
+  backend programs with `--native` or as `--exe` builds. See `examples/backend.ht`
+  and `examples/webapp.ht`.
+- Database (native backend only, synchronous SQLite via Bun): `db_open(path) -> Db`,
+  `db_exec(db, sql) -> Result<(), str>` (DDL/multi-statement, incl.
+  `PRAGMA journal_mode=WAL` for synced/WAL durability), `db_run(db, sql, params)`,
+  `db_query(db, sql) -> Result<Vec<Map<str, Json>>, str>`, `db_query_p(...)` with
+  `Vec<Json>` bound parameters, `db_close(db)`. All calls are synchronous; errors are
+  `Err(str)` values, never throws. On the VM these trap with a clear error.
 - Ownership: non-Copy values (structs, enums, `Vec`, `Map`, `String`/`str` variables,
   closures) *move* when passed by value to a function, bound by `let`, assigned, or
   placed in a tuple/array/struct literal. Use after a definite move is a compile error

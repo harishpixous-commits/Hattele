@@ -10,6 +10,7 @@ import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const PRELUDE = String.raw`
 import { readFileSync, writeFileSync } from "node:fs";
+const __sqlite = await import("bun:sqlite").catch(() => null);
 const __argv = (process.argv[1] && /\.(mjs|cjs|js|ts)$/.test(process.argv[1])) ? process.argv.slice(2) : process.argv.slice(1);
 let __inLines = null, __inPos = 0;
 function __input() {
@@ -159,6 +160,8 @@ function __serve(port, handler) {
         req.headers.forEach(function (value, key) { headers[key] = value; });
         const request = { $t: "Request", method: req.method, path: url.pathname, query: url.search.slice(1), body: body, headers: headers };
         const r = handler(request);
+        if (r && typeof r === "object" && r.$t === "Response") return new Response(r.body, { status: r.status, headers: { "content-type": r.contentType } });
+        if (r && typeof r === "object" && "$v" in r) return new Response(__jsonStringify(r), { headers: { "content-type": "application/json" } });
         return new Response(typeof r === "string" ? r : __disp(r), { headers: { "content-type": "text/plain; charset=utf-8" } });
       } catch (e) {
         return new Response("internal error: " + String((e && e.message) || e), { status: 500 });
@@ -167,6 +170,35 @@ function __serve(port, handler) {
   });
   process.stdout.write("hattele listening on port " + server.port + "\n");
   return null;
+}
+function __dbOpen(path) {
+  if (!__sqlite) throw new Error("db_open() requires the Bun runtime (bun:sqlite) — run with --native or build with --exe");
+  return new __sqlite.Database(String(path ?? ""));
+}
+function __dbExec(db, sql) { try { db.exec(String(sql ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __dbRun(db, sql, params) { try { db.prepare(String(sql ?? "")).run(...(params ?? []).map(__fromJson)); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __rowsToHattele(rows) {
+  return rows.map(function (row) {
+    const m = new Map();
+    for (const k of Object.keys(row)) m.set(k, __toJson(row[k]));
+    return m;
+  });
+}
+function __dbQuery(db, sql) { try { return __variant("Ok", __rowsToHattele(db.query(String(sql ?? "")).all())); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __dbQueryP(db, sql, params) { try { return __variant("Ok", __rowsToHattele(db.query(String(sql ?? "")).all(...(params ?? []).map(__fromJson)))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __dbClose(db) { try { db.close(); } catch (e) {} return null; }
+function __respond(status, body) { return { $t: "Response", status: Number(status) || 0, body: String(body ?? ""), contentType: "text/plain; charset=utf-8" }; }
+function __htmlResponse(body) { return { $t: "Response", status: 200, body: String(body ?? ""), contentType: "text/html; charset=utf-8" }; }
+function __jsonResponse(v) { return { $t: "Response", status: 200, body: __jsonStringify(v), contentType: "application/json" }; }
+function __contentTypeFor(p) {
+  const ext = String(p).slice(String(p).lastIndexOf(".") + 1).toLowerCase();
+  const types = { html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json", svg: "image/svg+xml", ico: "image/x-icon", txt: "text/plain; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", woff2: "font/woff2" };
+  return types[ext] || "application/octet-stream";
+}
+function __fileResponse(p) {
+  const path = String(p ?? "");
+  try { return { $t: "Response", status: 200, body: readFileSync(path, "utf8"), contentType: __contentTypeFor(path) }; }
+  catch (e) { return { $t: "Response", status: 404, body: "not found: " + path, contentType: "text/plain; charset=utf-8" }; }
 }
 function __len(o) {
   if (Array.isArray(o)) return o.length;
@@ -1162,6 +1194,16 @@ class Transpiler {
       case "json_parse": return `__jsonParse(${args[0] ?? '""'})`;
       case "json_stringify": return `__jsonStringify(${args[0] ?? "null"})`;
       case "serve": return `__serve(${args[0] ?? "3000"}, ${args[1] ?? "null"})`;
+      case "db_open": return `__dbOpen(${args[0] ?? '"app.db"'})`;
+      case "db_exec": return `__dbExec(${args[0] ?? "null"}, ${args[1] ?? '""'})`;
+      case "db_run": return `__dbRun(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "db_query": return `__dbQuery(${args[0] ?? "null"}, ${args[1] ?? '""'})`;
+      case "db_query_p": return `__dbQueryP(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "db_close": return `__dbClose(${args[0] ?? "null"})`;
+      case "respond": return `__respond(${args[0] ?? "200"}, ${args[1] ?? '""'})`;
+      case "html_response": return `__htmlResponse(${args[0] ?? '""'})`;
+      case "json_response": return `__jsonResponse(${args[0] ?? "null"})`;
+      case "file_response": return `__fileResponse(${args[0] ?? '""'})`;
       default: return null;
     }
   }

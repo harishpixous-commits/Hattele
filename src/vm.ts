@@ -889,6 +889,29 @@ export class VM {
       case "serve": {
         return this.trap("serve() requires the native backend — run with --native or build with --exe", fn, ip);
       }
+      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": {
+        return this.trap(`${name}() requires the native backend (synchronous SQLite via Bun) — run with --native or build with --exe`, fn, ip);
+      }
+      case "respond": {
+        return { $t: "Response", status: Number(args[0]) || 0, body: String(args[1] ?? ""), contentType: "text/plain; charset=utf-8" };
+      }
+      case "html_response": {
+        return { $t: "Response", status: 200, body: String(args[0] ?? ""), contentType: "text/html; charset=utf-8" };
+      }
+      case "json_response": {
+        return { $t: "Response", status: 200, body: JSON.stringify(fromJsonValue(args[0])) ?? "null", contentType: "application/json" };
+      }
+      case "file_response": {
+        const p = String(args[0] ?? "");
+        const ext = p.slice(p.lastIndexOf(".") + 1).toLowerCase();
+        const types: Record<string, string> = { html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json", svg: "image/svg+xml", ico: "image/x-icon", txt: "text/plain; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", woff2: "font/woff2" };
+        try {
+          const body = readFileSync(p, "utf8");
+          return { $t: "Response", status: 200, body, contentType: types[ext] ?? "application/octet-stream" };
+        } catch {
+          return { $t: "Response", status: 404, body: "not found: " + p, contentType: "text/plain; charset=utf-8" };
+        }
+      }
       case "panic": return this.trap(typeof args[0] === "string" ? args[0] : toDisplay(args[0]), fn, ip);
       default: return this.trap(`unknown native \`${name}\``, fn, ip);
     }

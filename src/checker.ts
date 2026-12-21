@@ -467,7 +467,7 @@ export class Checker {
           const f = this.findVariant(e.name)!;
           ty = f.enumName === "Option" ? "Option<unknown>" : f.enumName === "Result" ? "Result<unknown, unknown>" : f.enumName;
         } else if (this.fns.has(e.name) || this.methodsHas(e.name)) ty = "closure";
-        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve"].includes(e.name)) ty = "closure";
+        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response"].includes(e.name)) ty = "closure";
         else {
           this.error(`cannot find value \`${e.name}\` in this scope`, e.sp, "unknown-name");
           ty = "unknown";
@@ -866,6 +866,10 @@ export class Checker {
       env: "str", env_or: "str", time_ms: "i64", sleep_ms: "()", random_i64: "i64",
       read_file: "Result<str, str>", write_file: "Result<(), str>",
       json_parse: "Result<Json, str>", json_stringify: "str", serve: "()",
+      db_open: "Db", db_exec: "Result<(), str>", db_run: "Result<(), str>",
+      db_query: "Result<Vec<Map<str, Json>>, str>", db_query_p: "Result<Vec<Map<str, Json>>, str>",
+      db_close: "()",
+      respond: "Response", html_response: "Response", json_response: "Response", file_response: "Response",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }

@@ -7,7 +7,8 @@ dist/
 
 # Test scratch
 test/_tmp_*
-test/_native_tmp_*
+test/_native_*
+notes.db*
 
 # Generic
 node_modules/

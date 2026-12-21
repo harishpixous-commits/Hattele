@@ -1,0 +1,22 @@
+fn main() {
+    let db = db_open("notes.db");
+    db_exec(db, "PRAGMA journal_mode=WAL").unwrap();
+    db_exec(db, "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)").unwrap();
+    serve(3000, |req| {
+        if req.path == "/" {
+            html_response("<h1>Hattele Notes</h1><p>POST /notes to add a note, GET /api/notes to list them.</p>")
+        } else if req.path == "/api/notes" {
+            match db_query(db, "SELECT body FROM notes ORDER BY id") {
+                Ok(rows) => json_response(Json::Arr(rows.iter().map(|r| r["body"]).collect::<Vec<Json>>())),
+                Err(e) => respond(500, e),
+            }
+        } else if req.path == "/notes" {
+            match db_run(db, "INSERT INTO notes(body) VALUES (?)", vec![Json::Str(req.body)]) {
+                Ok(_) => respond(201, "created"),
+                Err(e) => respond(500, e),
+            }
+        } else {
+            respond(404, "not found")
+        }
+    });
+}

@@ -27,6 +27,8 @@ export const NATIVES = [
   "min", "max", "sqrt", "pow", "input", "args", "exit", "panic", "eprintln_fmt", "map_new",
   "env", "env_or", "time_ms", "sleep_ms", "random_i64",
   "read_file", "write_file", "json_parse", "json_stringify", "serve",
+  "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close",
+  "respond", "html_response", "json_response", "file_response",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 
