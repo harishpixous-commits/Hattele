@@ -1,0 +1,11 @@
+fn main() {
+    let line = input();
+    let n = int(line);
+    let mut total: i64 = 0;
+    let mut i: i64 = 1;
+    while i <= n {
+        total += i;
+        i += 1;
+    }
+    println!("{}", total);
+}

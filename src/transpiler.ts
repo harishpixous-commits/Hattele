@@ -585,7 +585,7 @@ function __shr(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out o
 function __toInt(v) {
   if (typeof v === "number") return Math.trunc(v);
   if (typeof v === "boolean") return v ? 1 : 0;
-  if (typeof v === "string") { const n = v.length === 1 ? v.codePointAt(0) : parseInt(v, 10); if (Number.isNaN(n)) throw new Error("cannot parse int"); return n; }
+  if (typeof v === "string") { const n = parseInt(v, 10); if (Number.isNaN(n)) throw new Error("cannot parse int from a string value"); return n; }
   throw new Error("int() expects a number, string, or bool");
 }
 function __toFloat(v) {

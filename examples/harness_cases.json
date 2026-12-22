@@ -1,0 +1,5 @@
+[
+  { "name": "five", "input": "5\n", "expectedStdout": "15\n" },
+  { "name": "zero", "input": "0\n", "expectedStdout": "0\n" },
+  { "name": "hundred", "input": "100\n", "expectedStdout": "5050\n" }
+]

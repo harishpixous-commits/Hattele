@@ -32,6 +32,7 @@ bun run src/cli.ts fix <file>                   # auto-fix unused vars + missing
 bun run src/cli.ts build <file> --target browser -o lib.mjs  # browser/frontend library module
 bun run src/cli.ts mem <file> [--json]                # smart memory allocation report (arena/pool/capacity tips)
 bun run src/cli.ts run <file> --mem-stats             # VM allocator stats to stderr
+bun run src/cli.ts harness <file> --cases cases.json --native --bench --json  # THE Harness: compile+verify+mem+sandboxed cases+parity, one verdict (also daemon method `harness`, MCP tool `hattele_harness`)
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 ```
 
@@ -51,6 +52,9 @@ Agent programmatic access (prefer these over scraping stderr):
 
 ## Workflow for any Hattele change
 
+0. `hattele harness <file> --json` (or MCP `hattele_harness` / daemon
+   `harness`) — the single evaluation loop: fix failures stage by stage
+   (compile diagnostics → failed obligations → case diffs/traps → parity).
 1. `hattele check <file> --json` — fix errors and **failed** obligations.
    `unknown` obligations are warnings unless `--strict`.
 2. `hattele run <file>` **and** `hattele run --native <file>` — outputs must

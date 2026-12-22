@@ -17,6 +17,7 @@ import { Lexer } from "./lexer.ts";
 import { parseSource } from "./parser.ts";
 import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
 import { analyzeMemory } from "./smartmem.ts";
+import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
 import { cpus, homedir } from "node:os";
 import { Compiler, NATIVES, setCheckerUtils, type Bundle } from "./compiler.ts";
 import { VM, VmTrap, serializeBundle, deserializeBundle, toDisplay } from "./vm.ts";
@@ -290,7 +291,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -329,7 +330,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -357,6 +358,9 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "--max-memory") f.maxMemoryBytes = parseBytes(argv[++i] ?? "");
     else if (a === "--library") f.library = true;
     else if (a === "--mem-stats") f.showMemStats = true;
+    else if (a === "--cases") f.casesFile = argv[++i] ?? null;
+    else if (a.startsWith("--cases=")) f.casesFile = a.slice("--cases=".length);
+    else if (a === "--bench") f.harnessBench = true;
     else if (a === "--runs") f.fuzzRuns = parseInt(argv[++i] ?? "", 10) || null;
     else if (a === "--seed") f.fuzzSeed = parseInt(argv[++i] ?? "", 10) || 0;
     else if (a === "--platform") f.platform = argv[++i] ?? null;
@@ -769,7 +773,7 @@ async function cmdServe(): Promise<number> {
     try {
       switch (method) {
         case "ping":
-          respond(id, true, { result: { version: VERSION, pid: process.pid, methods: ["compile", "run", "check", "verify", "format", "disasm", "symbols"] } });
+          respond(id, true, { result: { version: VERSION, pid: process.pid, methods: ["compile", "run", "check", "verify", "format", "disasm", "symbols", "harness", "repl_eval"] } });
           break;
         case "compile": case "check": case "verify": {
           const release = !!params?.release;
@@ -846,6 +850,24 @@ async function cmdServe(): Promise<number> {
           });
           break;
         }
+        case "harness": {
+          const release = !!params?.release;
+          const source = getSource(params ?? {});
+          const { res, cached } = compileCached(source, release);
+          const { report } = await runHarnessReport({
+            source, precompiled: res, release,
+            cases: params?.cases !== undefined ? validateCases(params.cases) : undefined,
+            input: typeof params?.input === "string" ? params.input : undefined,
+            args: Array.isArray(params?.args) ? params.args : undefined,
+            native: !!params?.native, bench: !!params?.bench,
+            strict: !!params?.strict, lenient: !!params?.lenient,
+            timeoutMs: typeof params?.timeoutMs === "number" ? params.timeoutMs : undefined,
+            maxSteps: typeof params?.maxSteps === "number" ? params.maxSteps : undefined,
+            maxMemoryBytes: typeof params?.maxMemoryBytes === "number" ? params.maxMemoryBytes : undefined,
+          });
+          respond(id, true, { result: { ...report, cached } });
+          break;
+        }
         case "repl_eval": {
           const { ReplSession } = await import("./repl.ts");
           const sid = typeof params?.session === "string" ? params.session : `repl-${++replCounter}`;
@@ -876,6 +898,7 @@ const MCP_TOOLS = [
   { name: "hattele_disasm", description: "Disassemble a Hattele program to bytecode listings.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_symbols", description: "List top-level functions, structs, enums and consts in Hattele source.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_repl", description: "Evaluate one line in a persistent Hattele REPL session (state replays from session history). Pass session id to continue a session.", inputSchema: { type: "object", properties: { line: { type: "string" }, session: {type: "string"} } } },
+  { name: "hattele_harness", description: "Run the full Hattele Harness evaluation loop and return one structured verdict: compile (diagnostics + fixable count) -> verify (obligations proved/failed/unknown) -> smart-memory report -> sandboxed VM run (single input or case-based: cases=[{name?,input?,args?,expectedStdout?,expectedExitCode?}]) -> optional native-backend parity (--native) and compile bench (--bench). Returns {ok, verdict, failures, hash, durationMs, limits{timeoutMs,maxSteps,maxMemoryBytes}, stages{compile,verify,mem,run,cases,parity,bench}}. Use this as the single submit-and-check step in an agent loop: fix failures by stage/code and resubmit.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" }, cases: { type: "array", items: { type: "object" } }, input: { type: "string" }, args: { type: "array", items: { type: "string" } }, native: { type: "boolean" }, bench: { type: "boolean" }, strict: { type: "boolean" }, lenient: { type: "boolean" }, release: { type: "boolean" }, timeoutMs: { type: "number" }, maxSteps: { type: "number" }, maxMemoryBytes: { type: "number" } } } },
 ];
 
 async function cmdMcp(): Promise<number> {
@@ -953,6 +976,23 @@ async function cmdMcp(): Promise<number> {
           consts: (prog?.items ?? []).filter((i: any) => i.k === "const").map((i: any) => i.name),
         });
       }
+      case "hattele_harness": {
+        const release = !!a?.release;
+        const source = srcOf(a);
+        const { res, cached } = compileCached(source, release);
+        const { report } = await runHarnessReport({
+          source, precompiled: res, release,
+          cases: a?.cases !== undefined ? validateCases(a.cases) : undefined,
+          input: typeof a?.input === "string" ? a.input : undefined,
+          args: Array.isArray(a?.args) ? a.args : undefined,
+          native: !!a?.native, bench: !!a?.bench,
+          strict: !!a?.strict, lenient: !!a?.lenient,
+          timeoutMs: typeof a?.timeoutMs === "number" ? a.timeoutMs : undefined,
+          maxSteps: typeof a?.maxSteps === "number" ? a.maxSteps : undefined,
+          maxMemoryBytes: typeof a?.maxMemoryBytes === "number" ? a.maxMemoryBytes : undefined,
+        });
+        return { ...jsonText({ ...report, cached }), ...(report.ok ? {} : { isError: true }) };
+      }
       case "hattele_repl": {
         const { ReplSession } = await import("./repl.ts");
         const sid = typeof a?.session === "string" ? a.session : `repl-${++replCounter}`;
@@ -982,7 +1022,7 @@ async function cmdMcp(): Promise<number> {
               protocolVersion: params?.protocolVersion ?? "2024-11-05",
               capabilities: { tools: { listChanged: false } },
               serverInfo: { name: "hattele", version: VERSION },
-              instructions: "Hattele: Rust-like language with mathematical verification for AI agents. Call hattele_check (or hattele_verify) before hattele_run; fix every failed obligation. Diagnostics carry stable codes; obligations are proved/failed/unknown.",
+              instructions: "Hattele: Rust-like language with mathematical verification for AI agents. Prefer hattele_harness as the single evaluation loop (compile+verify+mem+sandboxed run/cases+optional native parity) and fix failures by stage; or call hattele_check/hattele_verify before hattele_run. Diagnostics carry stable codes; obligations are proved/failed/unknown.",
             },
           });
           break;
@@ -1903,6 +1943,258 @@ async function cmdDeploy(flags: Flags, files: string[]): Promise<number> {
   return 0;
 }
 
+// ---- The Harness -------------------------------------------------------
+// One evaluation loop for every agent: compile -> verify -> mem -> sandboxed
+// run (single shot or case-based) -> optional native parity + compile bench.
+// Used identically by `hattele harness`, the daemon `harness` method, and
+// the MCP `hattele_harness` tool. Always sandboxed on the VM: network, exec
+// and fs-writes denied; step/time/memory limits on by default.
+interface HarnessOpts {
+  files?: string[];
+  source?: string;
+  precompiled?: CompileResult;
+  cases?: HarnessCase[];
+  input?: string;
+  args?: string[];
+  native?: boolean;
+  bench?: boolean;
+  strict?: boolean;
+  lenient?: boolean;
+  release?: boolean;
+  timeoutMs?: number;
+  maxSteps?: number;
+  maxMemoryBytes?: number;
+}
+
+async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitCode: number }> {
+  const t0 = performance.now();
+  const timeoutMs = opts.timeoutMs ?? 5000;
+  const maxSteps = opts.maxSteps ?? 5_000_000;
+  const maxMemoryBytes = opts.maxMemoryBytes ?? 64 * 1024 * 1024;
+  const skipped = (reason: string) => ({ pass: null as boolean | null, skipped: true, reason });
+  const stages: Record<string, any> = {};
+  let res: CompileResult | undefined;
+  let compileError: string | null = null;
+  try {
+    res = opts.precompiled ?? (opts.source !== undefined
+      ? compileSource(opts.source, { release: opts.release })
+      : compileFiles(opts.files ?? [], { release: opts.release }));
+  } catch (e: any) {
+    compileError = String(e?.message ?? e);
+  }
+  const fileLabel = opts.files?.length ? opts.files.join(",") : "(source)";
+  if (!res || compileError) {
+    stages.compile = { pass: false, error: compileError ?? "compilation failed" };
+    stages.verify = skipped("compile failed");
+    stages.mem = skipped("compile failed");
+    if (opts.cases) stages.cases = skipped("compile failed"); else stages.run = skipped("compile failed");
+    if (opts.native) stages.parity = skipped("compile failed");
+    if (opts.bench) stages.bench = skipped("compile failed");
+    const failures = collectFailures(stages);
+    return {
+      report: { ok: false, verdict: "fail", failures, file: fileLabel, hash: null, durationMs: Math.round((performance.now() - t0) * 100) / 100, version: VERSION, limits: { timeoutMs, maxSteps, maxMemoryBytes }, stages },
+      exitCode: 1,
+    };
+  }
+  const fixable = res.diagnostics.filter((d) => d.code === "unused-variable" || d.code === "missing-effect").length;
+  stages.compile = {
+    pass: res.ok && !res.parseError,
+    hash: res.hash,
+    compileMs: Math.round(res.ms * 100) / 100,
+    diagnostics: res.diagnostics.map((d) => ({ line: d.line, column: d.col, severity: d.level, message: d.msg, code: d.code })),
+    compilerErrors: res.compilerErrors,
+    parseError: res.parseError ?? null,
+    fixableDiagnostics: fixable,
+    ...(fixable ? { hint: "run `hattele fix <file>` to auto-fix unused variables and missing effects" } : {}),
+  };
+  const summary = obligationSummary(res.obligations);
+  const verifyPass = res.parseError ? null : (summary.failed === 0 || !!opts.lenient) && (!opts.strict || summary.unknown === 0 || !!opts.lenient);
+  stages.verify = res.parseError ? skipped("parse error") : {
+    pass: verifyPass,
+    summary,
+    failed: res.obligations.filter((o) => o.status === "failed").map((o) => ({ kind: o.kind, fn: o.fn, line: o.line, column: o.col, message: o.msg })),
+    ...(opts.strict ? { unknown: res.obligations.filter((o) => o.status === "unknown").map((o) => ({ kind: o.kind, fn: o.fn, line: o.line, column: o.col, message: o.msg })) } : {}),
+  };
+  if (res.program && !res.parseError) {
+    const mem = analyzeMemory(res.program);
+    stages.mem = {
+      pass: true,
+      totals: mem.totals,
+      suggestions: mem.suggestions,
+      hotFunctions: mem.functions.filter((f) => f.recommendations.length).map((f) => ({ name: f.name, allocations: f.allocations, loopAllocations: f.loopAllocations, clones: f.clones, pushes: f.pushes, recommendations: f.recommendations })),
+    };
+  } else {
+    stages.mem = skipped("parse error");
+  }
+  const canRun = !!res.bundle && res.ok && (verifyPass === true);
+  const runVM = (input: string, args: string[]): CaseRun & { ms: number; mem: any } => {
+    const vm = new VM(res!.bundle!, {
+      args, input, release: opts.release,
+      denyNet: true, denyFs: false, denyFsWrite: true, denyExec: true,
+      maxSteps, timeoutMs, maxMemoryBytes,
+    });
+    const s0 = performance.now();
+    try {
+      const r = vm.run();
+      return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, ms: Math.round((performance.now() - s0) * 100) / 100, mem: vm.memStats() };
+    } catch (e: any) {
+      return { stdout: vm.stdout, stderr: vm.stderr, exitCode: null, trap: String(e?.message ?? e), ms: Math.round((performance.now() - s0) * 100) / 100, mem: vm.memStats() };
+    }
+  };
+  let parityVmRaw: (CaseRun & { ms: number; mem: any }) | null = null;
+  let parityInput = opts.input ?? "";
+  if (opts.cases) {
+    if (!canRun) {
+      stages.cases = { ...skipped(res.bundle ? "verification/compile gate failed" : "no bundle"), total: opts.cases.length };
+    } else {
+      const rawRuns = opts.cases.map((c) => runVM(c.input ?? "", c.args ?? []));
+      parityVmRaw = rawRuns[0] ?? null;
+      parityInput = opts.cases[0]?.input ?? "";
+      const results = opts.cases.map((c, i) => {
+        const graded = evaluateCase(c, rawRuns[i]);
+        const so = truncateText(graded.stdout);
+        const se = truncateText(graded.stderr);
+        return { ...graded, stdout: so.text, stdoutTruncated: so.truncated, stderr: se.text, stderrTruncated: se.truncated, ms: rawRuns[i].ms, mem: rawRuns[i].mem };
+      });
+      const passed = results.filter((r) => r.pass).length;
+      stages.cases = { pass: passed === results.length, passed, total: results.length, results };
+    }
+  } else {
+    if (!canRun) {
+      stages.run = skipped(res.bundle ? "verification/compile gate failed" : "no bundle");
+    } else {
+      const raw = runVM(opts.input ?? "", opts.args ?? []);
+      parityVmRaw = raw;
+      const so = truncateText(raw.stdout);
+      const se = truncateText(raw.stderr);
+      stages.run = {
+        pass: !raw.trap && raw.exitCode === 0,
+        exitCode: raw.exitCode,
+        stdout: so.text, stdoutTruncated: so.truncated,
+        stderr: se.text, stderrTruncated: se.truncated,
+        ...(raw.trap ? { trap: raw.trap } : {}),
+        ms: raw.ms, mem: raw.mem,
+      };
+    }
+  }
+  if (opts.native) {
+    if (!canRun || !parityVmRaw || !res.program || !res.checker) {
+      stages.parity = skipped("no runnable VM result to compare");
+    } else {
+      try {
+        const transpile = await loadTranspile();
+        const js = transpile(res.program, res.checker, { sourceName: "harness" });
+        const dir = join(process.cwd(), ".hattele-native");
+        mkdirSync(dir, { recursive: true });
+        const file2 = join(dir, `${sha256(js)}.mjs`);
+        if (!existsSync(file2)) writeFileSync(file2, js);
+        const r = spawnSync(runBunCmd(), ["run", file2], { input: parityInput, encoding: "utf8", timeout: timeoutMs + 10000 });
+        const nativeStdout = String(r.stdout ?? "");
+        const pass = r.status === 0 && !parityVmRaw.trap && normalizeStdout(nativeStdout) === normalizeStdout(parityVmRaw.stdout);
+        stages.parity = {
+          pass,
+          vmStdout: truncateText(parityVmRaw.stdout).text,
+          nativeStdout: truncateText(nativeStdout).text,
+          nativeExitCode: r.status ?? null,
+          ...(r.error ? { error: String((r.error as any).message ?? r.error) } : {}),
+          failures: pass ? [] : [!parityVmRaw.trap ? null : `vm trapped: ${parityVmRaw.trap}`, r.status !== 0 ? `native exit code ${r.status}` : null, normalizeStdout(nativeStdout) !== normalizeStdout(parityVmRaw.stdout) ? "native stdout differs from VM stdout" : null].filter(Boolean),
+        };
+      } catch (e: any) {
+        stages.parity = { pass: false, error: String(e?.message ?? e) };
+      }
+    }
+  }
+  if (opts.bench) {
+    if (res.parseError) {
+      stages.bench = skipped("parse error");
+    } else {
+      const iters = 10;
+      compileSource(res.source);
+      const b0 = performance.now();
+      for (let i = 0; i < iters; i++) compileSource(res.source);
+      stages.bench = { pass: true, iterations: iters, compileAvgMs: Math.round(((performance.now() - b0) / iters) * 100) / 100, hash: res.hash };
+    }
+  }
+  const failures = collectFailures(stages);
+  const ok = failures.length === 0;
+  return {
+    report: {
+      ok, verdict: ok ? "pass" : "fail", failures,
+      file: fileLabel, hash: res.hash,
+      durationMs: Math.round((performance.now() - t0) * 100) / 100,
+      version: VERSION,
+      limits: { timeoutMs, maxSteps, maxMemoryBytes, sandbox: "deny-net,deny-exec,deny-fs-write" },
+      stages,
+    },
+    exitCode: ok ? 0 : 1,
+  };
+}
+
+async function cmdHarness(flags: Flags, files: string[]): Promise<number> {
+  if (!files.length) {
+    const pf = projectFiles();
+    if (pf) files = pf;
+  }
+  if (!files.length) {
+    if (flags.json) console.log(JSON.stringify({ ok: false, error: "hattele harness: missing file" }));
+    else process.stderr.write("hattele harness: missing file (or a hattele.toml project in this directory)\n");
+    return 2;
+  }
+  let cases: HarnessCase[] | undefined;
+  if (flags.casesFile) {
+    try {
+      cases = validateCases(JSON.parse(readFileSync(flags.casesFile, "utf8")));
+    } catch (e: any) {
+      if (flags.json) console.log(JSON.stringify({ ok: false, error: `invalid cases file: ${e.message}` }));
+      else process.stderr.write(`hattele harness: invalid cases file: ${e.message}\n`);
+      return 2;
+    }
+  }
+  let inputText: string | undefined;
+  if (flags.input) {
+    try { inputText = readFileSync(flags.input, "utf8"); }
+    catch (e: any) { process.stderr.write(`hattele harness: cannot read --input file: ${e.message}\n`); return 2; }
+  }
+  const { report, exitCode } = await runHarnessReport({
+    files, cases, input: inputText, args: flags.args,
+    native: flags.native, bench: flags.harnessBench,
+    strict: flags.strict, lenient: flags.lenient, release: flags.release,
+    timeoutMs: flags.timeoutMs ?? undefined, maxSteps: flags.maxSteps ?? undefined, maxMemoryBytes: flags.maxMemoryBytes ?? undefined,
+  });
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return exitCode;
+  }
+  const tag = (s: any) => s?.pass === null || s?.pass === undefined ? "SKIP" : s.pass ? "PASS" : "FAIL";
+  console.log(`harness: ${report.file}${report.hash ? ` (${report.hash})` : ""}`);
+  const c = report.stages.compile;
+  console.log(`  compile  ${tag(c)}${c?.pass !== undefined && c?.pass !== null ? ` (${c.compileMs}ms, ${c.diagnostics?.length ?? 0} diagnostics${c.fixableDiagnostics ? `, ${c.fixableDiagnostics} fixable via hattele fix` : ""})` : ` (${c?.error ?? c?.reason ?? ""})`}`);
+  const v = report.stages.verify;
+  console.log(`  verify   ${tag(v)}${v?.summary ? ` (proved=${v.summary.proved} failed=${v.summary.failed} unknown=${v.summary.unknown})` : ` (${v?.reason ?? ""})`}`);
+  const m = report.stages.mem;
+  console.log(`  mem      ${tag(m)}${m?.totals ? ` (allocations=${m.totals.allocations} loop_allocations=${m.totals.loopAllocations} clones=${m.totals.clones} suggestions=${m.suggestions.length})` : ""}`);
+  if (report.stages.cases) {
+    const cs = report.stages.cases;
+    console.log(`  cases    ${tag(cs)}${cs.total !== undefined ? ` (${cs.passed}/${cs.total})` : ""}`);
+    for (const r of cs.results ?? []) {
+      console.log(`    ${r.pass ? "pass" : "FAIL"} ${r.name}${r.failures?.length ? `: ${r.failures.join("; ")}` : ""}`);
+    }
+  } else if (report.stages.run) {
+    const r = report.stages.run;
+    console.log(`  run      ${tag(r)}${r.trap ? ` (trap: ${r.trap})` : r.exitCode !== undefined && r.exitCode !== null ? ` (exit ${r.exitCode})` : ""}`);
+    if (r.stdout) console.log(r.stdout.trimEnd().split("\n").map((l: string) => `    | ${l}`).join("\n"));
+  }
+  if (report.stages.parity) {
+    const p = report.stages.parity;
+    console.log(`  parity   ${tag(p)}${p.failures?.length ? ` (${p.failures.join("; ")})` : p.error ? ` (${p.error})` : ""}`);
+  }
+  if (report.stages.bench?.compileAvgMs !== undefined) {
+    console.log(`  bench    SKIP (compile avg ${report.stages.bench.compileAvgMs}ms over ${report.stages.bench.iterations})`);
+  }
+  console.log(`verdict: ${report.ok ? "PASS" : "FAIL"}${report.failures.length ? ` (failed stages: ${report.failures.join(", ")})` : ""} [${report.durationMs}ms]`);
+  return exitCode;
+}
+
 function cmdMem(flags: Flags, files: string[]): number {
   const file = files[0];
   if (!file) { process.stderr.write("hattele mem: missing file\n"); return 2; }
@@ -1939,6 +2231,7 @@ function cmdSchema(): number {
     commands: [
       { name: "run", synopsis: "hattele run <file.ht> [--native] [--sandbox] [--deny-net|--deny-fs|--deny-fs-write|--deny-exec] [--max-steps N] [--timeout-ms N] [--max-memory SIZE] [--mem-stats] [--parallel]" },
       { name: "mem", synopsis: "hattele mem <file.ht> [--json]  (smart memory allocation report: hot spots + arena/pool/capacity tips)" },
+      { name: "harness", synopsis: "hattele harness <file.ht> [--cases cases.json] [--input in.txt] [--native] [--bench] [--strict] [--lenient] [--timeout-ms N] [--max-steps N] [--max-memory SIZE] [--json]  (agent evaluation loop: compile+verify+mem+sandboxed run/cases, one structured verdict; also daemon method 'harness' and MCP tool hattele_harness)" },
       { name: "check", synopsis: "hattele check <files...> [--json] [--strict] [--parallel]" },
       { name: "verify", synopsis: "hattele verify <file.ht> [--json]" },
       { name: "test", synopsis: "hattele test <files...> [--native] [--json]" },
@@ -1970,6 +2263,13 @@ function cmdSchema(): number {
       pools: ["pool_new()", "pool_get(p)", "pool_put(p, v)", "pool_size(p)"],
       runtimeStats: "hattele run --mem-stats (VM backend: live/total/peak bytes, arena bulk-freed bytes, pool reuse counts)",
       staticReport: "hattele mem <file.ht> [--json]",
+    },
+    harness: {
+      description: "Single agent evaluation loop returning one structured verdict {ok, verdict, failures[], stages{compile,verify,mem,run|cases,parity?,bench?}}.",
+      surfaces: ["CLI: hattele harness <file.ht> [--cases cases.json] [--input in.txt] [--native] [--bench] [--strict] [--lenient] [limits] [--json]", "daemon: hattele serve method 'harness' {source|path, cases?, input?, args?, native?, bench?, strict?, lenient?, release?, timeoutMs?, maxSteps?, maxMemoryBytes?}", "MCP: hattele_harness tool (same arguments)"],
+      caseFormat: "[{name?, input?, args?, expectedStdout?, expectedExitCode?}] — stdout compared after CRLF/trailing-newline normalization; a runtime trap always fails the case; the harness continues with remaining cases.",
+      stages: ["compile (ok, hash, diagnostics[{line,column,severity,message,code}], fixableDiagnostics)", "verify (summary{proved,failed,unknown,total}, failed[])", "mem (smart-memory totals + suggestions)", "run (single sandboxed VM run: exitCode, stdout, trap?, memStats)", "cases (per-case input/args grading + memStats)", "parity (optional --native: JS-backend stdout == VM stdout)", "bench (optional --bench: warm compile average)"],
+      sandboxDefaults: { timeoutMs: 5000, maxSteps: 5000000, maxMemoryBytes: 67108864, capabilities: "deny-net, deny-exec, deny-fs-write (fs reads allowed)" },
     },
     effects: ["fs", "net", "exec"],
     effectDeclaration: '#[effects("fs", "net")] on a fn (or #[unconfined] to allow all)',
@@ -2202,6 +2502,7 @@ Usage:
   hattele schema           machine-readable language schema (JSON, for agents)
   hattele fix <file>       auto-fix unused vars + missing effects, then format-ready
   hattele mem <file>       smart memory allocation report (arena/pool/capacity tips) [--json]
+  hattele harness <file>   agent evaluation loop: compile+verify+mem+sandboxed run/cases verdict [--cases cases.json] [--native] [--bench] [--json]
   hattele doc <file>       generate HTML API documentation
   hattele add <path>       add a dependency path to hattele.toml
   hattele new <name>
@@ -2239,6 +2540,7 @@ export async function main(argv: string[]): Promise<number> {
     case "schema": return cmdSchema();
     case "fix": return cmdFix(flags, flags.files);
     case "mem": return cmdMem(flags, flags.files);
+    case "harness": return cmdHarness(flags, flags.files);
     default:
       // bare file path: hattele file.ht
       if (!cmd.startsWith("-") && (cmd.endsWith(".ht") || existsSync(cmd))) {

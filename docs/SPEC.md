@@ -237,8 +237,30 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     hints/arenas/pools, avoid `clone()` and string concat in loops).
   - `hattele run --mem-stats`: VM allocator summary on stderr (live/total/peak
     bytes, allocation count, arena bulk-freed bytes, pool reuse/put counts).
+- The Harness (`hattele harness <file> [--cases cases.json] [--input in.txt]
+  [--native] [--bench] [--strict] [--lenient] [--timeout-ms N] [--max-steps N]
+  [--max-memory SIZE] [--json]`): Hattele's single agent evaluation loop.
+  One run executes compile → verify → smart-memory analysis → sandboxed VM
+  execution (single-shot via `--input`/args, or case-based via `--cases`) →
+  optional native-backend parity (`--native`: JS-backend stdout must equal VM
+  stdout) → optional compile bench (`--bench`), and returns one structured
+  verdict `{ok, verdict, failures[], hash, durationMs, limits{timeoutMs,
+  maxSteps, maxMemoryBytes}, stages{compile,verify,mem,run|cases,parity?,bench?}}`.
+  Exit code is 0 iff no stage failed (skipped stages never fail the verdict).
+  Cases are a JSON array `[{name?, input?, args?, expectedStdout?,
+  expectedExitCode?}]`: stdout is compared after CRLF/trailing-newline
+  normalization, a runtime trap always fails its case, and later cases still
+  run after a failure. Runs are always sandboxed (network/exec/fs-writes
+  denied; fs reads allowed) with step/time/memory limits (defaults 5s /
+  5,000,000 steps / 64 MiB). The same loop is exposed to every agent surface:
+  daemon method `harness` on `hattele serve` and MCP tool `hattele_harness`
+  (both take `source|path` plus the same case/limit options), so any agent —
+  Claude, Codex, Gemini, Copilot, Cursor, Aider — submits code, reads the
+  per-stage failures (diagnostic codes, failed obligations, case diffs,
+  traps), fixes, and resubmits against one identical verdict. See
+  `examples/harness_demo.ht` + `examples/harness_cases.json`.
 - `schema`: prints the machine-readable language schema (commands, builtins,
-  types, effects, smart-memory APIs, diagnostic codes) as JSON for agent tooling.
+  types, effects, smart-memory APIs, harness, diagnostic codes) as JSON for agent tooling.
 - `fix <file>`: auto-fixes `unused-variable` (rename to `_name`) and
   `missing-effect` diagnostics in place, reverting if the result won't compile.
 - Browser target: `build --target browser` emits an ES module (library exports,
