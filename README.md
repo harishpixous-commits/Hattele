@@ -141,7 +141,7 @@ directly; `hattele build --target js` emits the `.mjs`.
 |---|---|
 | `src/` | lexer, parser, checker+verifier, compiler, VM, formatter, CLI/daemon |
 | `examples/` | hello, fib, features, shapes (traits), vec_contracts, even_ghost, primes, word_frequency, closures, bench_loop, input |
-| `test/` | 103 tests (lexer, parser, execution, verification, formatter, CLI, daemon, MCP, LSP, native backend, ownership/stdlib/projects, backend HTTP/DB/SPA) |
+| `test/` | 133 tests (lexer, parser, execution, verification, formatter, CLI, daemon, MCP, LSP, native backend, ownership/stdlib/projects, backend HTTP/DB/SPA, security crypto/PQ/taint/sandbox, async/WebSocket, AOT Rust) |
 | `benchmarks/bench.ts` | measured numbers (see BENCHMARKS.md) |
 | `docs/SPEC.md` | full language specification |
 | `docs/AGENT.md` | agent daemon protocol |

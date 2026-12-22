@@ -512,7 +512,7 @@ export class Checker {
           const f = this.findVariant(e.name)!;
           ty = f.enumName === "Option" ? "Option<unknown>" : f.enumName === "Result" ? "Result<unknown, unknown>" : f.enumName;
         } else if (this.fns.has(e.name) || this.methodsHas(e.name)) ty = "closure";
-        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "sleep_async", "http_get_async", "http_post_async", "serve_ws"].includes(e.name)) ty = "closure";
+        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "sleep_async", "http_get_async", "http_post_async", "serve_ws", "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close"].includes(e.name)) ty = "closure";
         else {
           this.error(`cannot find value \`${e.name}\` in this scope`, e.sp, "unknown-name");
           ty = "unknown";
@@ -972,6 +972,12 @@ export class Checker {
       for (let i = 2; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
       return "()";
     }
+    if (name === "join_all") {
+      const at = e.args[0] ? this.infer(e.args[0], "unknown", scopes, ctx) : "unknown";
+      const inner = baseType(at) === "Vec" ? (typeArgsOf(at)[0] ?? "unknown") : "unknown";
+      const elem = baseType(inner) === "Future" ? (typeArgsOf(inner)[0] ?? "unknown") : "unknown";
+      return `Future<Vec<${elem}>>`;
+    }
     if (name === "serve_ws") {
       if (e.args[0]) this.infer(e.args[0], "i64", scopes, ctx);
       if (e.args[1]) this.inferLambdaWith(e.args[1], ["str"], scopes, ctx);
@@ -1006,6 +1012,8 @@ export class Checker {
       aes_gcm_encrypt: "Result<str, str>", aes_gcm_decrypt: "Result<str, str>",
       pq_keygen: "Result<str, str>", pq_public: "Result<str, str>",
       pq_sign: "Result<str, str>", pq_verify: "bool",
+      ws_connect: "Future<Result<Ws, str>>", ws_send: "Result<(), str>",
+      ws_recv_async: "Future<Result<str, str>>", ws_close: "()",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }

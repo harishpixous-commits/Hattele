@@ -241,12 +241,12 @@ function __setEnv(n, v) { if (__proc && __proc.env) __proc.env[String(n ?? "")] 
 function __sleepMs(n) { const end = Date.now() + Math.max(0, Number(n) || 0); while (Date.now() < end) {} return null; }
 function __rand(n) { if (!Number.isInteger(n) || n <= 0) throw new Error("random_i64() expects a positive integer bound"); return Math.floor(Math.random() * n); }
 function __readFile(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readFileSync(String(p ?? ""), "utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __writeFile(p, c) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __writeFile(p, c) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __pathExists(p) { try { return !__denied("FS") && !!__fs && __fs.existsSync(String(p ?? "")); } catch (e) { return false; } }
 function __isDir(p) { try { return !__denied("FS") && !!__fs && __fs.statSync(String(p ?? "")).isDirectory(); } catch (e) { return false; } }
 function __listDir(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readdirSync(String(p ?? ""))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __mkdir(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.mkdirSync(String(p ?? ""), { recursive: true }); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __removeFile(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.unlinkSync(String(p ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __mkdir(p) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.mkdirSync(String(p ?? ""), { recursive: true }); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __removeFile(p) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.unlinkSync(String(p ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __pathJoin(a, b) { a = String(a ?? ""); b = String(b ?? ""); if (!a) return b; if (!b) return a; return a.replace(/[\\/]+$/, "") + "/" + b.replace(/^[\\/]+/, ""); }
 function __pathName(p) { p = String(p ?? "").replace(/[\\/]+$/, ""); const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")); return i >= 0 ? p.slice(i + 1) : p; }
 function __pathExt(p) { const base = String(p ?? "").split(/[\\/]/).pop() || ""; const d = base.lastIndexOf("."); return d > 0 ? base.slice(d + 1) : ""; }
@@ -269,6 +269,40 @@ async function __httpPostAsync(url, body, contentType) {
     return __variant("Ok", await r.text());
   } catch (e) { return __variant("Err", String((e && e.message) || e)); }
 }
+async function __joinAll(arr) { return Promise.all(arr); }
+function __wsConnect(url) {
+  if (__denied("NET")) return Promise.resolve(__variant("Err", "capability denied: network access blocked"));
+  return new Promise(function (resolve) {
+    try {
+      const sock = new WebSocket(String(url ?? ""));
+      const w = { $t: "Ws", sock: sock, queue: [], waiters: [], err: null, opened: false };
+      sock.onmessage = function (e) {
+        const m = String(e.data);
+        if (w.waiters.length) w.waiters.shift()(m);
+        else w.queue.push(m);
+      };
+      sock.onopen = function () { w.opened = true; resolve(__variant("Ok", w)); };
+      sock.onerror = function () {
+        w.err = "websocket error";
+        if (!w.opened) resolve(__variant("Err", "websocket connection failed"));
+        while (w.waiters.length) w.waiters.shift()(null);
+      };
+    } catch (e) { resolve(__variant("Err", String((e && e.message) || e))); }
+  });
+}
+function __wsSend(w, msg) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  try { w.sock.send(String(msg ?? "")); return __variant("Ok", null); }
+  catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+async function __wsRecvAsync(w) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  if (w.queue.length) return __variant("Ok", w.queue.shift());
+  if (w.err) return __variant("Err", w.err);
+  const m = await new Promise(function (res) { w.waiters.push(res); });
+  return m === null ? __variant("Err", w.err || "connection closed") : __variant("Ok", m);
+}
+function __wsClose(w) { try { w.sock.close(); } catch (e) {} return null; }
 function __serveWs(port, handler) {
   if (__denied("NET")) throw new Error("capability denied: network access blocked");
   if (typeof Bun === "undefined") throw new Error("serve_ws() requires the Bun runtime (native backend)");
@@ -373,6 +407,7 @@ function __serve(port, handler) {
 }
 function __dbOpen(path) {
   if (__denied("FS")) throw new Error("capability denied: filesystem access blocked");
+  if (__denied("FS_WRITE") && String(path ?? "") !== ":memory:") throw new Error("capability denied: filesystem writes blocked");
   if (!__sqlite) throw new Error("db_open() requires the Bun runtime (bun:sqlite) — run with --native or build with --exe");
   return new __sqlite.Database(String(path ?? ""));
 }
@@ -669,7 +704,7 @@ interface LoopCtx { label: string; resVar: string | null; kind: string }
 const sanitize = (s: string) => s.replace(/[^A-Za-z0-9_$]/g, "_");
 const ind = (lines: string[], n: number) => lines.map((l) => (l.length ? "  ".repeat(n) + l : l));
 
-export function transpile(program: any, checker: any, opts?: { sourceName?: string; sourceMap?: boolean }): string {
+export function transpile(program: any, checker: any, opts?: { sourceName?: string; sourceMap?: boolean; library?: boolean }): string {
   return new Transpiler(program, checker, opts).emit();
 }
 
@@ -725,7 +760,7 @@ class Transpiler {
   mainJs: string | null = null;
   mainParams = 0;
 
-  constructor(public program: any, public checker: any, public opts?: { sourceName?: string; sourceMap?: boolean }) {
+  constructor(public program: any, public checker: any, public opts?: { sourceName?: string; sourceMap?: boolean; library?: boolean }) {
     this.collectFns(program.items ?? []);
   }
 
@@ -763,7 +798,15 @@ class Transpiler {
     for (const f of this.fnList) {
       if (f.owner) parts.push(`__reg(${JSON.stringify(f.qualified)}, ${f.jsName});`);
     }
-    if (this.mainJs) {
+    if (this.opts?.library) {
+      const reserved = new Set(["new", "class", "function", "return", "delete", "typeof", "instanceof", "void", "yield", "await", "enum", "export", "import", "default", "extends", "super"]);
+      for (const f of this.fnList) {
+        if (f.owner) continue;
+        let alias = sanitize(f.node.name);
+        if (reserved.has(alias) || !alias) alias = alias + "Hattele";
+        parts.push(`export { ${f.jsName} as ${alias} };`);
+      }
+    } else if (this.mainJs) {
       const callArgs = this.mainParams > 0 ? "__argv" : "";
       parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { if (__e instanceof __Ret) {} else { __errWrite("error: " + (__e && __e.message ? __e.message : String(__e)) + "\\n"); __exit(1); } }`);
     }
@@ -1538,6 +1581,11 @@ class Transpiler {
       case "pq_public": return `__pqPublic(${args[0] ?? '""'})`;
       case "pq_sign": return `__pqSign(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
       case "pq_verify": return `__pqVerify(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
+      case "join_all": return `__joinAll(${args[0] ?? "[]"})`;
+      case "ws_connect": return `__wsConnect(${args[0] ?? '""'})`;
+      case "ws_send": return `__wsSend(${args[0] ?? "null"}, ${args[1] ?? '""'})`;
+      case "ws_recv_async": return `__wsRecvAsync(${args[0] ?? "null"})`;
+      case "ws_close": return `__wsClose(${args[0] ?? "null"})`;
       default: return null;
     }
   }

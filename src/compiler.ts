@@ -38,6 +38,7 @@ export const NATIVES = [
   "secure_compare", "crypto_random_hex", "keygen_hex", "hmac_sha256_hex", "pbkdf2_hex",
   "password_hash", "password_verify", "aes_gcm_encrypt", "aes_gcm_decrypt",
   "pq_keygen", "pq_public", "pq_sign", "pq_verify",
+  "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 

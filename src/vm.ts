@@ -25,7 +25,10 @@ export interface RunOptions {
   onStep?: (info: { fn: string; line: number; frame: any }) => void;
   denyNet?: boolean;
   denyFs?: boolean;
+  denyFsWrite?: boolean;
   denyExec?: boolean;
+  maxMemoryBytes?: number;
+  timeoutMs?: number;
 }
 
 interface Frame {
@@ -136,6 +139,15 @@ function lamportVerify(pubB64: any, msg: any, sigB64: any): boolean {
     }
     return true;
   } catch { return false; }
+}
+
+export function vmTypeName(v: any): string {
+  if (v === null || v === undefined) return "()";
+  if (Array.isArray(v)) return "Vec";
+  if (v instanceof Map) return "Map";
+  if (typeof v === "object" && "$t" in v) return String(v.$t);
+  if (typeof v === "object" && "$v" in v) return String(v.$v);
+  return typeof v;
 }
 
 export function eqVal(a: any, b: any): boolean {
@@ -258,6 +270,8 @@ export class VM {
   private steps = 0;
   private depth = 0;
   private _dbgLine = 0;
+  private _allocBytes = 0;
+  private _deadline = 0;
   release: boolean;
   maxSteps: number;
 
@@ -265,6 +279,7 @@ export class VM {
     for (const fn of bundle.functions) this.byName.set(fn.name, fn);
     this.release = opts.release ?? !!bundle.release;
     this.maxSteps = opts.maxSteps ?? Infinity;
+    this._deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : 0;
     this.inputLines = (opts.input ?? "").split(/\r?\n/);
     // drop trailing empty from final newline handling: keep as-is except exact-end
     if (this.inputLines.length && this.inputLines[this.inputLines.length - 1] === "") this.inputLines.pop();
@@ -332,6 +347,12 @@ export class VM {
     return { fn, ip: 0, locals, stack: [], upvals, callArgs: [...args] };
   }
 
+  _alloc(n: number, fn: CompiledFn, ip: number) {
+    this._allocBytes += n;
+    const max = this.opts.maxMemoryBytes;
+    if (max && this._allocBytes > max) this.trap("memory limit exceeded", fn, ip);
+  }
+
   trap(msg: string, fn: CompiledFn, ip: number): never {
     const line = fn.lines?.[ip];
     const where = line ? ` (in ${fn.name}, line ${line})` : ` (in ${fn.name})`;
@@ -341,56 +362,59 @@ export class VM {
   private runLoop(initial: Frame): any {
     const frames: Frame[] = [initial];
     let frame = initial;
-    const code0 = frame.fn.code;
-    void code0;
     try {
-      for (;;) {
-        if (++this.steps > this.maxSteps) throw new VmTrap("step limit exceeded");
+      outer: while (true) {
         const fn = frame.fn;
         const code: number[] = fn.code as number[];
         const consts = fn.consts;
         const stack = frame.stack;
         const locals = frame.locals;
-        const ip0 = frame.ip;
-        if (this.opts.onStep) {
-          const ln = fn.lines?.[frame.ip] ?? 0;
-          if (ln !== this._dbgLine) {
-            this._dbgLine = ln;
-            this.opts.onStep({ fn: fn.name, line: ln, frame });
+        let ip = frame.ip;
+        inner: while (true) {
+          if (++this.steps > this.maxSteps) throw new VmTrap("step limit exceeded");
+          if (this._deadline && (this.steps & 1023) === 0 && Date.now() > this._deadline) {
+            throw new VmTrap("timeout exceeded", fn.lines?.[ip]);
           }
-        }
-        const op = code[frame.ip++];
+          const ip0 = ip;
+          if (this.opts.onStep) {
+            const ln = fn.lines?.[ip] ?? 0;
+            if (ln !== this._dbgLine) {
+              this._dbgLine = ln;
+              this.opts.onStep({ fn: fn.name, line: ln, frame });
+            }
+          }
+          const op = code[ip++];
         switch (op) {
           case OP.Const: {
-            const ci = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const ci = code[ip] | (code[ip + 1] << 8); ip += 2;
             stack.push(consts[ci]);
             break;
           }
-          case OP.Load: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; stack.push(locals[s]); break; }
-          case OP.Store: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; locals[s] = stack.pop(); break; }
+          case OP.Load: { const s = code[ip] | (code[ip + 1] << 8); ip += 2; stack.push(locals[s]); break; }
+          case OP.Store: { const s = code[ip] | (code[ip + 1] << 8); ip += 2; locals[s] = stack.pop(); break; }
           case OP.LoadCell: {
-            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const s = code[ip] | (code[ip + 1] << 8); ip += 2;
             const c = locals[s];
             stack.push(c && typeof c === "object" ? c.v : c);
             break;
           }
           case OP.StoreCell: {
-            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const s = code[ip] | (code[ip + 1] << 8); ip += 2;
             const v = stack.pop();
             const c = locals[s];
             if (c && typeof c === "object") c.v = v; else locals[s] = { $cell: true, v };
             break;
           }
-          case OP.LoadUp: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; stack.push(frame.upvals[s]); break; }
-          case OP.StoreUp: { const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2; frame.upvals[s] = stack.pop(); break; }
+          case OP.LoadUp: { const s = code[ip] | (code[ip + 1] << 8); ip += 2; stack.push(frame.upvals[s]); break; }
+          case OP.StoreUp: { const s = code[ip] | (code[ip + 1] << 8); ip += 2; frame.upvals[s] = stack.pop(); break; }
           case OP.LoadUpCell: {
-            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const s = code[ip] | (code[ip + 1] << 8); ip += 2;
             const c = frame.upvals[s];
             stack.push(c && typeof c === "object" ? c.v : c);
             break;
           }
           case OP.StoreUpCell: {
-            const s = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const s = code[ip] | (code[ip + 1] << 8); ip += 2;
             const v = stack.pop();
             const c = frame.upvals[s];
             if (c && typeof c === "object") c.v = v; else frame.upvals[s] = { $cell: true, v };
@@ -445,46 +469,46 @@ export class VM {
             break;
           }
           case OP.Jump: {
-            frame.ip = (code[frame.ip] | (code[frame.ip + 1] << 8) | (code[frame.ip + 2] << 16) | (code[frame.ip + 3] << 24)) >>> 0;
+            ip = (code[ip] | (code[ip + 1] << 8) | (code[ip + 2] << 16) | (code[ip + 3] << 24)) >>> 0;
             break;
           }
           case OP.JumpIfFalse: {
-            const target = (code[frame.ip] | (code[frame.ip + 1] << 8) | (code[frame.ip + 2] << 16) | (code[frame.ip + 3] << 24)) >>> 0;
-            frame.ip += 4;
-            if (!stack.pop()) frame.ip = target;
+            const target = (code[ip] | (code[ip + 1] << 8) | (code[ip + 2] << 16) | (code[ip + 3] << 24)) >>> 0;
+            ip += 4;
+            if (!stack.pop()) ip = target;
             break;
           }
           case OP.JumpIfTrue: {
-            const target = (code[frame.ip] | (code[frame.ip + 1] << 8) | (code[frame.ip + 2] << 16) | (code[frame.ip + 3] << 24)) >>> 0;
-            frame.ip += 4;
-            if (stack.pop()) frame.ip = target;
+            const target = (code[ip] | (code[ip + 1] << 8) | (code[ip + 2] << 16) | (code[ip + 3] << 24)) >>> 0;
+            ip += 4;
+            if (stack.pop()) ip = target;
             break;
           }
           case OP.Call: {
-            const fidx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const argc = code[frame.ip++];
+            const fidx = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const argc = code[ip++];
             const base = stack.length - argc;
             const args = stack.slice(base); stack.length = base;
             const callee = this.bundle.functions[fidx];
             // contracts for callee (debug): requires checked here; ensures at Return
             if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
             const nf = this.newFrame(callee, args, []);
-            frames.push(nf); frame = nf;
-            break;
+            frame.ip = ip; frames.push(nf); frame = nf;
+            break inner;
           }
           case OP.TailCall: {
-            const fidx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const argc = code[frame.ip++];
+            const fidx = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const argc = code[ip++];
             const base = stack.length - argc;
             const args = stack.slice(base); stack.length = base;
             const callee = this.bundle.functions[fidx];
             if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
             const nf = this.newFrame(callee, args, frame.upvals.length && fidx === frame.fn.idx ? frame.upvals : []);
             frames[frames.length - 1] = nf; frame = nf;
-            break;
+            break inner;
           }
           case OP.CallValue: {
-            const argc = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const argc = code[ip] | (code[ip + 1] << 8); ip += 2;
             const base = stack.length - argc;
             const args = stack.slice(base);
             const cal = stack[base - 1];
@@ -493,15 +517,16 @@ export class VM {
               const callee = this.bundle.functions[cal.$fn];
               if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
               const nf = this.newFrame(callee, args, cal.caps ?? []);
-              frames.push(nf); frame = nf;
+              frame.ip = ip; frames.push(nf); frame = nf;
+              break inner;
             } else {
               return this.trap("attempt to call a non-function value", fn, ip0);
             }
             break;
           }
           case OP.CallNative: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const argc = code[frame.ip++];
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const argc = code[ip++];
             const base = stack.length - argc;
             const args = stack.slice(base); stack.length = base;
             const r = this.callNative(NATIVES[ni], args, fn, ip0);
@@ -509,8 +534,8 @@ export class VM {
             break;
           }
           case OP.MethodCall: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const argc = code[frame.ip++];
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const argc = code[ip++];
             const base = stack.length - (argc + 1);
             const all = stack.slice(base); stack.length = base;
             const receiver = all[0];
@@ -522,7 +547,8 @@ export class VM {
               const callArgs = r.__args;
               if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, callArgs);
               const nf = this.newFrame(callee, callArgs, r.__upvals ?? []);
-              frames.push(nf); frame = nf;
+              frame.ip = ip; frames.push(nf); frame = nf;
+              break inner;
             } else {
               stack.push(r === undefined ? null : r);
             }
@@ -539,15 +565,15 @@ export class VM {
             if (!frames.length) return result ?? null;
             frame = frames[frames.length - 1];
             frame.stack.push(result ?? null);
-            break;
+            break inner;
           }
           case OP.Closure: {
-            const fidx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const ncap = code[frame.ip++];
+            const fidx = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const ncap = code[ip++];
             const caps: any[] = [];
             for (let i = 0; i < ncap; i++) {
-              const kind = code[frame.ip++];
-              const idx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+              const kind = code[ip++];
+              const idx = code[ip] | (code[ip + 1] << 8); ip += 2;
               if (kind === 0) caps.push(locals[idx]);
               else if (kind === 1) {
                 const c = locals[idx];
@@ -560,7 +586,8 @@ export class VM {
             break;
           }
           case OP.MakeArray: {
-            const cnt = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const cnt = code[ip] | (code[ip + 1] << 8); ip += 2;
+            this._alloc(cnt * 16, fn, ip0);
             const elems = stack.splice(stack.length - cnt, cnt);
             stack.push(elems);
             break;
@@ -568,20 +595,23 @@ export class VM {
           case OP.MakeRepeat: {
             const count = stack.pop(), elem = stack.pop();
             const n = this.toIndex(count, fn, ip0);
+            this._alloc(n * 16, fn, ip0);
             const arr = new Array(n);
             for (let i = 0; i < n; i++) arr[i] = elem && typeof elem === "object" ? shallowClone(elem) : elem;
             stack.push(arr);
             break;
           }
           case OP.MakeTuple: {
-            const cnt = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const cnt = code[ip] | (code[ip + 1] << 8); ip += 2;
+            this._alloc(cnt * 16, fn, ip0);
             const elems = stack.splice(stack.length - cnt, cnt);
             stack.push(elems);
             break;
           }
           case OP.MakeStruct: {
-            const si = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const cnt = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const si = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const cnt = code[ip] | (code[ip + 1] << 8); ip += 2;
+            this._alloc(cnt * 32 + 64, fn, ip0);
             const sdef = this.bundle.structs[si];
             const vals = stack.splice(stack.length - cnt, cnt);
             const obj: any = { $t: sdef?.name ?? "?" };
@@ -590,20 +620,20 @@ export class VM {
             break;
           }
           case OP.LoadField: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
             const obj = stack.pop();
             stack.push(this.loadField(obj, consts[ni], fn, ip0));
             break;
           }
           case OP.StoreField: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
             const val = stack.pop(), obj = stack.pop();
             if (!obj || typeof obj !== "object") return this.trap("field assignment on a non-object value", fn, ip0);
             obj[consts[ni]] = val;
             break;
           }
           case OP.LoadElem: {
-            const idx = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const idx = code[ip] | (code[ip + 1] << 8); ip += 2;
             const obj = stack.pop();
             stack.push(this.loadElem(obj, idx, fn, ip0));
             break;
@@ -624,7 +654,7 @@ export class VM {
             break;
           }
           case OP.Range: {
-            const incl = code[frame.ip++];
+            const incl = code[ip++];
             const hi = stack.pop(), lo = stack.pop();
             if (typeof lo !== "number" || typeof hi !== "number" || hi === -1 && lo !== -1) {
               // hi === -1 encodes open-ended when lo present & compiler used sentinel
@@ -632,6 +662,7 @@ export class VM {
             }
             const arr: number[] = [];
             const end = incl ? hi : hi - 1;
+            if (typeof end === "number" && typeof lo === "number") this._alloc(Math.max(0, end - lo + 1) * 16, fn, ip0);
             if (typeof lo === "number" && typeof end === "number") {
               if (end - lo > 10_000_000) return this.trap("range is too large to materialize", fn, ip0);
               for (let i = lo; i <= end; i++) arr.push(i);
@@ -640,15 +671,16 @@ export class VM {
             break;
           }
           case OP.BuildVariant: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const argc = code[frame.ip++];
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const argc = code[ip++];
+            this._alloc(argc * 32 + 64, fn, ip0);
             const vals = stack.splice(stack.length - argc, argc);
             stack.push(makeVariant(consts[ni], vals));
             break;
           }
           case OP.BuildVariantFields: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
-            const argc = code[frame.ip++];
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
+            const argc = code[ip++];
             const vals = stack.splice(stack.length - argc, argc);
             const vname = consts[ni];
             const vdef = this.bundle.variants?.find((v) => v.name === vname);
@@ -658,13 +690,13 @@ export class VM {
             break;
           }
           case OP.IsVariant: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
             const v = stack.pop();
             stack.push(!!(v && typeof v === "object" && v.$v === consts[ni]));
             break;
           }
           case OP.Assert2: {
-            frame.ip += 2; // const idx unused (message is on the stack)
+            ip += 2; // const idx unused (message is on the stack)
             const msg = stack.pop();
             const cond = stack.pop();
             if (!cond) return this.trap(`assertion failed: ${typeof msg === "string" ? msg : toDisplay(msg)}`, fn, ip0);
@@ -690,20 +722,21 @@ export class VM {
                 if (!frames.length) return v;
                 frame = frames[frames.length - 1];
                 frame.stack.push(v);
-                break;
+                break inner;
               }
               if (v.$v === "Some" || v.$v === "Ok") { stack.push(v.a?.[0] ?? null); break; }
             }
             return this.trap("`?` operator used on a value that is not Option/Result", fn, ip0);
           }
           case OP.Cast: {
-            const ni = code[frame.ip] | (code[frame.ip + 1] << 8); frame.ip += 2;
+            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
             const v = stack.pop();
             stack.push(this.cast(v, consts[ni], fn, ip0));
             break;
           }
           default:
             return this.trap(`unknown opcode ${op} at ${ip0}`, fn, ip0);
+          }
         }
       }
     } catch (e) {
@@ -734,10 +767,12 @@ export class VM {
 
   arith(op: number, a: any, b: any, fn: CompiledFn, ip: number): any {
     if (op === OP.Add && (typeof a === "string" || typeof b === "string")) {
-      return toDisplay(a) + toDisplay(b);
+      const joined = toDisplay(a) + toDisplay(b);
+      this._alloc(joined.length * 2 + 32, fn, ip);
+      return joined;
     }
     if (typeof a !== "number" || typeof b !== "number") {
-      return this.trap(`arithmetic on non-numbers (${toDisplay(a)} and ${toDisplay(b)})`, fn, ip);
+      return this.trap(`arithmetic on non-numbers (${vmTypeName(a)} and ${vmTypeName(b)})`, fn, ip);
     }
     let r: number;
     switch (op) {
@@ -817,7 +852,7 @@ export class VM {
   }
 
   toIndex(v: any, fn: CompiledFn, ip: number): number {
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return this.trap(`expected a non-negative integer index, got ${toDisplay(v)}`, fn, ip);
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return this.trap(`expected a non-negative integer index, got a ${vmTypeName(v)} value`, fn, ip);
     return v;
   }
 
@@ -825,12 +860,12 @@ export class VM {
     if (Array.isArray(obj)) return obj.length;
     if (obj instanceof Map) return obj.size;
     if (typeof obj === "string") return [...obj].length;
-    return this.trap(`len() of a value with no length (${toDisplay(obj)})`, fn, ip);
+    return this.trap(`len() of a value with no length (${vmTypeName(obj)})`, fn, ip);
   }
 
   index(obj: any, idx: any, fn: CompiledFn, ip: number): any {
     if (obj instanceof Map) {
-      if (!obj.has(idx)) return this.trap(`no entry found for key ${toDisplay(idx)}`, fn, ip);
+      if (!obj.has(idx)) return this.trap(`no entry found for key`, fn, ip);
       return obj.get(idx);
     }
     const i = this.toIndex(idx, fn, ip);
@@ -847,7 +882,7 @@ export class VM {
       if (i >= obj.a.length) return this.trap("variant index out of bounds", fn, ip);
       return obj.a[i];
     }
-    return this.trap(`cannot index a value of type ${toDisplay(obj)}`, fn, ip);
+    return this.trap(`cannot index a value of type ${vmTypeName(obj)}`, fn, ip);
   }
 
   storeIndex(obj: any, idx: any, val: any, fn: CompiledFn, ip: number) {
@@ -868,7 +903,7 @@ export class VM {
       // tuple-struct numeric fields stored under "0".."n"
       return this.trap(`no field \`${name}\` on ${obj.$t ?? obj.$v ?? "value"}`, fn, ip);
     }
-    return this.trap(`cannot access field \`${name}\` on ${toDisplay(obj)}`, fn, ip);
+    return this.trap(`cannot access field \`${name}\` on ${vmTypeName(obj)}`, fn, ip);
   }
 
   loadElem(obj: any, idx: number, fn: CompiledFn, ip: number): any {
@@ -895,7 +930,7 @@ export class VM {
       if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) return this.trap(`cannot cast string to float`, fn, ip); return n; }
       if (typeof v === "boolean") return v ? 1 : 0;
       if (typeof v === "string") return v.length ? v.codePointAt(0)! : 0;
-      return this.trap(`cannot cast ${toDisplay(v)} to ${t}`, fn, ip);
+      return this.trap(`cannot cast a ${vmTypeName(v)} value to ${t}`, fn, ip);
     }
     if (["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"].includes(base)) {
       let n: number;
@@ -906,14 +941,14 @@ export class VM {
         const p = v.length === 1 ? v.codePointAt(0)! : parseInt(v, 10);
         if (Number.isNaN(p)) return this.trap("cannot cast string to integer", fn, ip);
         n = p;
-      } else return this.trap(`cannot cast ${toDisplay(v)} to ${t}`, fn, ip);
+      } else return this.trap(`cannot cast a ${vmTypeName(v)} value to ${t}`, fn, ip);
       return wrapToBits(n, base);
     }
     if (base === "str" || base === "String" || base === "string") return toDisplay(v);
     if (base === "char") {
       if (typeof v === "number") return String.fromCodePoint(Math.trunc(v));
       if (typeof v === "string" && v.length) return [...v][0];
-      return this.trap(`cannot cast ${toDisplay(v)} to char`, fn, ip);
+      return this.trap(`cannot cast a ${vmTypeName(v)} value to char`, fn, ip);
     }
     if (base === "bool") return !!v;
     return v;
@@ -922,6 +957,9 @@ export class VM {
   callNative(name: string, args: any[], fn: CompiledFn, ip: number): any {
     if (this.opts.denyFs && ["read_file", "write_file", "list_dir", "mkdir", "remove_file", "path_exists", "is_dir", "file_response", "static_response"].includes(name)) {
       return this.trap("capability denied: filesystem access blocked by --deny-fs", fn, ip);
+    }
+    if (this.opts.denyFsWrite && ["write_file", "mkdir", "remove_file"].includes(name)) {
+      return this.trap("capability denied: filesystem writes blocked by --deny-fs-write", fn, ip);
     }
     if (this.opts.denyExec && name === "run_command") {
       return this.trap("capability denied: process execution blocked by --deny-exec", fn, ip);
@@ -940,13 +978,13 @@ export class VM {
         const v = args[0];
         if (typeof v === "number") return Math.trunc(v);
         if (typeof v === "boolean") return v ? 1 : 0;
-        if (typeof v === "string") { const n = parseInt(v, 10); return Number.isNaN(n) ? this.trap(`cannot parse int from "${v}"`, fn, ip) : n; }
+        if (typeof v === "string") { const n = parseInt(v, 10); return Number.isNaN(n) ? this.trap(`cannot parse int from a string value`, fn, ip) : n; }
         return this.trap("int() expects a number, string, or bool", fn, ip);
       }
       case "float": {
         const v = args[0];
         if (typeof v === "number") return v;
-        if (typeof v === "string") { const n = parseFloat(v); return Number.isNaN(n) ? this.trap(`cannot parse float from "${v}"`, fn, ip) : n; }
+        if (typeof v === "string") { const n = parseFloat(v); return Number.isNaN(n) ? this.trap(`cannot parse float from a string value`, fn, ip) : n; }
         return this.trap("float() expects a number or string", fn, ip);
       }
       case "abs": return typeof args[0] === "number" ? Math.abs(args[0]) : this.trap("abs() expects a number", fn, ip);
@@ -994,7 +1032,13 @@ export class VM {
         while (Date.now() < end) { /* eager future: VM executes async work at call time */ }
         return { $t: "Future", value: 0 };
       }
-      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": case "http_get": case "http_post": case "http_get_async": case "http_post_async": case "serve_ws": {
+      case "join_all": {
+        const arr = args[0];
+        if (!Array.isArray(arr)) return this.trap("join_all expects a Vec of futures", fn, ip);
+        const vals = arr.map((f: any) => (f && typeof f === "object" && f.$t === "Future" ? f.value ?? null : f ?? null));
+        return { $t: "Future", value: vals };
+      }
+      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": case "http_get": case "http_post": case "http_get_async": case "http_post_async": case "serve_ws": case "ws_connect": case "ws_send": case "ws_recv_async": case "ws_close": {
         return this.trap(`${name}() requires the native backend (synchronous SQLite via Bun) — run with --native or build with --exe`, fn, ip);
       }
       case "path_exists": return existsSync(String(args[0] ?? ""));
@@ -1224,7 +1268,7 @@ export class VM {
       case "len": return this.lenOf(r, fn, ip);
       case "is_empty": return this.lenOf(r, fn, ip) === 0;
       case "push": {
-        if (Array.isArray(r)) { r.push(args[0]); return null; }
+        if (Array.isArray(r)) { this._alloc(16, fn, ip); r.push(args[0]); return null; }
         return this.trap("push on a non-Vec value", fn, ip);
       }
       case "pop": {
@@ -1463,7 +1507,7 @@ export class VM {
         const v = variantOf();
         if (v === "Some" || v === "Ok") return r.a?.[0] ?? null;
         if (v === "None") return this.trap("called `Option::unwrap()` on a `None` value", fn, ip);
-        if (v === "Err") return this.trap(`called \`Result::unwrap()\` on an \`Err\` value: ${toDisplay(r.a?.[0])}`, fn, ip);
+        if (v === "Err") return this.trap(`called \`Result::unwrap()\` on an \`Err\` value`, fn, ip);
         return r;
       }
       case "expect": {
@@ -1507,7 +1551,7 @@ export class VM {
       case "get_or_insert": return r;
       default:
         if (r && typeof r === "object" && "$t" in r) return this.trap(`no method \`${name}\` found for type ${r.$t}`, fn, ip);
-        return this.trap(`no method \`${name}\` found for value ${toDisplay(r)}`, fn, ip);
+        return this.trap(`no method \`${name}\` found for value of type ${vmTypeName(r)}`, fn, ip);
     }
   }
 

@@ -22,6 +22,9 @@ bun run src/cli.ts test <files...>              # #[test] runner (--native, --js
 bun run src/cli.ts doc <file> -o out.html       # API documentation
 bun run src/cli.ts lsp                          # language server (editors)
 bun run src/cli.ts add <path>                   # add dep to hattele.toml
+bun run src/cli.ts debug <file>                 # VM debugger: break/step/print
+bun run src/cli.ts fuzz <file> [--runs N]       # fuzz fuzz_case(x) for crashes
+bun run src/cli.ts run <file> --sandbox --timeout-ms 5000 --max-memory 64MB
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 ```
 

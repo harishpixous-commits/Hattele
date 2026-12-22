@@ -12,6 +12,7 @@ notes.db*
 
 # Generic
 node_modules/
+.tools/
 coverage/
 .DS_Store
 Thumbs.db

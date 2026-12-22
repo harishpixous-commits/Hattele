@@ -289,7 +289,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyExec: boolean; parallel: boolean; aot: boolean }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -318,8 +318,17 @@ function runJsFile(file: string, args: string[]): number {
   return r.status ?? 1;
 }
 
+export function parseBytes(s: string): number | null {
+  const m = String(s).trim().match(/^(\d+(?:\.\d+)?)\s*(KB|MB|GB|B)?$/i);
+  if (!m) return null;
+  const n = parseFloat(m[1]);
+  const unit = (m[2] ?? "B").toUpperCase();
+  const mult = unit === "KB" ? 1024 : unit === "MB" ? 1024 * 1024 : unit === "GB" ? 1024 * 1024 * 1024 : 1;
+  return Math.floor(n * mult);
+}
+
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyExec: false, parallel: false, aot: false };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42 };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -340,12 +349,32 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "--deny-exec") f.denyExec = true;
     else if (a === "--parallel") f.parallel = true;
     else if (a === "--aot") f.aot = true;
+    else if (a === "--deny-fs-write") f.denyFsWrite = true;
+    else if (a === "--sandbox") f.sandbox = true;
+    else if (a === "--max-steps") f.maxSteps = parseInt(argv[++i] ?? "", 10) || null;
+    else if (a === "--timeout-ms") f.timeoutMs = parseInt(argv[++i] ?? "", 10) || null;
+    else if (a === "--max-memory") f.maxMemoryBytes = parseBytes(argv[++i] ?? "");
+    else if (a === "--library") f.library = true;
+    else if (a === "--runs") f.fuzzRuns = parseInt(argv[++i] ?? "", 10) || null;
+    else if (a === "--seed") f.fuzzSeed = parseInt(argv[++i] ?? "", 10) || 0;
     else if (a === "--target") f.target = argv[++i] ?? null;
     else if (a.startsWith("--target=")) f.target = a.slice("--target=".length);
     else if (a.startsWith("-") && a !== "-") { /* unknown flag: ignore */ }
     else f.files.push(a);
   }
   return f;
+}
+
+function vmOptsFromFlags(flags: Flags): { denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; maxSteps?: number; timeoutMs?: number; maxMemoryBytes?: number } {
+  return {
+    denyNet: flags.denyNet || flags.sandbox,
+    denyFs: flags.denyFs,
+    denyFsWrite: flags.denyFsWrite || flags.sandbox,
+    denyExec: flags.denyExec || flags.sandbox,
+    maxSteps: flags.maxSteps ?? undefined,
+    timeoutMs: flags.timeoutMs ?? undefined,
+    maxMemoryBytes: flags.maxMemoryBytes ?? undefined,
+  };
 }
 
 async function cmdRun(flags: Flags, files: string[]): Promise<number> {
@@ -361,6 +390,10 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
   printDiagnostics(res, file);
   if (!gate(res, flags, file)) return 1;
   if (flags.native) {
+    if (flags.denyNet || flags.sandbox) process.env.HATTELE_DENY_NET = "1";
+    if (flags.denyFs) process.env.HATTELE_DENY_FS = "1";
+    if (flags.denyFsWrite || flags.sandbox) process.env.HATTELE_DENY_FS_WRITE = "1";
+    if (flags.denyExec || flags.sandbox) process.env.HATTELE_DENY_EXEC = "1";
     const transpile = await loadTranspile();
     const js = transpile(res.program, res.checker!, { sourceName: basename(file) });
     const dir = join(process.cwd(), ".hattele-native");
@@ -375,7 +408,7 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     return runJsFile(file2, flags.args);
   }
   const inputText = flags.input ? readFileSync(flags.input, "utf8") : await readStdinText();
-  const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, denyNet: flags.denyNet, denyFs: flags.denyFs, denyExec: flags.denyExec });
+  const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, ...vmOptsFromFlags(flags) });
   try {
     const r = vm.run();
     process.stdout.write(r.stdout);
@@ -509,7 +542,7 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   if (flags.target === "js") {
     const out = flags.out ?? file.replace(/\.ht$/, ".mjs");
     const transpile = await loadTranspile();
-    writeFileSync(out, transpile(res.program, res.checker!, { sourceName: basename(file) }));
+    writeFileSync(out, transpile(res.program, res.checker!, { sourceName: basename(file), library: flags.library }));
     console.log(`built ${out} (native JS backend, ${res.hash})`);
     return 0;
   }
@@ -666,7 +699,7 @@ async function cmdDebug(flags: Flags, files: string[]): Promise<number> {
       process.stdout.write(help + "\n");
     }
   };
-  const vm = new VM(res.bundle, { args: flags.args, denyNet: flags.denyNet, denyFs: flags.denyFs, denyExec: flags.denyExec, onStep });
+  const vm = new VM(res.bundle, { args: flags.args, ...vmOptsFromFlags(flags), onStep });
   try {
     const r = vm.run();
     process.stdout.write(r.stdout);
@@ -749,7 +782,7 @@ async function cmdServe(): Promise<number> {
             respond(id, true, { result: { ok: false, cached, error: "verification failed", obligations: failed } });
             break;
           }
-          const vm = new VM(res.bundle, { args: params?.args ?? [], input: params?.input ?? "", release, denyNet: !!params?.denyNet, denyFs: !!params?.denyFs, denyExec: !!params?.denyExec });
+          const vm = new VM(res.bundle, { args: params?.args ?? [], input: params?.input ?? "", release, denyNet: !!(params?.sandbox || params?.denyNet), denyFs: !!params?.denyFs, denyFsWrite: !!(params?.sandbox || params?.denyFsWrite), denyExec: !!(params?.sandbox || params?.denyExec), maxSteps: typeof params?.maxSteps === "number" ? params.maxSteps : undefined, timeoutMs: typeof params?.timeoutMs === "number" ? params.timeoutMs : undefined, maxMemoryBytes: typeof params?.maxMemoryBytes === "number" ? params.maxMemoryBytes : undefined });
           try {
             const r = vm.run();
             respond(id, true, { result: { ok: r.exitCode === 0, stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, cached, wallMs: performance.now() - t0 } });
@@ -864,7 +897,7 @@ async function cmdMcp(): Promise<number> {
         if (!res.ok || !res.bundle) return { ...jsonText({ ok: false, cached, diagnostics: res.diagnostics, parseError: res.parseError, compilerErrors: res.compilerErrors }), isError: true };
         const failed = res.obligations.filter((o) => o.status === "failed");
         if (failed.length && !a?.lenient) return { ...jsonText({ ok: false, cached, error: "verification failed", obligations: failed }), isError: true };
-        const vm = new VM(res.bundle, { args: a?.args ?? [], input: a?.input ?? "", release, denyNet: !!a?.denyNet, denyFs: !!a?.denyFs, denyExec: !!a?.denyExec });
+        const vm = new VM(res.bundle, { args: a?.args ?? [], input: a?.input ?? "", release, denyNet: !!(a?.sandbox || a?.denyNet), denyFs: !!a?.denyFs, denyFsWrite: !!(a?.sandbox || a?.denyFsWrite), denyExec: !!(a?.sandbox || a?.denyExec), maxSteps: typeof a?.maxSteps === "number" ? a.maxSteps : undefined, timeoutMs: typeof a?.timeoutMs === "number" ? a.timeoutMs : undefined, maxMemoryBytes: typeof a?.maxMemoryBytes === "number" ? a.maxMemoryBytes : undefined });
         try {
           const r = vm.run();
           return jsonText({ ok: r.exitCode === 0, stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, cached });
@@ -1026,7 +1059,7 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
       results.push({ name: node.name, ok, ms, error: firstErr });
     }
   } else {
-    const vm = new VM(res.bundle!, { args: [], denyNet: flags.denyNet, denyFs: flags.denyFs, denyExec: flags.denyExec });
+    const vm = new VM(res.bundle!, { args: [], ...vmOptsFromFlags(flags) });
     for (const node of tests) {
       const t0 = performance.now();
       const idx = res.bundle!.functions.findIndex((fn) => fn.node === node);
@@ -1141,6 +1174,103 @@ function cmdDoc(flags: Flags, files: string[]): number {
   return res.ok ? 0 : 1;
 }
 
+function cmdFuzz(flags: Flags, files: string[]): number {
+  if (!files.length) {
+    const pf = projectFiles();
+    if (pf) files = pf;
+  }
+  if (!files.length) { process.stderr.write("hattele fuzz: missing file\n"); return 2; }
+  let res: CompileResult;
+  try { res = compileFiles(files, { release: flags.release }); }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  printDiagnostics(res, files[0]);
+  if (!res.ok || !res.bundle) return 1;
+  const targets = collectCheckableFns(res.program).filter((f) => f.node.name === "fuzz_case" && (f.node.params ?? []).length === 1);
+  if (!targets.length) {
+    process.stderr.write("hattele fuzz: no `fn fuzz_case(x: str) -> ...` target found\n");
+    return 2;
+  }
+  const target = targets[0].node;
+  const idx = res.bundle.functions.findIndex((fn) => fn.node === target);
+  if (idx < 0) { process.stderr.write("hattele fuzz: target was not compiled\n"); return 1; }
+  const paramTy = target.params?.[0]?.ty ? typeStr(target.params[0].ty) : "str";
+  const isIntParam = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"].includes(paramTy);
+  // seed corpus: string literals from the program + defaults
+  const seeds: string[] = [];
+  const seen = new Set<string>();
+  const walk = (x: any): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (x.k === "lit" && x.litKind === "str" && typeof x.v === "string" && !seen.has(x.v)) {
+      seen.add(x.v);
+      if (seeds.length < 24) seeds.push(x.v);
+    }
+    for (const k in x) {
+      if (k === "_sig" || k === "sp") continue;
+      const v = x[k];
+      if (v && typeof v === "object") walk(v);
+    }
+  };
+  walk(res.program);
+  for (const dflt of ["", "a", "hello", "xabc", "CRASH", "{\"k\":1}", "A".repeat(200), "-1", "99999999999999999999"]) {
+    if (!seen.has(dflt)) { seen.add(dflt); seeds.push(dflt); }
+  }
+  let state = (flags.fuzzSeed >>> 0) || 42;
+  const rng = () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const mutate = (s: string): string => {
+    let out = s;
+    const ops = 1 + Math.floor(rng() * 3);
+    for (let i = 0; i < ops; i++) {
+      const op = Math.floor(rng() * 5);
+      if (op === 0 && out.length) {
+        const p = Math.floor(rng() * out.length);
+        const c = String.fromCharCode(32 + Math.floor(rng() * 95));
+        out = out.slice(0, p) + c + out.slice(p + 1);
+      } else if (op === 1 && out.length) {
+        out = out.slice(0, Math.floor(rng() * out.length));
+      } else if (op === 2) {
+        out = (out + out).slice(0, 4096);
+      } else if (op === 3) {
+        const p = Math.floor(rng() * (out.length + 1));
+        out = out.slice(0, p) + String.fromCharCode(32 + Math.floor(rng() * 95)) + out.slice(p);
+      } else if (op === 4 && out.length > 1) {
+        const p = Math.floor(rng() * out.length);
+        out = out.slice(0, p) + out.slice(p + 1);
+      }
+      if (out.length > 4096) out = out.slice(0, 4096);
+    }
+    return out;
+  };
+  const runs = flags.fuzzRuns ?? 1000;
+  const crashes: { input: string; error: string }[] = [];
+  for (let r = 0; r < runs && crashes.length < 5; r++) {
+    const seed = r < seeds.length ? seeds[r] : seeds[Math.floor(rng() * seeds.length)];
+    const input = r < seeds.length ? seed : mutate(seed);
+    const argVal = isIntParam ? (parseInt(input, 10) || 0) : input;
+    const vm = new VM(res.bundle, { maxSteps: 200000, ...vmOptsFromFlags(flags) });
+    try {
+      vm.invokeSync(idx, [argVal], []);
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (msg.includes("contract violation")) continue;
+      crashes.push({ input, error: msg });
+    }
+  }
+  if (flags.json) {
+    console.log(JSON.stringify({ ok: crashes.length === 0, runs, crashes }, null, 2));
+  } else {
+    for (const c of crashes) console.log(`crash: input=${JSON.stringify(c.input)} error=${c.error}`);
+    console.log(`fuzz: ${runs} runs, ${crashes.length} crash(es)`);
+  }
+  return crashes.length ? 1 : 0;
+}
+
 function cmdNew(name: string): number {
   const dir = resolve(name);
   mkdirSync(dir, { recursive: true });
@@ -1228,6 +1358,7 @@ Usage:
   hattele mcp              MCP server (Model Context Protocol) for any MCP client
   hattele lsp              Language server (LSP) for editors
   hattele test <files...>  run #[test] functions [--native] [--json]
+  hattele fuzz <file>      fuzz fuzz_case(x) with mutated seeds [--runs N] [--seed N]
   hattele doc <file>       generate HTML API documentation
   hattele add <path>       add a dependency path to hattele.toml
   hattele new <name>
@@ -1258,6 +1389,7 @@ export async function main(argv: string[]): Promise<number> {
     case "doc": return cmdDoc(flags, flags.files);
     case "lsp": { const m = await import("./lsp.ts"); return m.runLsp(); }
     case "bench": return cmdBench(flags.files[0]);
+    case "fuzz": return cmdFuzz(flags, flags.files);
     default:
       // bare file path: hattele file.ht
       if (!cmd.startsWith("-") && (cmd.endsWith(".ht") || existsSync(cmd))) {

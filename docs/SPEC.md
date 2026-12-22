@@ -188,6 +188,23 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 - `doc <file> [-o out.html]`: generates HTML API documentation from signatures/contracts.
 - `lsp`: Language Server (diagnostics incl. failed obligations, hover types,
   go-to-definition, document symbols, completion) over stdio Content-Length framing.
+- Sandbox & limits: `--sandbox` denies network, process execution, and filesystem
+  writes; granular `--deny-net/--deny-fs/--deny-fs-write/--deny-exec`;
+  `--max-steps N`, `--timeout-ms N`, `--max-memory <bytes|KB|MB>` bound VM execution
+  (step/time/memory traps). Native backend honors the deny flags via
+  `HATTELE_DENY_*` env gates; step/memory limits are VM-enforced.
+- `debug <file>`: interactive VM debugger — `break <line>`, `step`, `print`/`locals`,
+  `continue`, `quit`; pauses at the entry point, prompts per breakpoint.
+- `fuzz <file> [--runs N] [--seed N]`: deterministic mutation fuzzer over
+  `fn fuzz_case(x: str) -> ...` (seeds = program string literals + defaults,
+  mutated; contract violations are expected rejections, other traps are crashes).
+- Library mode: `build --target js --library` emits an ES module exporting Hattele
+  functions by name (no `main` invocation) for use from React/Angular/Node frontends.
+- Async: `async fn` calls return `Future<T>`; postfix `.await` unwraps; `async { }`
+  blocks; `sleep_async`, `http_get_async`, `http_post_async`, `join_all(futures)`.
+  VM futures are eager; native futures are real Promises. `serve_ws(port, handler)`
+  is a WebSocket echo server (native backend) and `ws_connect/ws_send/ws_recv_async/
+  ws_close` the matching client.
 - Daemon/MCP incremental verification: `serve`/`mcp` keep a per-function obligation
   cache keyed by function content + registry fingerprint — unchanged functions skip
   re-verification across edits in a long-lived session.
