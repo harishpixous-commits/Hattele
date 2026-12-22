@@ -155,6 +155,40 @@ describe("Node.js runtime (shared-hosting style)", () => {
   }, 60000);
 });
 
+describe("static + kubernetes packaging", () => {
+  test("--platform static publishes SPA root files + hattele-lib.mjs", async () => {
+    const { dir, file, out } = setupProject("4321");
+    try {
+      const r = spawnCli(["package", file, "--platform", "static", "-o", out], dir);
+      expect(r.status).toBe(0);
+      expect(readFileSync(join(out, "index.html"), "utf8")).toContain("spa");
+      expect(readFileSync(join(out, "_redirects"), "utf8")).toContain("/* /index.html 200");
+      const vercel = JSON.parse(readFileSync(join(out, "vercel.json"), "utf8"));
+      expect(Array.isArray(vercel.rewrites)).toBe(true);
+      expect(existsSync(join(out, ".nojekyll"))).toBe(true);
+      expect(readFileSync(join(out, "404.html"), "utf8")).toContain("spa");
+      expect(existsSync(join(out, "hattele-lib.mjs"))).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60000);
+
+  test("--platform kubernetes writes deployment/service/kustomization with detected port", () => {
+    const { dir, file, out } = setupProject("4321");
+    try {
+      const r = spawnCli(["package", file, "--platform", "kubernetes", "-o", out], dir);
+      expect(r.status).toBe(0);
+      const dep = readFileSync(join(out, "k8s", "deployment.yaml"), "utf8");
+      expect(dep).toContain("containerPort: 4321");
+      expect(dep).toContain("image: hattele-app:latest");
+      expect(dep).toContain("readinessProbe");
+      expect(dep).toContain("memory: 128Mi");
+      const svc = readFileSync(join(out, "k8s", "service.yaml"), "utf8");
+      expect(svc).toContain("targetPort: 4321");
+      expect(existsSync(join(out, "k8s", "kustomization.yaml"))).toBe(true);
+      expect(existsSync(join(out, "k8s", "ingress.yaml"))).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60000);
+});
+
 describe("hattele deploy (docker)", () => {
   test("without docker it packages and prints guidance; with docker it builds", () => {
     const hasDocker = (() => {

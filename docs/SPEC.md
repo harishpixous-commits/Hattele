@@ -183,7 +183,7 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 - `disasm`: prints bytecode listings.
 - `new <name>`: scaffolds `main.ht` + `hattele.toml`.
 - `add <path>`: appends a dependency path to `hattele.toml` `deps` (deduplicated).
-- `package <file> [--platform docker|compose|systemd|windows|aws|ecs|fly|render|nginx|shared|all]
+- `package <file> [--platform docker|compose|systemd|windows|aws|ecs|fly|render|nginx|shared|static|kubernetes|all]
   [--aot] [-o dir]`: generates deploy artifacts (Dockerfile for JS/AOT backend,
   docker-compose, Procfile, PM2 ecosystem, Nginx vhost, shared-hosting Node/Passenger
   bundle, systemd unit, Windows WinSW/IIS files, ECS task

@@ -543,7 +543,7 @@ async function buildAotBinary(rsSource: string, out: string, hash: string): Prom
     process.stderr.write("error: AOT compile requires rustc on PATH (install Rust via https://rustup.rs) or use --target rust to emit source only\n");
     return 1;
   }
-  const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1"];
+  const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1", "-C", "strip=symbols"];
   let r = spawnSync(found.cmd, [...baseArgs, "-C", "panic=abort", rsFile, "-o", out], { stdio: "inherit" });
   if (r.status !== 0) {
     r = spawnSync(found.cmd, [...baseArgs, rsFile, "-o", out], { stdio: "inherit" });
@@ -1686,6 +1686,113 @@ async function cmdPackage(flags: Flags, files: string[]): Promise<number> {
     "",
   ].join("\n"));
 
+  writeIf(wantAll || platform === "kubernetes", "k8s/deployment.yaml", [
+    "apiVersion: apps/v1",
+    "kind: Deployment",
+    "metadata:",
+    "  name: hattele-app",
+    "spec:",
+    "  replicas: 1 # SQLite is single-writer: keep 1 replica (or use a read-only DB image per replica)",
+    "  selector:",
+    "    matchLabels: { app: hattele-app }",
+    "  template:",
+    "    metadata:",
+    "      labels: { app: hattele-app }",
+    "    spec:",
+    "      containers:",
+    "        - name: app",
+    "          image: hattele-app:latest # REPLACE with your registry image",
+    "          ports:",
+    `            - containerPort: ${port}`,
+    "          env:",
+    `            - { name: PORT, value: "${port}" }`,
+    "          resources:",
+    "            requests: { cpu: 100m, memory: 128Mi }",
+    "            limits: { cpu: 500m, memory: 512Mi }",
+    "          readinessProbe:",
+    `            httpGet: { path: /, port: ${port} }`,
+    "            initialDelaySeconds: 2",
+    "          livenessProbe:",
+    `            httpGet: { path: /, port: ${port} }`,
+    "            initialDelaySeconds: 5",
+    "          volumeMounts:",
+    "            - { name: data, mountPath: /app/data }",
+    "      volumes:",
+    "        - name: data",
+    "          persistentVolumeClaim:",
+    "            claimName: hattele-data",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "kubernetes", "k8s/service.yaml", [
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: hattele-app",
+    "spec:",
+    "  selector: { app: hattele-app }",
+    "  ports:",
+    `    - port: 80`,
+    `      targetPort: ${port}`,
+    "  type: ClusterIP # use LoadBalancer or the Ingress below for public traffic",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "kubernetes", "k8s/pvc.yaml", [
+    "apiVersion: v1",
+    "kind: PersistentVolumeClaim",
+    "metadata:",
+    "  name: hattele-data",
+    "spec:",
+    "  accessModes: [ReadWriteOnce]",
+    "  resources:",
+    "    requests:",
+    "      storage: 1Gi",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "kubernetes", "k8s/ingress.yaml", [
+    "apiVersion: networking.k8s.io/v1",
+    "kind: Ingress",
+    "metadata:",
+    "  name: hattele-app",
+    "  annotations:",
+    "    nginx.ingress.kubernetes.io/proxy-read-timeout: \"60\"",
+    "spec:",
+    "  rules:",
+    "    - http:",
+    "        paths:",
+    "          - path: /",
+    "            pathType: Prefix",
+    "            backend:",
+    "              service:",
+    "                name: hattele-app",
+    "                port:",
+    "                  number: 80",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "kubernetes", "k8s/kustomization.yaml", [
+    "resources:",
+    "  - deployment.yaml",
+    "  - service.yaml",
+    "  - pvc.yaml",
+    "#  - ingress.yaml  # uncomment when your cluster has an ingress controller",
+    "",
+  ].join("\n"));
+  if (platform === "static" || wantAll) {
+    const distDir = join(srcDir, "frontend", "dist");
+    const frontDir = existsSync(distDir) ? distDir : join(srcDir, "frontend");
+    if (existsSync(frontDir)) {
+      cpSync(frontDir, outDir, { recursive: true });
+    } else {
+      process.stderr.write("warning: no frontend/ directory found for static package — add your React/Angular build output under frontend/dist\n");
+    }
+    writeFileSync(join(outDir, "_redirects"), "/* /index.html 200\n");
+    writeFileSync(join(outDir, "vercel.json"), JSON.stringify({ rewrites: [{ source: "/(.*)", destination: "/index.html" }] }, null, 2) + "\n");
+    writeFileSync(join(outDir, ".nojekyll"), "");
+    const indexHtml = join(outDir, "index.html");
+    if (existsSync(indexHtml)) writeFileSync(join(outDir, "404.html"), readFileSync(indexHtml, "utf8"));
+    const transpileLib = await loadTranspile();
+    writeFileSync(join(outDir, "hattele-lib.mjs"), transpileLib(res.program, res.checker!, { sourceName: basename(file), library: true }));
+  }
+
   writeFileSync(join(outDir, "DEPLOY.md"), [
     "# Deploying this Hattele app",
     "",
@@ -1717,6 +1824,12 @@ async function cmdPackage(flags: Flags, files: string[]): Promise<number> {
     "## Windows hosting",
     "- AOT exe as a service: copy app.exe + windows/hattele.WinSW.xml (+ WinSW exe), run windows/install-service.ps1 as Administrator. Or `hattele service install app.exe`.",
     "- IIS: use windows/iis-web.config reverse-proxy rules (URL Rewrite + ARR) in front of localhost:" + String(port) + ".",
+    "",
+    "## Static hosting (free plans: Netlify / Vercel / Cloudflare Pages / GitHub Pages)",
+    "Upload this package folder as the publish directory. _redirects (Netlify/Cloudflare), vercel.json (Vercel), .nojekyll + 404.html (GitHub Pages) handle SPA routing. Backend APIs cannot run on static-only hosting — deploy the API via Docker/ECS/Fly above and point the frontend at it (same-origin /api in production, dev proxy locally).",
+    "",
+    "## Kubernetes",
+    "kubectl apply -k k8s/  (replace the image placeholder in k8s/deployment.yaml first; SQLite is single-writer, so keep 1 replica on the PVC)",
     "",
     "## Data persistence",
     "SQLite files (db_open) live relative to the working directory. Mount a volume at /app/data and open paths like \"data/app.db\" (WAL mode recommended: PRAGMA journal_mode=WAL).",

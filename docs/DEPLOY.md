@@ -131,6 +131,37 @@ Bun), run it under the generated **systemd** unit, and front it with **Nginx**
 (`--platform nginx` writes a reverse-proxy vhost for `127.0.0.1:<port>` with
 WebSocket upgrade headers; add TLS with certbot). Or run the Docker image.
 
+## Plan-fit matrix (every tier works)
+
+| Plan tier | What to use | Notes |
+|---|---|---|
+| **Free static hosting** (Netlify, Vercel, Cloudflare Pages, GitHub Pages) | `hattele package --platform static` | Publishes `frontend/dist` at the root with per-platform SPA routing (`_redirects`, `vercel.json`, `.nojekyll`+`404.html`). Frontend-only: APIs must live on a backend host below. `hattele-lib.mjs` (library build) rides along for Hattele logic in the browser. |
+| **Free-tier PaaS** (Render free, Railway trial, Fly allowances) | JS Docker package (`--platform docker`) | Free dynos spin down when idle (cold starts) and have ephemeral disks — SQLite on the writable layer restarts empty; use a hosted/flow DB for persistence there. |
+| **Shared hosting** (Bluehost/Hostinger cPanel & hPanel) | `--platform shared` (Node.js app) | See the shared-hosting section above. |
+| **Small VPS** (512 MB–1 GB: Hostinger/Bluehost VPS, Hetzner, Lightsail…) | **AOT binary** (`--platform systemd` or Docker) | ~2–5 MB stripped binary, ms startup, tiny RSS — the sweet spot. Front with the generated Nginx vhost. |
+| **Cloud containers** (Fly, Render paid, App Runner, ECS, Kubernetes) | `--platform docker|fly|aws|kubernetes` | Scale replicas horizontally for stateless APIs; SQLite stays single-writer (1 replica + PVC, or move hot data to a network DB). |
+| **Dedicated / bare metal** | AOT binary under systemd | No runtime tax at all. |
+
+## Kubernetes
+
+`hattele package --platform kubernetes` writes `k8s/` manifests (Deployment with
+resource requests/limits and probes, Service, PVC for `/app/data`, optional
+Ingress, kustomization). Replace the image placeholder, then
+`kubectl apply -k k8s/`. SQLite is single-writer — the template defaults to
+**1 replica** on a ReadWriteOnce PVC; scale out by moving state to a network
+database, not by adding SQLite replicas.
+
+## Static hosting (free plans)
+
+`hattele package --platform static` produces a publish-ready folder: your
+`frontend/dist` (React/Angular/Vue build output) at the root, SPA routing files
+for each platform (`_redirects` for Netlify/Cloudflare Pages, `vercel.json`
+rewrites, `.nojekyll` + `404.html` for GitHub Pages), and `hattele-lib.mjs` —
+your Hattele logic compiled to a browser-loadable JS module exporting your
+functions by name. Connect the folder/repo to the host's Git integration or
+drag-and-drop deploy; no server process runs there, so `/api/*` must point at
+your separately deployed backend (set the API base in your frontend build env).
+
 ## Data & secrets
 
 - **Database**: SQLite file path is relative to the working directory — point
