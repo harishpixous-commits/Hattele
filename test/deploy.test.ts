@@ -70,6 +70,91 @@ describe("hattele package", () => {
   }, 60000);
 });
 
+describe("shared hosting + nginx packaging", () => {
+  test("--platform shared generates Node/Passenger bundle (JS backend forced)", () => {
+    const { dir, file, out } = setupProject("4321");
+    try {
+      const r = spawnCli(["package", file, "--platform", "shared", "--aot", "-o", out], dir);
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain("shared hosting");
+      expect(existsSync(join(out, "app.mjs"))).toBe(true);
+      const eco = readFileSync(join(out, "ecosystem.config.cjs"), "utf8");
+      expect(eco).toContain("./app.mjs");
+      expect(eco).toContain("4321");
+      expect(readFileSync(join(out, ".htaccess"), "utf8")).toContain("RewriteRule");
+      expect(readFileSync(join(out, "SHARED-HOSTING.md"), "utf8")).toContain("Node.js");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60000);
+
+  test("--platform nginx writes reverse-proxy vhost with detected port", () => {
+    const { dir, file, out } = setupProject("4321");
+    try {
+      const r = spawnCli(["package", file, "--platform", "nginx", "-o", out], dir);
+      expect(r.status).toBe(0);
+      const conf = readFileSync(join(out, "nginx", "hattele.conf"), "utf8");
+      expect(conf).toContain("proxy_pass http://127.0.0.1:4321;");
+      expect(conf).toContain("proxy_set_header Upgrade");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60000);
+});
+
+describe("Node.js runtime (shared-hosting style)", () => {
+  test("transpiled serve+DB app runs under plain node (node:http + node:sqlite)", async () => {
+    const nodeVer = spawnSync("node", ["--version"], { encoding: "utf8" });
+    if (nodeVer.error || nodeVer.status !== 0) return; // node not available here
+    const { compileSource } = await import("../src/cli.ts");
+    const { transpile } = await import("../src/transpiler.ts");
+    const port = 19300 + (process.pid % 900);
+    const source = `
+      fn main() {
+        let db = db_open(":memory:");
+        db_exec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT)").unwrap();
+        db_run(db, "INSERT INTO t(body) VALUES (?)", vec![Json::Str("from-node")]).unwrap();
+        serve(${port}, |req| {
+          if req.path == "/api/rows" {
+            match db_query(db, "SELECT body FROM t") {
+              Ok(rows) => json_response(Json::Arr(rows.iter().map(|r| r["body"]).collect::<Vec<Json>>())),
+              Err(e) => respond(500, e),
+            }
+          } else if req.path == "/who" {
+            match req.headers["x-test"] {
+              v => respond(200, v),
+            }
+          } else {
+            "node-hosting-ok"
+          }
+        });
+      }`;
+    const res = compileSource(source);
+    if (!res.ok || !res.program || !res.checker) throw new Error("compile failed: " + JSON.stringify(res.diagnostics));
+    const dir = join(tmpdir(), `hattele-node-${process.pid}`);
+    mkdirSync(dir, { recursive: true });
+    const appJs = join(dir, "app.mjs");
+    writeFileSync(appJs, transpile(res.program, res.checker));
+    const proc = Bun.spawn(["node", appJs], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    try {
+      const deadline = Date.now() + 15000;
+      let up = false;
+      while (Date.now() < deadline) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${port}/`);
+          if (r.status === 200) { up = true; break; }
+        } catch { /* not up */ }
+        await Bun.sleep(120);
+      }
+      expect(up).toBe(true);
+      const rowsRes = await fetch(`http://127.0.0.1:${port}/api/rows`);
+      expect(JSON.parse(await rowsRes.text())).toEqual(["from-node"]);
+      const whoRes = await fetch(`http://127.0.0.1:${port}/who`, { headers: { "x-test": "agent-42" } });
+      expect(await whoRes.text()).toBe("agent-42");
+    } finally {
+      proc.kill();
+      await proc.exited.catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+});
+
 describe("hattele deploy (docker)", () => {
   test("without docker it packages and prints guidance; with docker it builds", () => {
     const hasDocker = (() => {

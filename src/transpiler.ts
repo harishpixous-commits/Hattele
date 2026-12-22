@@ -15,6 +15,8 @@ const __crypto = await import("node:crypto").catch(() => null);
 const __zlib = await import("node:zlib").catch(() => null);
 const __cp = await import("node:child_process").catch(() => null);
 const __sqlite = await import("bun:sqlite").catch(() => null);
+const __sqliteNode = __sqlite ? null : await import("node:sqlite").catch(() => null);
+const __httpm = typeof Bun === "undefined" ? await import("node:http").catch(() => null) : null;
 function __outWrite(s) { if (__proc && __proc.stdout) __proc.stdout.write(s); else if (typeof console !== "undefined") console.log(String(s).replace(/\n$/, "")); }
 function __errWrite(s) { if (__proc && __proc.stderr) __proc.stderr.write(s); else if (typeof console !== "undefined") console.error(String(s).replace(/\n$/, "")); }
 function __exit(c) { if (__proc && __proc.exit) __proc.exit(c); throw new Error("exit " + c); }
@@ -376,40 +378,73 @@ function __fromJson(v) {
 }
 function __jsonParse(s) { try { return __variant("Ok", __toJson(JSON.parse(String(s ?? "")))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __jsonStringify(v) { return JSON.stringify(__fromJson(v)) ?? "null"; }
+function __respParts(r) {
+  if (r && typeof r === "object" && r.$t === "Response") return { status: r.status, body: String(r.body ?? ""), contentType: r.contentType, headers: r.headers || {} };
+  if (r && typeof r === "object" && "$v" in r) return { status: 200, body: __jsonStringify(r), contentType: "application/json", headers: {} };
+  return { status: 200, body: typeof r === "string" ? r : __disp(r), contentType: "text/plain; charset=utf-8", headers: {} };
+}
+function __headerEntries(h) {
+  if (h instanceof Map) return [...h.entries()];
+  return Object.entries(h || {});
+}
 function __serve(port, handler) {
   if (__denied("NET")) throw new Error("capability denied: network access blocked");
-  if (typeof Bun === "undefined") throw new Error("serve() requires the Bun runtime (native backend)");
-  const server = Bun.serve({
-    port: Number(port),
-    async fetch(req) {
-      try {
-        const url = new URL(req.url);
-        const body = await req.text();
-        const headers = {};
-        req.headers.forEach(function (value, key) { headers[key] = value; });
-        const request = { $t: "Request", method: req.method, path: url.pathname, query: url.search.slice(1), body: body, headers: headers };
-        const r = await handler(request);
-        if (r && typeof r === "object" && r.$t === "Response") {
+  if (typeof Bun !== "undefined") {
+    const server = Bun.serve({
+      port: Number(port),
+      async fetch(req) {
+        try {
+          const url = new URL(req.url);
+          const body = await req.text();
+          const headers = new Map();
+          req.headers.forEach(function (value, key) { headers.set(key, value); });
+          const request = { $t: "Request", method: req.method, path: url.pathname, query: url.search.slice(1), body: body, headers: headers };
+          const r = await handler(request);
+          const p = __respParts(r);
           const h = new Headers();
-          h.set("content-type", r.contentType);
-          for (const k of Object.keys(r.headers || {})) h.set(k, r.headers[k]);
-          return new Response(r.body, { status: r.status, headers: h });
+          h.set("content-type", p.contentType);
+          for (const entry of __headerEntries(p.headers)) h.set(String(entry[0]), String(entry[1]));
+          return new Response(p.body, { status: p.status, headers: h });
+        } catch (e) {
+          return new Response("internal error: " + String((e && e.message) || e), { status: 500 });
         }
-        if (r && typeof r === "object" && "$v" in r) return new Response(__jsonStringify(r), { headers: { "content-type": "application/json" } });
-        return new Response(typeof r === "string" ? r : __disp(r), { headers: { "content-type": "text/plain; charset=utf-8" } });
-      } catch (e) {
-        return new Response("internal error: " + String((e && e.message) || e), { status: 500 });
+      },
+    });
+    __outWrite("hattele listening on port " + server.port + "\n");
+    return null;
+  }
+  if (!__httpm) throw new Error("serve() requires the Bun or Node.js runtime");
+  const server = __httpm.createServer(async function (req, res) {
+    try {
+      const chunks = [];
+      for await (const ch of req) chunks.push(ch);
+      const body = Buffer.concat(chunks).toString("utf8");
+      const url = new URL(req.url || "/", "http://localhost");
+      const headers = new Map();
+      for (const k of Object.keys(req.headers || {})) {
+        const v = req.headers[k];
+        headers.set(k, Array.isArray(v) ? v.join(", ") : String(v));
       }
-    },
+      const request = { $t: "Request", method: req.method || "GET", path: url.pathname, query: url.search.slice(1), body: body, headers: headers };
+      const r = await handler(request);
+      const p = __respParts(r);
+      const hdrs = { "content-type": p.contentType };
+      for (const entry of __headerEntries(p.headers)) hdrs[String(entry[0])] = String(entry[1]);
+      res.writeHead(p.status, hdrs);
+      res.end(p.body);
+    } catch (e) {
+      try { res.writeHead(500, { "content-type": "text/plain" }); res.end("internal error: " + String((e && e.message) || e)); } catch (_e) {}
+    }
   });
-  __outWrite("hattele listening on port " + server.port + "\n");
+  server.listen(Number(port), function () { __outWrite("hattele listening on port " + Number(port) + "\n"); });
   return null;
 }
 function __dbOpen(path) {
   if (__denied("FS")) throw new Error("capability denied: filesystem access blocked");
   if (__denied("FS_WRITE") && String(path ?? "") !== ":memory:") throw new Error("capability denied: filesystem writes blocked");
-  if (!__sqlite) throw new Error("db_open() requires the Bun runtime (bun:sqlite) — run with --native or build with --exe");
-  return new __sqlite.Database(String(path ?? ""));
+  if (__sqlite) return new __sqlite.Database(String(path ?? ""));
+  if (__sqliteNode) return new __sqliteNode.DatabaseSync(String(path ?? ""));
+  throw new Error("db_open() requires the Bun runtime (bun:sqlite) or Node >= 22 (node:sqlite) — run with --native or build with --exe");
 }
 function __dbExec(db, sql) { try { db.exec(String(sql ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __dbRun(db, sql, params) { try { db.prepare(String(sql ?? "")).run(...(params ?? []).map(__fromJson)); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
@@ -420,8 +455,8 @@ function __rowsToHattele(rows) {
     return m;
   });
 }
-function __dbQuery(db, sql) { try { return __variant("Ok", __rowsToHattele(db.query(String(sql ?? "")).all())); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __dbQueryP(db, sql, params) { try { return __variant("Ok", __rowsToHattele(db.query(String(sql ?? "")).all(...(params ?? []).map(__fromJson)))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __dbQuery(db, sql) { try { const q = db.query ? db.query(String(sql ?? "")) : db.prepare(String(sql ?? "")); return __variant("Ok", __rowsToHattele(q.all())); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __dbQueryP(db, sql, params) { try { const q = db.query ? db.query(String(sql ?? "")) : db.prepare(String(sql ?? "")); return __variant("Ok", __rowsToHattele(q.all(...(params ?? []).map(__fromJson)))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
 function __dbClose(db) { try { db.close(); } catch (e) {} return null; }
 function __respond(status, body) { return { $t: "Response", status: Number(status) || 0, body: String(body ?? ""), contentType: "text/plain; charset=utf-8", headers: {} }; }
 function __htmlResponse(body) { return { $t: "Response", status: 200, body: String(body ?? ""), contentType: "text/html; charset=utf-8", headers: {} }; }

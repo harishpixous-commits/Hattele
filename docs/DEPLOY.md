@@ -106,6 +106,31 @@ compiles `app.exe` for you when `rustc` is available.
 + `frontend/` there, drop the unit in `/etc/systemd/system/`, then
 `systemctl daemon-reload && systemctl enable --now hattele`.
 
+## Shared hosting — Bluehost / Hostinger (cPanel & hPanel)
+
+Classic shared plans can't run daemons, Docker, or native binaries — but your
+Hattele app still fits two ways:
+
+**Node.js app (full backend, recommended).** `hattele package --platform shared`
+generates `app.mjs` (transpiled JS — runs on Bun *or* Node ≥ 22 via the
+`node:http`/`node:sqlite` fallbacks), `ecosystem.config.cjs` (PM2), `.htaccess`,
+and `SHARED-HOSTING.md` with click-by-click steps. In hPanel/cPanel create a
+Node.js application pointed at the uploaded folder with startup file `app.mjs`;
+the panel injects `PORT`, which the `int(env_or("PORT", …))` pattern picks up.
+Upload via File Manager, FTP, or Git deployment.
+
+**Static-only site.** Build your React/Angular frontend, upload its `dist/` to
+`public_html/` — the generated `.htaccess` provides SPA fallback routing on
+Apache. The API then lives on a separate host (VPS/container), configured via
+your frontend's Shelley env/config value at build time.
+
+## VPS (Bluehost/Hostinger VPS, or any Linux VM)
+
+You get root — use the strongest path: upload the AOT binary (or `app.mjs` +
+Bun), run it under the generated **systemd** unit, and front it with **Nginx**
+(`--platform nginx` writes a reverse-proxy vhost for `127.0.0.1:<port>` with
+WebSocket upgrade headers; add TLS with certbot). Or run the Docker image.
+
 ## Data & secrets
 
 - **Database**: SQLite file path is relative to the working directory — point
