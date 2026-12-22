@@ -261,6 +261,25 @@ export function formatHattele(fmt: string, args: any[]): string {
   return out;
 }
 
+// ---- smart memory allocation helpers (shared estimate used by arena accounting) ----
+export function estBytes(v: any): number {
+  if (typeof v === "string") return 16 + 2 * [...v].length;
+  if (Array.isArray(v)) return 32 + 16 * v.length;
+  if (v instanceof Map) return 64 + 16 * v.size;
+  if (v && typeof v === "object") return 64 + 16 * Object.keys(v).length;
+  return 16;
+}
+export function setVecCap(v: any, cap: number): void {
+  try { Object.defineProperty(v, "__hatteleCap", { value: Math.max(0, Math.trunc(cap) || 0), writable: true, configurable: true, enumerable: false }); }
+  catch { /* frozen/non-extensible: capacity hint dropped */ }
+}
+export function getVecCap(v: any): number {
+  if (Array.isArray(v)) return typeof (v as any).__hatteleCap === "number" ? (v as any).__hatteleCap : v.length;
+  if (v instanceof Map) return typeof (v as any).__hatteleCap === "number" ? (v as any).__hatteleCap : v.size;
+  if (typeof v === "string") return [...v].length;
+  return 0;
+}
+
 export class VM {
   byName = new Map<string, CompiledFn>();
   stdout = "";
@@ -271,6 +290,12 @@ export class VM {
   private depth = 0;
   private _dbgLine = 0;
   private _allocBytes = 0;
+  private _totalAllocBytes = 0;
+  private _peakLiveBytes = 0;
+  private _allocCount = 0;
+  private _arenaFreedBytes = 0;
+  private _poolReuseCount = 0;
+  private _poolPutCount = 0;
   private _deadline = 0;
   release: boolean;
   maxSteps: number;
@@ -349,8 +374,28 @@ export class VM {
 
   _alloc(n: number, fn: CompiledFn, ip: number) {
     this._allocBytes += n;
+    this._totalAllocBytes += n;
+    this._allocCount++;
+    if (this._allocBytes > this._peakLiveBytes) this._peakLiveBytes = this._allocBytes;
     const max = this.opts.maxMemoryBytes;
     if (max && this._allocBytes > max) this.trap("memory limit exceeded", fn, ip);
+  }
+
+  _free(n: number) {
+    // smart allocator credit: arena bulk-free / shrink_to_fit return live bytes
+    this._allocBytes = Math.max(0, this._allocBytes - Math.max(0, Math.trunc(n) || 0));
+  }
+
+  memStats(): { liveBytes: number; totalAllocBytes: number; peakLiveBytes: number; allocCount: number; arenaFreedBytes: number; poolReuse: number; poolPut: number } {
+    return {
+      liveBytes: this._allocBytes,
+      totalAllocBytes: this._totalAllocBytes,
+      peakLiveBytes: this._peakLiveBytes,
+      allocCount: this._allocCount,
+      arenaFreedBytes: this._arenaFreedBytes,
+      poolReuse: this._poolReuseCount,
+      poolPut: this._poolPutCount,
+    };
   }
 
   trap(msg: string, fn: CompiledFn, ip: number): never {
@@ -589,6 +634,7 @@ export class VM {
             const cnt = code[ip] | (code[ip + 1] << 8); ip += 2;
             this._alloc(cnt * 16, fn, ip0);
             const elems = stack.splice(stack.length - cnt, cnt);
+            setVecCap(elems, cnt);
             stack.push(elems);
             break;
           }
@@ -598,6 +644,7 @@ export class VM {
             this._alloc(n * 16, fn, ip0);
             const arr = new Array(n);
             for (let i = 0; i < n; i++) arr[i] = elem && typeof elem === "object" ? shallowClone(elem) : elem;
+            setVecCap(arr, n);
             stack.push(arr);
             break;
           }
@@ -667,6 +714,7 @@ export class VM {
               if (end - lo > 10_000_000) return this.trap("range is too large to materialize", fn, ip0);
               for (let i = lo; i <= end; i++) arr.push(i);
             }
+            setVecCap(arr, arr.length);
             stack.push(arr);
             break;
           }
@@ -999,6 +1047,85 @@ export class VM {
       case "args": return [...(this.opts.args ?? [])];
       case "exit": throw new ExitSignal(typeof args[0] === "number" ? Math.trunc(args[0]) : 0);
       case "map_new": return new Map();
+      case "vec_with_capacity": {
+        const n = this.toIndex(args[0], fn, ip);
+        if (n > 100_000_000) return this.trap("vec_with_capacity() capacity is too large", fn, ip);
+        this._alloc(n * 16 + 32, fn, ip);
+        const arr: any[] = []; setVecCap(arr, n); return arr;
+      }
+      case "map_with_capacity": {
+        const n = this.toIndex(args[0], fn, ip);
+        if (n > 100_000_000) return this.trap("map_with_capacity() capacity is too large", fn, ip);
+        this._alloc(n * 32 + 64, fn, ip);
+        const m = new Map(); setVecCap(m, n); return m;
+      }
+      case "arena_new": return { $t: "Arena", items: [], bytes: 0 };
+      case "arena_alloc": {
+        const a = args[0];
+        if (!a || typeof a !== "object" || a.$t !== "Arena") return this.trap("arena_alloc() expects an Arena from arena_new()", fn, ip);
+        const est = estBytes(args[1]);
+        this._alloc(est, fn, ip);
+        a.items.push(args[1]); a.bytes += est;
+        return args[1];
+      }
+      case "arena_vec": {
+        const a = args[0];
+        if (!a || typeof a !== "object" || a.$t !== "Arena") return this.trap("arena_vec() expects an Arena from arena_new()", fn, ip);
+        const arr: any[] = []; setVecCap(arr, 0);
+        const est = estBytes(arr);
+        this._alloc(est, fn, ip);
+        a.items.push(arr); a.bytes += est;
+        return arr;
+      }
+      case "arena_string": {
+        const a = args[0];
+        if (!a || typeof a !== "object" || a.$t !== "Arena") return this.trap("arena_string() expects an Arena from arena_new()", fn, ip);
+        const s = String(args[1] ?? "");
+        const est = estBytes(s);
+        this._alloc(est, fn, ip);
+        a.items.push(s); a.bytes += est;
+        return s;
+      }
+      case "arena_used": {
+        const a = args[0];
+        // current estimated bytes, including growth of registered buffers after allocation
+        return a && typeof a === "object" && a.$t === "Arena" ? a.items.reduce((s: number, v: any) => s + estBytes(v), 0) : this.trap("arena_used() expects an Arena", fn, ip);
+      }
+      case "arena_count": {
+        const a = args[0];
+        return a && typeof a === "object" && a.$t === "Arena" ? a.items.length : this.trap("arena_count() expects an Arena", fn, ip);
+      }
+      case "arena_reset": case "arena_free": {
+        const a = args[0];
+        if (!a || typeof a !== "object" || a.$t !== "Arena") return this.trap(`${name}() expects an Arena`, fn, ip);
+        // bulk-free: credit current estimated sizes (includes post-registration growth, whose pushes were charged individually)
+        const freed = a.items.reduce((s: number, v: any) => s + estBytes(v), 0);
+        this._free(freed);
+        this._arenaFreedBytes += freed;
+        a.items.length = 0; a.bytes = 0;
+        return null;
+      }
+      case "pool_new": return { $t: "Pool", items: [] };
+      case "pool_get": {
+        const p = args[0];
+        if (!p || typeof p !== "object" || p.$t !== "Pool") return this.trap("pool_get() expects a Pool from pool_new()", fn, ip);
+        const reused = p.items.pop();
+        if (Array.isArray(reused)) { reused.length = 0; this._poolReuseCount++; return reused; }
+        const arr: any[] = []; setVecCap(arr, 0); this._alloc(32, fn, ip); return arr;
+      }
+      case "pool_put": {
+        const p = args[0], v = args[1];
+        if (!p || typeof p !== "object" || p.$t !== "Pool") return this.trap("pool_put() expects a Pool from pool_new()", fn, ip);
+        if (!Array.isArray(v)) return this.trap("pool_put() expects a Vec buffer to recycle", fn, ip);
+        v.length = 0;
+        if (p.items.length < 64) p.items.push(v);
+        this._poolPutCount++;
+        return null;
+      }
+      case "pool_size": {
+        const p = args[0];
+        return p && typeof p === "object" && p.$t === "Pool" ? p.items.length : this.trap("pool_size() expects a Pool", fn, ip);
+      }
       case "env": return process.env[String(args[0] ?? "")] ?? "";
       case "env_or": { const v = process.env[String(args[0] ?? "")]; return v === undefined ? String(args[1] ?? "") : v; }
       case "time_ms": return Date.now();
@@ -1239,7 +1366,20 @@ export class VM {
         case "keys": return [...receiver.keys()];
         case "values": return [...receiver.values()];
         case "clear": receiver.clear(); return null;
-        case "clone": return new Map(receiver);
+        case "capacity": return getVecCap(receiver);
+        case "reserve": {
+          const n = this.toIndex(args[0], fn, ip);
+          if (n > 100_000_000) return this.trap("reserve() capacity is too large", fn, ip);
+          const cap = getVecCap(receiver);
+          if (n > cap) { this._alloc((n - cap) * 16, fn, ip); setVecCap(receiver, n); }
+          return null;
+        }
+        case "shrink_to_fit": {
+          const cap = getVecCap(receiver);
+          if (cap > receiver.size) { this._free((cap - receiver.size) * 16); setVecCap(receiver, receiver.size); }
+          return null;
+        }
+        case "clone": { const m = new Map(receiver); setVecCap(m, getVecCap(receiver)); return m; }
         default: return this.trap(`no method \`${name}\` found for Map`, fn, ip);
       }
     }
@@ -1268,8 +1408,36 @@ export class VM {
       case "len": return this.lenOf(r, fn, ip);
       case "is_empty": return this.lenOf(r, fn, ip) === 0;
       case "push": {
-        if (Array.isArray(r)) { this._alloc(16, fn, ip); r.push(args[0]); return null; }
+        if (Array.isArray(r)) { this._alloc(16, fn, ip); r.push(args[0]); if (r.length > getVecCap(r)) setVecCap(r, r.length); return null; }
         return this.trap("push on a non-Vec value", fn, ip);
+      }
+      case "reserve": {
+        const n = this.toIndex(args[0], fn, ip);
+        if (n > 100_000_000) return this.trap("reserve() capacity is too large", fn, ip);
+        if (Array.isArray(r) || r instanceof Map) {
+          const cap = getVecCap(r);
+          if (n > cap) { this._alloc((n - cap) * 16, fn, ip); setVecCap(r, n); }
+          return null;
+        }
+        return this.trap("reserve() on a non-collection value", fn, ip);
+      }
+      case "capacity": {
+        if (Array.isArray(r) || r instanceof Map || typeof r === "string") return getVecCap(r);
+        return this.trap("capacity() on a value with no capacity", fn, ip);
+      }
+      case "shrink_to_fit": {
+        if (Array.isArray(r) || r instanceof Map) {
+          const len = Array.isArray(r) ? r.length : r.size;
+          const cap = getVecCap(r);
+          if (cap > len) { this._free((cap - len) * 16); setVecCap(r, len); }
+          return null;
+        }
+        return this.trap("shrink_to_fit() on a non-collection value", fn, ip);
+      }
+      case "clear": {
+        if (Array.isArray(r)) { r.length = 0; return null; }
+        if (r instanceof Map) { r.clear(); return null; }
+        return this.trap("clear() on a non-collection value", fn, ip);
       }
       case "pop": {
         if (Array.isArray(r)) { if (!r.length) return makeVariant("None", []); return makeVariant("Some", [r.pop()]); }

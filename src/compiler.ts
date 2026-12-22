@@ -39,6 +39,9 @@ export const NATIVES = [
   "password_hash", "password_verify", "aes_gcm_encrypt", "aes_gcm_decrypt",
   "pq_keygen", "pq_public", "pq_sign", "pq_verify",
   "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close",
+  "vec_with_capacity", "map_with_capacity",
+  "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free",
+  "pool_new", "pool_get", "pool_put", "pool_size",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 
@@ -978,10 +981,34 @@ export class Compiler {
         return;
       }
     }
+    // Vec::new() (zero-capacity vec) / String::new() (empty string)
+    if (f.k === "path" && f.parts.length === 2 && f.parts[0] === "Vec" && f.parts[1] === "new") {
+      this.emitU16(OP.MakeArray, e.sp, 0);
+      return;
+    }
+    if (f.k === "path" && f.parts.length === 2 && f.parts[0] === "String" && f.parts[1] === "new") {
+      this.emitConst("", e.sp);
+      return;
+    }
     // Map::new()
     if (f.k === "path" && f.parts.length === 2 && f.parts[0] === "Map" && f.parts[1] === "new") {
       this.emitU16(OP.CallNative, e.sp, nativeIdx("map_new"));
       this.cur!.code.push(0); this.cur!.lines.push(e.sp.line);
+      return;
+    }
+    // Vec::with_capacity(n) / Map::with_capacity(n) / String::with_capacity(n)
+    if (f.k === "path" && f.parts.length === 2 && ["Vec", "Map", "String"].includes(f.parts[0]) && f.parts[1] === "with_capacity") {
+      const owner = f.parts[0];
+      e.args.forEach((a: any) => this.compileExpr(a, false));
+      const nat = owner === "Vec" ? "vec_with_capacity" : owner === "Map" ? "map_with_capacity" : null;
+      if (nat) {
+        this.emitU16(OP.CallNative, e.sp, nativeIdx(nat));
+        this.cur!.code.push(e.args.length & 0xff); this.cur!.lines.push(e.sp.line);
+      } else {
+        // String::with_capacity is an advisory hint on VM/JS (real prealloc in AOT): evaluate args, drop them, push ""
+        for (let i = 0; i < e.args.length; i++) this.emit(OP.Pop, e.sp);
+        this.emitConst("", e.sp);
+      }
       return;
     }
     // builtin by name

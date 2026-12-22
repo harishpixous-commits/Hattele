@@ -3,7 +3,7 @@
 //   hattele run <file.ht> [--release] [--no-verify] [--strict] [-- args...]
 //   hattele check <files...> [--json] [--strict]
 //   hattele verify <file.ht> [--json]
-//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust] [--release]   (--exe: JS bundle; --aot: rustc native)
+//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module)
 //   hattele fmt <file.ht | -> [--check]
 //   hattele repl
 //   hattele debug <file.ht>          interactive VM debugger (break/step/print)
@@ -15,9 +15,10 @@
 
 import { Lexer } from "./lexer.ts";
 import { parseSource } from "./parser.ts";
-import { Checker, collectCheckableFns, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
+import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
+import { analyzeMemory } from "./smartmem.ts";
 import { cpus, homedir } from "node:os";
-import { Compiler, setCheckerUtils, type Bundle } from "./compiler.ts";
+import { Compiler, NATIVES, setCheckerUtils, type Bundle } from "./compiler.ts";
 import { VM, VmTrap, serializeBundle, deserializeBundle, toDisplay } from "./vm.ts";
 // Transpiler is loaded lazily (dynamic import) so cold `check`/`run` (VM) paths
 // don't pay its parse cost at process startup.
@@ -289,7 +290,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -328,7 +329,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -355,6 +356,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "--timeout-ms") f.timeoutMs = parseInt(argv[++i] ?? "", 10) || null;
     else if (a === "--max-memory") f.maxMemoryBytes = parseBytes(argv[++i] ?? "");
     else if (a === "--library") f.library = true;
+    else if (a === "--mem-stats") f.showMemStats = true;
     else if (a === "--runs") f.fuzzRuns = parseInt(argv[++i] ?? "", 10) || null;
     else if (a === "--seed") f.fuzzSeed = parseInt(argv[++i] ?? "", 10) || 0;
     else if (a === "--platform") f.platform = argv[++i] ?? null;
@@ -393,6 +395,7 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
   printDiagnostics(res, file);
   if (!gate(res, flags, file)) return 1;
   if (flags.native) {
+    if (flags.showMemStats) process.stderr.write("note: --mem-stats is VM-backend only; the JS/native backend uses the host GC (run without --native for allocator stats)\n");
     if (flags.denyNet || flags.sandbox) process.env.HATTELE_DENY_NET = "1";
     if (flags.denyFs) process.env.HATTELE_DENY_FS = "1";
     if (flags.denyFsWrite || flags.sandbox) process.env.HATTELE_DENY_FS_WRITE = "1";
@@ -416,8 +419,16 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     const r = vm.run();
     process.stdout.write(r.stdout);
     process.stderr.write(r.stderr);
+    if (flags.showMemStats) {
+      const s = vm.memStats();
+      process.stderr.write(`mem-stats: live=${s.liveBytes}B total=${s.totalAllocBytes}B peak=${s.peakLiveBytes}B allocs=${s.allocCount} arena_freed=${s.arenaFreedBytes}B pool_reuse=${s.poolReuse} pool_put=${s.poolPut}\n`);
+    }
     return r.exitCode;
   } catch (e: any) {
+    if (flags.showMemStats) {
+      const s = vm.memStats();
+      process.stderr.write(`mem-stats: live=${s.liveBytes}B total=${s.totalAllocBytes}B peak=${s.peakLiveBytes}B allocs=${s.allocCount} arena_freed=${s.arenaFreedBytes}B pool_reuse=${s.poolReuse} pool_put=${s.poolPut}\n`);
+    }
     process.stdout.write(vm.stdout);
     process.stderr.write(vm.stderr);
     if (e instanceof VmTrap) { process.stderr.write(`error: ${e.message}\n`); return 1; }
@@ -543,7 +554,7 @@ async function buildAotBinary(rsSource: string, out: string, hash: string): Prom
     process.stderr.write("error: AOT compile requires rustc on PATH (install Rust via https://rustup.rs) or use --target rust to emit source only\n");
     return 1;
   }
-  const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1", "-C", "strip=symbols"];
+  const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1", "-C", "strip=symbols", `--remap-path-prefix=${tmpDir}=.`];
   let r = spawnSync(found.cmd, [...baseArgs, "-C", "panic=abort", rsFile, "-o", out], { stdio: "inherit" });
   if (r.status !== 0) {
     r = spawnSync(found.cmd, [...baseArgs, rsFile, "-o", out], { stdio: "inherit" });
@@ -560,6 +571,13 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   printDiagnostics(res, file);
   if (!gate(res, flags, file)) return 1;
   const bundle = res.bundle!;
+  if (flags.target === "browser") {
+    const out = flags.out ?? file.replace(/\.ht$/, ".mjs");
+    const transpile = await loadTranspile();
+    writeFileSync(out, transpile(res.program, res.checker!, { sourceName: basename(file), library: true }));
+    console.log(`built ${out} (browser-ready JS module, ${res.hash})`);
+    return 0;
+  }
   if (flags.target === "js") {
     const out = flags.out ?? file.replace(/\.ht$/, ".mjs");
     const transpile = await loadTranspile();
@@ -1885,6 +1903,152 @@ async function cmdDeploy(flags: Flags, files: string[]): Promise<number> {
   return 0;
 }
 
+function cmdMem(flags: Flags, files: string[]): number {
+  const file = files[0];
+  if (!file) { process.stderr.write("hattele mem: missing file\n"); return 2; }
+  let res: CompileResult;
+  try { res = compileFiles([file], { release: flags.release }); }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  if (res.parseError) {
+    if (flags.json) console.log(JSON.stringify({ ok: false, file, error: res.parseError.msg, line: res.parseError.line, col: res.parseError.col }));
+    else process.stderr.write(`${file}:${res.parseError.line}:${res.parseError.col}: error: ${res.parseError.msg}\n`);
+    return 1;
+  }
+  const report = analyzeMemory(res.program);
+  if (flags.json) {
+    console.log(JSON.stringify({ ok: res.ok, file, ...report }, null, 2));
+  } else {
+    console.log(`smart memory report: ${file}`);
+    console.log(`  allocations=${report.totals.allocations} loop_allocations=${report.totals.loopAllocations} clones=${report.totals.clones} pushes=${report.totals.pushes} capacity_hints=${report.totals.capacityHints} arena_uses=${report.totals.arenaUses} pool_uses=${report.totals.poolUses} string_concats=${report.totals.stringConcats} loop_string_concats=${report.totals.loopStringConcats}`);
+    for (const f of report.functions) {
+      if (f.allocations || f.clones || f.pushes) {
+        console.log(`  ${f.name}: allocations=${f.allocations} loop=${f.loopAllocations} clones=${f.clones} pushes=${f.pushes} capacity_hints=${f.capacityHints} arena=${f.arenaUses} pool=${f.poolUses}`);
+      }
+      for (const r of f.recommendations) console.log(`  tip: ${r}`);
+    }
+    if (!report.suggestions.length) console.log("  no allocation hot spots found — add Vec::with_capacity(n) for known sizes, an Arena for bulk-temporary data, or a Pool for reused scratch buffers");
+  }
+  return res.ok ? 0 : 1;
+}
+
+function cmdSchema(): number {
+  const schema = {
+    name: "hattele",
+    version: VERSION,
+    description: "Rust-like verified systems language for AI agents: contracts + proof obligations (overflow/division/index/ensures/termination/ghost), ownership move checking, taint tracking, synchronous SQLite, HTTP/WebSocket serving, JSON. Backends: checked bytecode VM, JS JIT transpiler (Bun/Node/browser library), Rust AOT.",
+    commands: [
+      { name: "run", synopsis: "hattele run <file.ht> [--native] [--sandbox] [--deny-net|--deny-fs|--deny-fs-write|--deny-exec] [--max-steps N] [--timeout-ms N] [--max-memory SIZE] [--mem-stats] [--parallel]" },
+      { name: "mem", synopsis: "hattele mem <file.ht> [--json]  (smart memory allocation report: hot spots + arena/pool/capacity tips)" },
+      { name: "check", synopsis: "hattele check <files...> [--json] [--strict] [--parallel]" },
+      { name: "verify", synopsis: "hattele verify <file.ht> [--json]" },
+      { name: "test", synopsis: "hattele test <files...> [--native] [--json]" },
+      { name: "fuzz", synopsis: "hattele fuzz <file> [--runs N] [--seed N] [--json]" },
+      { name: "fmt", synopsis: "hattele fmt <file.ht|-> [--check]" },
+      { name: "fix", synopsis: "hattele fix <file.ht>  (auto-fix unused variables + missing effects, then format)" },
+      { name: "build", synopsis: "hattele build <file.ht> [-o out] [--exe] [--aot] [--target js|rust|browser] [--library]" },
+      { name: "package", synopsis: "hattele package <file> [--platform docker|compose|systemd|windows|aws|ecs|fly|render|nginx|shared|static|kubernetes|all] [--aot] [-o dir]" },
+      { name: "deploy", synopsis: "hattele deploy <file> [--platform docker|fly] [--image name:tag]" },
+      { name: "service", synopsis: "hattele service install <app.exe> [name] | uninstall [app.exe] [name]  (Windows)" },
+      { name: "debug", synopsis: "hattele debug <file.ht>  (break/step/print/continue/quit)" },
+      { name: "repl", synopsis: "hattele repl" },
+      { name: "serve", synopsis: "hattele serve  (newline JSON-RPC daemon: compile/run/check/verify/format/disasm/symbols/repl_eval)" },
+      { name: "mcp", synopsis: "hattele mcp  (Model Context Protocol server: hattele_check/run/verify/format/disasm/symbols/repl)" },
+      { name: "lsp", synopsis: "hattele lsp  (Language Server over stdio)" },
+      { name: "schema", synopsis: "hattele schema  (this document, as JSON)" },
+      { name: "doc", synopsis: "hattele doc <file> [-o out.html]" },
+      { name: "new", synopsis: "hattele new <name>" },
+      { name: "add", synopsis: "hattele add <path>" },
+      { name: "bench", synopsis: "hattele bench [file] [--json]" },
+      { name: "disasm", synopsis: "hattele disasm <file.ht>" },
+    ],
+    builtins: [...NATIVES],
+    stdlibFunctions: ["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "set_env", "time_ms", "sleep_ms", "sleep_async", "now_iso", "random_i64", "read_file", "write_file", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "password_verify", "secure_compare", "crypto_random_hex", "keygen_hex", "aes_gcm_encrypt", "aes_gcm_decrypt", "pq_keygen", "pq_public", "pq_sign", "pq_verify", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "http_get", "http_post", "http_get_async", "http_post_async", "json_parse", "json_stringify", "serve", "serve_ws", "ws_connect", "ws_send", "ws_recv_async", "ws_close", "join_all", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "vec_with_capacity", "map_with_capacity", "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free", "pool_new", "pool_get", "pool_put", "pool_size"],
+    types: ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64", "bool", "char", "str", "Vec<T>", "Option<T>", "Result<T, E>", "Map<K, V>", "Json (Null|Bool|Num|Str|Arr|Obj)", "Future<T>", "Db (opaque)", "Ws (opaque)", "Response", "Arena (bulk allocator)", "Pool (buffer pool)", "[T; N]", "[T]", "(A, B)", "&T", "&mut T"],
+    smartMemory: {
+      capacityHints: ["Vec::with_capacity(n)", "Map::with_capacity(n)", "vec_with_capacity(n)", "map_with_capacity(n)", "v.reserve(n)", "v.capacity()", "v.shrink_to_fit()", "v.clear()"],
+      arenas: ["arena_new()", "arena_alloc(a, v)", "arena_vec(a)", "arena_string(a, s)", "arena_used(a)", "arena_count(a)", "arena_reset(a) / arena_free(a)"],
+      pools: ["pool_new()", "pool_get(p)", "pool_put(p, v)", "pool_size(p)"],
+      runtimeStats: "hattele run --mem-stats (VM backend: live/total/peak bytes, arena bulk-freed bytes, pool reuse counts)",
+      staticReport: "hattele mem <file.ht> [--json]",
+    },
+    effects: ["fs", "net", "exec"],
+    effectDeclaration: '#[effects("fs", "net")] on a fn (or #[unconfined] to allow all)',
+    backends: ["vm (checked, reference)", "js (Bun/Node JIT via --native/--exe)", "rust-aot (native binary via --aot)", "browser (library module via --target browser)"],
+    diagnosticCodes: ["unknown-name", "unknown-function", "unknown-field", "unknown-method", "unknown-variant", "unknown-struct", "unknown-trait", "unknown-edition", "missing-field", "missing-trait-method", "missing-effect", "arity", "return-type", "branch-type", "cond-type", "operand-type", "assert-type", "prove-type", "contract-type", "ghost-type", "assign-immutable", "assign-const", "assign-ref-self", "assign-target", "break-outside", "continue-outside", "non-exhaustive", "empty-match", "use-after-move", "unreachable-arm", "unused-variable", "tainted-sink", "secret-print", "await-non-future"],
+  };
+  console.log(JSON.stringify(schema, null, 2));
+  return 0;
+}
+
+function cmdFix(flags: Flags, files: string[]): number {
+  const file = files[0];
+  if (!file) { process.stderr.write("hattele fix: missing file\n"); return 2; }
+  let text = readFileSync(file, "utf8");
+  let res: CompileResult;
+  try { res = compileFiles([file], { release: flags.release }); }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  if (res.parseError) {
+    process.stderr.write(`${file}:${res.parseError.line}:${res.parseError.col}: error: ${res.parseError.msg}\n`);
+    return 1;
+  }
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === "\n") lineStarts.push(i + 1);
+  const offsetOf = (line1: number, col1: number) => (lineStarts[line1 - 1] ?? text.length) + Math.max(0, col1 - 1);
+  type Edit = { offset: number; remove: number; insert: string };
+  const edits: Edit[] = [];
+  const linesArr = text.split("\n");
+  for (const d of res.diagnostics) {
+    if (d.code === "unused-variable") {
+      edits.push({ offset: offsetOf(d.line, d.col), remove: 0, insert: "_" });
+    } else if (d.code === "missing-effect") {
+      const head = d.msg.split(" — declare")[0];
+      const missing = head.replace("missing effect(s) ", "").split(",").map((x) => x.trim()).filter(Boolean);
+      if (!missing.length) continue;
+      const fnNode = collectCheckableFns(res.program).find((f) => f.node.sp?.line === d.line)?.node;
+      if (!fnNode) continue;
+      const declared = parseEffectsAttr(fnNode.attrs ?? []) ?? [];
+      const merged = [...new Set([...declared, ...missing])];
+      const mergedText = merged.map((m) => `"${m}"`).join(", ");
+      let attrLineIdx = -1;
+      for (let li = d.line - 2; li >= 0 && li >= d.line - 6; li--) {
+        if ((linesArr[li] ?? "").includes("#[effects(")) { attrLineIdx = li; break; }
+      }
+      if (attrLineIdx >= 0) {
+        const oldLine = linesArr[attrLineIdx];
+        const replaced = oldLine.replace(/\(([^)]*)\)/, `(${mergedText})`);
+        edits.push({ offset: lineStarts[attrLineIdx], remove: oldLine.length, insert: replaced });
+      } else {
+        const fnLineText = linesArr[d.line - 1] ?? "";
+        const indent = (fnLineText.match(/^\s*/) ?? [""])[0];
+        edits.push({ offset: lineStarts[d.line - 1] ?? text.length, remove: 0, insert: `${indent}#[effects(${mergedText})]\n` });
+      }
+    }
+  }
+  if (!edits.length) {
+    console.log("hattele fix: nothing to fix");
+    return 0;
+  }
+  edits.sort((a, b) => b.offset - a.offset);
+  let fixed = text;
+  for (const e of edits) fixed = fixed.slice(0, e.offset) + e.insert + fixed.slice(e.offset + e.remove);
+  writeFileSync(file, fixed);
+  let after: CompileResult;
+  try { after = compileFiles([file], { release: flags.release }); }
+  catch (e: any) {
+    writeFileSync(file, text);
+    process.stderr.write(`hattele fix: resulting file failed to compile (${e.message}); reverted\n`);
+    return 1;
+  }
+  if (after.parseError) {
+    writeFileSync(file, text);
+    process.stderr.write("hattele fix: resulting file has a parse error; reverted\n");
+    return 1;
+  }
+  const remaining = after.diagnostics.filter((d) => d.code === "unused-variable" || d.code === "missing-effect");
+  console.log(`fixed ${edits.length} issue(s) in ${file}`);
+  return remaining.length ? 1 : 0;
+}
+
 function cmdNew(name: string): number {
   const dir = resolve(name);
   mkdirSync(dir, { recursive: true });
@@ -1910,7 +2074,66 @@ function cmdNew(name: string): number {
   return 0;
 }
 
-async function cmdBench(file?: string): Promise<number> {
+async function cmdBenchJson(): Promise<number> {
+  const hello = `fn main() { println!("hi {}", 1 + 2); }`;
+  const fibSrc = `
+    #[total]
+    fn fib(n: i64) -> i64 requires { n >= 0 } decreases { n } ensures { result >= 0 } {
+      if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+    }
+    fn main() { println!("{}", fib(10)); }
+  `;
+  const gen200 = (() => {
+    let s = "";
+    for (let i = 0; i < 200; i++) s += `fn f${i}(x: i64) -> i64 requires { x >= 0 && x <= 1000000 } ensures { result >= 0 } { if x > 100 { x * 2 + ${i} - 1 } else { x * 2 + ${i} } }\n`;
+    return s + `fn main() { println!("{}", f0(21)); }\n`;
+  })();
+  const timed = (src: string, iters: number) => {
+    compileSource(src);
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i++) compileSource(src);
+    return (performance.now() - t0) / iters;
+  };
+  const cliPath = new URL("./cli.ts", import.meta.url).pathname.replace(/^\//, "");
+  const helloPath = new URL("../examples/hello.ht", import.meta.url).pathname.replace(/^\//, "");
+  const tc = performance.now();
+  const cold = spawnSync(process.execPath, ["run", cliPath, "check", helloPath, "--json"], { encoding: "utf8" });
+  const coldCliMs = performance.now() - tc;
+  if (cold.status !== 0) { console.log(JSON.stringify({ ok: false, error: "cold check failed" })); return 1; }
+  const loopSrc = `
+    fn main() {
+      let mut total: i64 = 0;
+      let mut i: i64 = 0;
+      while i < 1000000 { total += i % 97; i += 1; }
+      println!("{}", total);
+    }`;
+  const loopRes = compileSource(loopSrc);
+  if (!loopRes.ok || !loopRes.bundle) { console.log(JSON.stringify({ ok: false, error: "loop compile failed" })); return 1; }
+  const vm = new VM(loopRes.bundle, {});
+  const tv = performance.now();
+  const vr = vm.run();
+  const vmMs = performance.now() - tv;
+  const transpile = await loadTranspile();
+  const dir = join(process.cwd(), ".hattele-native");
+  mkdirSync(dir, { recursive: true });
+  const nf = join(dir, "bench-json.mjs");
+  writeFileSync(nf, transpile(loopRes.program!, loopRes.checker!));
+  const tn = performance.now();
+  const nr = spawnSync(findBun(), ["run", nf], { encoding: "utf8" });
+  const nativeMs = performance.now() - tn;
+  console.log(JSON.stringify({
+    ok: nr.status === 0,
+    coldCliMs,
+    warmCompileMs: { hello: timed(hello, 50), fib: timed(fibSrc, 50), generated200Fns: timed(gen200, 20) },
+    runtime: { vmLoop1e6Ms: vmMs, vmOutput: vr.stdout.trim(), nativeSubprocessMs: nativeMs, nativeOutput: String(nr.stdout ?? "").trim() },
+    obligations: obligationSummary(loopRes.obligations),
+    version: VERSION,
+  }, null, 2));
+  return nr.status === 0 ? 0 : 1;
+}
+
+async function cmdBench(flags: Flags, file?: string): Promise<number> {
+  if (flags.json) return cmdBenchJson();
   const { spawnSync: sp } = await import("node:child_process");
   void sp;
   const src = file && existsSync(file) ? readFileSync(file, "utf8") : `
@@ -1963,7 +2186,7 @@ Usage:
   hattele run <file.ht> [--release] [--strict] [--no-verify] [--native] [--input file] [-- args...]   (--native: JIT backend)
   hattele check <files...> [--json] [--strict]
   hattele verify <file.ht> [--json]
-  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust] [--release]   (--exe: JS bundle; --aot: rustc native)
+  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module)
   hattele fmt <file.ht | -> [--check]
   hattele repl
   hattele debug <file.ht>  interactive VM debugger (break/step/print)
@@ -1976,6 +2199,9 @@ Usage:
   hattele package <file>   generate deployment artifacts [--platform docker|compose|systemd|windows|aws|fly|render|all] [--aot] [-o dir]
   hattele deploy <file>    package + docker build (or fly deploy) [--platform docker|fly] [--image name:tag]
   hattele service ...      install/uninstall a Windows service (Windows only)
+  hattele schema           machine-readable language schema (JSON, for agents)
+  hattele fix <file>       auto-fix unused vars + missing effects, then format-ready
+  hattele mem <file>       smart memory allocation report (arena/pool/capacity tips) [--json]
   hattele doc <file>       generate HTML API documentation
   hattele add <path>       add a dependency path to hattele.toml
   hattele new <name>
@@ -2005,11 +2231,14 @@ export async function main(argv: string[]): Promise<number> {
     case "test": return cmdTest(flags, flags.files);
     case "doc": return cmdDoc(flags, flags.files);
     case "lsp": { const m = await import("./lsp.ts"); return m.runLsp(); }
-    case "bench": return cmdBench(flags.files[0]);
+    case "bench": return cmdBench(flags, flags.files[0]);
     case "fuzz": return cmdFuzz(flags, flags.files);
     case "package": return cmdPackage(flags, flags.files);
     case "deploy": return cmdDeploy(flags, flags.files);
     case "service": return cmdService(flags, flags.files);
+    case "schema": return cmdSchema();
+    case "fix": return cmdFix(flags, flags.files);
+    case "mem": return cmdMem(flags, flags.files);
     default:
       // bare file path: hattele file.ht
       if (!cmd.startsWith("-") && (cmd.endsWith(".ht") || existsSync(cmd))) {

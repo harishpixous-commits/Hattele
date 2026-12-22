@@ -1,0 +1,38 @@
+fn main() {
+    let mut v: Vec<i64> = Vec::with_capacity(4);
+    println!("cap={} len={}", v.capacity(), len(v));
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(v) {
+        total += v[i];
+        i += 1;
+    }
+    println!("cap={} len={} sum={}", v.capacity(), len(v), total);
+    v.reserve(16);
+    println!("reserved cap={}", v.capacity());
+    v.shrink_to_fit();
+    println!("shrunk cap={} len={}", v.capacity(), len(v));
+    let a = arena_new();
+    let mut xs: Vec<i64> = arena_vec(a);
+    xs.push(10);
+    xs.push(20);
+    let s = arena_string(a, "arena");
+    let n: i64 = arena_alloc(a, 42);
+    println!("arena used={} count={} s={} n={}", arena_used(a), arena_count(a), s, n);
+    arena_reset(a);
+    println!("arena after reset used={} count={}", arena_used(a), arena_count(a));
+    let p = pool_new();
+    let mut buf: Vec<i64> = pool_get(p);
+    buf.push(7);
+    buf.push(8);
+    println!("pool buffer len={}", len(buf));
+    pool_put(p, buf);
+    println!("pool size={}", pool_size(p));
+    let mut buf2: Vec<i64> = pool_get(p);
+    println!("reused len={} pool size={}", len(buf2), pool_size(p));
+    let m: Map<str, i64> = Map::with_capacity(8);
+    println!("map cap={}", m.capacity());
+}

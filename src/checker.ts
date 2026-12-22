@@ -55,7 +55,7 @@ export function typeArgsOf(t: string): string[] {
 export function isUnknown(t: string): boolean {
   return !t || t === "unknown" || /^[A-Z]$/.test(t) || /^[A-Z][A-Za-z0-9]*$/.test(t) && !KNOWN_TYPES.has(t);
 }
-const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2"]);
+const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool"]);
 export function family(t: string): "int" | "float" | "bool" | "str" | "char" | "unit" | "other" | "unknown" {
   const b = baseType(t);
   if (isUnknown(t) || t === "unknown") return "unknown";
@@ -89,6 +89,7 @@ export class Checker {
   consts = new Map<string, { ty: string; value: any }>();
   ownerOfFn = new Map<any, string>();
   traitImpls = new Map<string, string[]>(); // base type -> trait names implemented
+  fnEffects = new Map<any, Set<string>>();
 
   verifyCache?: Map<string, Obligation[]>;
   private _registryFp: string | null = null;
@@ -151,6 +152,12 @@ export class Checker {
 
   collect() {
     const prog = this.program;
+    for (const a of prog.crateAttrs ?? []) {
+      const m = String(a).match(/edition\s*\(\s*"?(d{4})/);
+      if (m && parseInt(m[1], 10) > 2026) {
+        this.diags.push({ level: "warning", msg: `unknown language edition ${m[1]} (this compiler implements edition 2026)`, line: 1, col: 1, pos: 0, code: "unknown-edition" });
+      }
+    }
     // aliases & consts first (order-independent-ish two passes)
     for (const item of prog.items) {
       if (item.k === "typealias") this.aliases.set(item.name, typeStr(item.aliased));
@@ -312,7 +319,65 @@ export class Checker {
       const t = this.infer(item.value, item.ty ? typeStr(item.ty) : "unknown", [new Map()], this.fnCtx(item, "unknown", ""));
       item.value._ty = t;
     }
+    this.computeEffects();
+    this.enforceEffects();
     return this.diags;
+  }
+
+  computeEffects() {
+    const fns = collectCheckableFns(this.program);
+    const direct = new Map<any, Set<string>>();
+    const edges = new Map<any, Set<any>>();
+    for (const { node } of fns) {
+      const effs = new Set<string>();
+      const callees = new Set<any>();
+      const walk = (x: any): void => {
+        if (!x || typeof x !== "object") return;
+        if (Array.isArray(x)) { x.forEach(walk); return; }
+        if (x.k === "call" || x.k === "method") {
+          const nm = x.k === "call"
+            ? (x.f?.k === "name" ? x.f.name : x.f?.k === "path" ? x.f.parts[x.f.parts.length - 1] : null)
+            : x.name;
+          if (nm && EFFECT_BUILTINS[nm] && !x._sig) effs.add(EFFECT_BUILTINS[nm]);
+          if (x._sig?.node) callees.add(x._sig.node);
+        }
+        for (const k in x) {
+          if (k === "_sig" || k === "sp") continue;
+          const v = x[k];
+          if (Array.isArray(v)) v.forEach(walk);
+          else if (v && typeof v === "object") walk(v);
+        }
+      };
+      walk(node.body);
+      direct.set(node, effs);
+      edges.set(node, callees);
+      this.fnEffects.set(node, new Set(effs));
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const { node } of fns) {
+        const cur = this.fnEffects.get(node)!;
+        for (const cal of edges.get(node) ?? []) {
+          for (const e of this.fnEffects.get(cal) ?? []) {
+            if (!cur.has(e)) { cur.add(e); changed = true; }
+          }
+        }
+      }
+    }
+  }
+
+  enforceEffects() {
+    for (const { node } of collectCheckableFns(this.program)) {
+      const declared = parseEffectsAttr(node.attrs ?? []);
+      if (!declared) continue;
+      if ((node.attrs ?? []).some((a: string) => a.startsWith("unconfined"))) continue;
+      const computed = this.fnEffects.get(node) ?? new Set<string>();
+      const missing = [...computed].filter((e) => !declared.includes(e));
+      if (missing.length) {
+        this.error("missing effect(s) " + missing.join(", ") + " — declare #[effects(" + missing.map((m) => '"' + m + '"').join(", ") + ")] or add #[unconfined]", node.sp, "missing-effect");
+      }
+    }
   }
 
   fnCtx(node: any, retTy: string, owner = ""): any {
@@ -947,6 +1012,15 @@ export class Checker {
           const owner = parts.length > 1 ? parts[parts.length - 2] : "unknown";
           return owner;
         }
+        if (last === "with_capacity") {
+          const owner = parts.length > 1 ? parts[parts.length - 2] : "unknown";
+          if (owner === "Vec" || owner === "Map" || owner === "String") {
+            e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+            if (owner === "Vec") return (expected && baseType(expected) === "Vec") ? expected : "Vec<unknown>";
+            if (owner === "Map") return (expected && baseType(expected) === "Map") ? expected : "Map<unknown, unknown>";
+            return "str";
+          }
+        }
         if (!this.fns.has(last)) {
           this.error(`cannot find function \`${calleeName}\``, f.sp, "unknown-function");
         }
@@ -984,6 +1058,41 @@ export class Checker {
       for (let i = 2; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
       return "()";
     }
+    // smart memory allocation builtins
+    if (name === "arena_alloc") {
+      if (e.args[0]) this.infer(e.args[0], "Arena", scopes, ctx);
+      return e.args[1] ? this.infer(e.args[1], "unknown", scopes, ctx) : "unknown";
+    }
+    if (name === "arena_vec") {
+      if (e.args[0]) this.infer(e.args[0], "Arena", scopes, ctx);
+      for (let i = 1; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
+      return (expected && baseType(expected) === "Vec") ? expected : "Vec<unknown>";
+    }
+    if (name === "arena_string") {
+      if (e.args[0]) this.infer(e.args[0], "Arena", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "str", scopes, ctx);
+      for (let i = 2; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
+      return "str";
+    }
+    if (name === "vec_with_capacity") {
+      e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+      return (expected && baseType(expected) === "Vec") ? expected : "Vec<unknown>";
+    }
+    if (name === "map_with_capacity") {
+      e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+      return (expected && baseType(expected) === "Map") ? expected : "Map<unknown, unknown>";
+    }
+    if (name === "pool_get") {
+      if (e.args[0]) this.infer(e.args[0], "Pool", scopes, ctx);
+      for (let i = 1; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
+      return (expected && baseType(expected) === "Vec") ? expected : "Vec<unknown>";
+    }
+    if (name === "pool_put") {
+      if (e.args[0]) this.infer(e.args[0], "Pool", scopes, ctx);
+      if (e.args[1]) { this.infer(e.args[1], "unknown", scopes, ctx); this.markMoved(e.args[1], scopes); }
+      for (let i = 2; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
+      return "()";
+    }
     const builtinRet: Record<string, string> = {
       len: "usize", input: "str", read_line: "str", args: "Vec<str>",
       exit: "never", panic: "never",
@@ -1014,6 +1123,9 @@ export class Checker {
       pq_sign: "Result<str, str>", pq_verify: "bool",
       ws_connect: "Future<Result<Ws, str>>", ws_send: "Result<(), str>",
       ws_recv_async: "Future<Result<str, str>>", ws_close: "()",
+      arena_new: "Arena", arena_used: "usize", arena_count: "usize",
+      arena_reset: "()", arena_free: "()",
+      pool_new: "Pool", pool_size: "usize",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }
@@ -1116,6 +1228,9 @@ export class Checker {
         case "len": return "usize";
         case "is_empty": return "bool";
         case "clear": return "()";
+        case "capacity": inferArgs2(); return "usize";
+        case "reserve": inferArgs2(); return "()";
+        case "shrink_to_fit": inferArgs2(); return "()";
         case "entry": inferArgs2(); return "unknown";
         default: return null;
       }
@@ -1132,6 +1247,9 @@ export class Checker {
       case "is_empty": case "is_alphabetic": case "is_numeric": case "is_whitespace": case "is_ascii":
       case "starts_with": case "ends_with": case "contains": case "any": case "all": inferArgs(); return "bool";
       case "push": inferArgs(b === "Vec" ? elem : "unknown"); return "()";
+      case "capacity": inferArgs(); return "usize";
+      case "reserve": inferArgs("usize"); return "()";
+      case "shrink_to_fit": case "clear": inferArgs(); return "()";
       case "pop": inferArgs(); return `Option<${elem}>`;
       case "insert": inferArgs(); return "()";
       case "get": case "first": case "last": inferArgs(); return `Option<${elem}>`;
@@ -2224,6 +2342,23 @@ export function patternNames(pat: any): string[] {
     case "pstruct": return (pat.fields ?? []).flatMap((f: any) => patternNames(f.pat));
     default: return [];
   }
+}
+export const EFFECT_BUILTINS: Record<string, string> = {
+  read_file: "fs", write_file: "fs", list_dir: "fs", mkdir: "fs", remove_file: "fs",
+  path_exists: "fs", is_dir: "fs", file_response: "fs", static_response: "fs",
+  db_open: "fs", db_exec: "fs", db_run: "fs", db_query: "fs", db_query_p: "fs", db_close: "fs",
+  http_get: "net", http_post: "net", http_get_async: "net", http_post_async: "net",
+  serve: "net", serve_ws: "net", ws_connect: "net", ws_send: "net", ws_recv_async: "net",
+  run_command: "exec",
+};
+export function parseEffectsAttr(attrs: string[]): string[] | null {
+  for (const a of attrs) {
+    if (!String(a).startsWith("effects")) continue;
+    const quoted = [...String(a).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    if (quoted.length) return quoted;
+    return [...String(a).matchAll(/\b(fs|net|exec)\b/g)].map((m) => m[1]);
+  }
+  return null;
 }
 export function exprLenKey(e: any): string | null {
   if (!e) return null;

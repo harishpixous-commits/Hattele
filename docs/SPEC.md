@@ -204,6 +204,45 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   `--max-steps N`, `--timeout-ms N`, `--max-memory <bytes|KB|MB>` bound VM execution
   (step/time/memory traps). Native backend honors the deny flags via
   `HATTELE_DENY_*` env gates; step/memory limits are VM-enforced.
+- Effects: `#[effects("fs", "net", "exec")]` declares a function's capabilities.
+  The checker computes each function's effective effects (direct builtins +
+  transitive callees) and errors (`missing-effect`) when declared effects don't
+  cover computed ones; `#[unconfined]` opts out. `hattele fix` auto-inserts/extends
+  declarations. Taint (sources → sanitizers → sinks) and `secret` print-lints are
+  separate compile-time security checks (codes `tainted-sink`, `secret-print`).
+- Smart memory allocation: three cooperating mechanisms, identical semantics on
+  VM / JS-native / Rust-AOT backends (see `examples/smart_memory.ht`):
+  - Capacity hints: `Vec::with_capacity(n)` / `Map::with_capacity(n)` (also
+    `vec_with_capacity(n)` / `map_with_capacity(n)`), grown exactly once;
+    `v.reserve(n)` ensures `v.capacity() >= n`; `v.capacity()` reports the hint
+    (AOT uses the real Rust capacity; VM/JS track it alongside the buffer);
+    `v.shrink_to_fit()` releases excess; `v.clear()` empties but keeps capacity.
+    `String::with_capacity(n)` is an advisory hint returning `""` (real
+    preallocation in AOT via `String::with_capacity`).
+  - Arenas (bulk allocation): `arena_new()` creates an `Arena`; `arena_alloc(a, v)`
+    registers `v` and returns it; `arena_vec(a)` / `arena_string(a, s)` register
+    a fresh empty buffer/string. `arena_used(a)` / `arena_count(a)` report current
+    estimated bytes/items (including post-registration growth). `arena_reset(a)`
+    (alias `arena_free(a)`) bulk-frees everything at once — on the VM it credits
+    live bytes back against `--max-memory`, so arena-scoped loops run in bounded
+    memory. Values remain readable after reset on VM/JS (host GC), but the arena
+    no longer accounts for them: treat reset as the end of their lifetime.
+  - Pools (buffer reuse): `pool_new()` creates a `Pool`; `pool_get(p)` returns a
+    cleared recycled `Vec` (or a fresh one); `pool_put(p, v)` clears `v` (capacity
+    retained) and recycles it (pool keeps at most 64 buffers; `pool_put` consumes
+    `v` — use-after-put is a compile error); `pool_size(p)` counts pooled buffers.
+  - `hattele mem <file> [--json]`: static analyzer reporting per-function
+    allocations, loop allocations, clones, pushes, capacity hints, arena/pool
+    uses and string concats, with tips (hoist loop allocations into capacity
+    hints/arenas/pools, avoid `clone()` and string concat in loops).
+  - `hattele run --mem-stats`: VM allocator summary on stderr (live/total/peak
+    bytes, allocation count, arena bulk-freed bytes, pool reuse/put counts).
+- `schema`: prints the machine-readable language schema (commands, builtins,
+  types, effects, smart-memory APIs, diagnostic codes) as JSON for agent tooling.
+- `fix <file>`: auto-fixes `unused-variable` (rename to `_name`) and
+  `missing-effect` diagnostics in place, reverting if the result won't compile.
+- Browser target: `build --target browser` emits an ES module (library exports,
+  lazy host imports, no static Node imports) loadable in browsers/frontends.
 - `debug <file>`: interactive VM debugger — `break <line>`, `step`, `print`/`locals`,
   `continue`, `quit`; pauses at the entry point, prompts per breakpoint.
 - `fuzz <file> [--runs N] [--seed N]`: deterministic mutation fuzzer over

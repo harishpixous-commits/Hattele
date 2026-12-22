@@ -27,6 +27,11 @@ bun run src/cli.ts deploy <file> --platform docker # package + docker build
 bun run src/cli.ts debug <file>                 # VM debugger: break/step/print
 bun run src/cli.ts fuzz <file> [--runs N]       # fuzz fuzz_case(x) for crashes
 bun run src/cli.ts run <file> --sandbox --timeout-ms 5000 --max-memory 64MB
+bun run src/cli.ts schema                       # machine-readable language schema (JSON)
+bun run src/cli.ts fix <file>                   # auto-fix unused vars + missing effects
+bun run src/cli.ts build <file> --target browser -o lib.mjs  # browser/frontend library module
+bun run src/cli.ts mem <file> [--json]                # smart memory allocation report (arena/pool/capacity tips)
+bun run src/cli.ts run <file> --mem-stats             # VM allocator stats to stderr
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 ```
 

@@ -50,6 +50,73 @@ fn __variant_fields(name: &str, fields: Vec<(String, V)>) -> V {
 fn __closure(id: usize, caps: Vec<V>) -> V { V::Closure(Rc::new(Closure { id, caps })) }
 fn __future(v: V) -> V { __objv("Future", vec![("value".to_string(), v)]) }
 fn __map_new() -> V { V::Map(Rc::new(RefCell::new(vec![]))) }
+fn __est_bytes(v: &V) -> i64 {
+    match v {
+        V::Str(s) => 16 + 2 * (s.chars().count() as i64),
+        V::Arr(a) => 32 + 16 * (a.borrow().len() as i64),
+        V::Map(m) => 64 + 16 * (m.borrow().len() as i64),
+        V::Obj(o) => { let o = o.borrow(); 64 + 16 * ((o.fields.len() + o.items.len() + 1) as i64) }
+        _ => 16,
+    }
+}
+fn __vec_with_capacity(n: i64, line: i64) -> V {
+    if n < 0 { __trap("vec_with_capacity() expects a non-negative capacity", line); }
+    if n > 100_000_000 { __trap("vec_with_capacity() capacity is too large", line); }
+    __arrv(Vec::with_capacity(n as usize))
+}
+fn __map_with_capacity(n: i64, line: i64) -> V {
+    if n < 0 { __trap("map_with_capacity() expects a non-negative capacity", line); }
+    if n > 100_000_000 { __trap("map_with_capacity() capacity is too large", line); }
+    V::Map(Rc::new(RefCell::new(Vec::with_capacity(n as usize))))
+}
+fn __arena_new() -> V { __objv("Arena", vec![("bytes".to_string(), V::Int(0))]) }
+fn __pool_new() -> V { __objv("Pool", vec![]) }
+fn __smart_check(v: &V, want: &str, who: &str, line: i64) {
+    match v { V::Obj(o) if o.borrow().name == want => {}, _ => __trap(&format!("{}() expects a {} from {}_new()", who, want, want.to_lowercase()), line) }
+}
+fn __arena_add_bytes(a: &V, est: i64) {
+    if let V::Obj(o) = a { let mut o = o.borrow_mut(); for f in o.fields.iter_mut() { if f.0 == "bytes" { if let V::Int(b) = f.1 { f.1 = V::Int(b + est); } } } }
+}
+fn __arena_bytes(a: &V) -> i64 {
+    if let V::Obj(o) = a { let o = o.borrow(); for f in &o.fields { if f.0 == "bytes" { if let V::Int(b) = f.1 { return b; } } } }
+    0
+}
+fn __arena_alloc(a: &V, v: V, line: i64) -> V {
+    __smart_check(a, "Arena", "arena_alloc", line);
+    let est = __est_bytes(&v);
+    if let V::Obj(o) = a { o.borrow_mut().items.push(v.clone()); }
+    __arena_add_bytes(a, est);
+    v
+}
+fn __arena_vec(a: &V, line: i64) -> V { __arena_alloc(a, __arrv(vec![]), line) }
+fn __arena_string(a: &V, s: &str, line: i64) -> V { __arena_alloc(a, V::Str(s.to_string()), line) }
+fn __arena_used(a: &V, line: i64) -> V { __smart_check(a, "Arena", "arena_used", line); if let V::Obj(o) = a { V::Int(o.borrow().items.iter().map(|v| __est_bytes(v)).sum()) } else { V::Int(0) } }
+fn __arena_count(a: &V, line: i64) -> V { __smart_check(a, "Arena", "arena_count", line); if let V::Obj(o) = a { V::Int(o.borrow().items.len() as i64) } else { V::Int(0) } }
+fn __arena_reset(a: &V, line: i64) -> V {
+    __smart_check(a, "Arena", "arena_reset", line);
+    if let V::Obj(o) = a { let mut o = o.borrow_mut(); o.items.clear(); for f in o.fields.iter_mut() { if f.0 == "bytes" { f.1 = V::Int(0); } } }
+    V::Null
+}
+fn __pool_get(p: &V, line: i64) -> V {
+    __smart_check(p, "Pool", "pool_get", line);
+    let pooled = if let V::Obj(o) = p { o.borrow_mut().items.pop() } else { None };
+    match pooled {
+        Some(v @ V::Arr(_)) => { if let V::Arr(a) = &v { a.borrow_mut().clear(); } v }
+        _ => __arrv(vec![]),
+    }
+}
+fn __pool_put(p: &V, v: V, line: i64) -> V {
+    __smart_check(p, "Pool", "pool_put", line);
+    match &v {
+        V::Arr(a) => {
+            a.borrow_mut().clear();
+            if let V::Obj(o) = p { let mut o = o.borrow_mut(); if o.items.len() < 64 { o.items.push(v.clone()); } }
+            V::Null
+        }
+        _ => __trap("pool_put() expects a Vec buffer to recycle", line),
+    }
+}
+fn __pool_size(p: &V, line: i64) -> V { __smart_check(p, "Pool", "pool_size", line); if let V::Obj(o) = p { V::Int(o.borrow().items.len() as i64) } else { V::Int(0) } }
 fn __type_name(v: &V) -> String {
     match v {
         V::Obj(o) => o.borrow().name.clone(),
@@ -1213,6 +1280,9 @@ fn __map_method(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
         "keys" => match recv { V::Map(m) => __arrv(m.borrow().iter().map(|(k, _)| k.clone()).collect()), _ => __trap("keys on a non-Map value", line) },
         "values" => match recv { V::Map(m) => __arrv(m.borrow().iter().map(|(_, v)| v.clone()).collect()), _ => __trap("values on a non-Map value", line) },
         "clear" => { if let V::Map(m) = recv { m.borrow_mut().clear(); } V::Null }
+        "capacity" => match recv { V::Map(m) => V::Int(m.borrow().capacity() as i64), _ => __trap("capacity() on a non-Map value", line) },
+        "reserve" => { let n = __as_i64(&args.get(0).cloned().unwrap_or(V::Null), line); if n < 0 { __trap("reserve() expects a non-negative capacity", line); } if let V::Map(m) = recv { let mut e = m.borrow_mut(); let cur = e.len() as i64; if cur < n { e.reserve((n - cur) as usize); } } V::Null }
+        "shrink_to_fit" => { if let V::Map(m) = recv { m.borrow_mut().shrink_to_fit(); } V::Null }
         "clone" => match recv { V::Map(m) => V::Map(Rc::new(RefCell::new(m.borrow().clone()))), _ => recv.clone() },
         _ => __trap(&format!("no method named {} found for Map", name), line),
     }
@@ -1471,6 +1541,32 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
         "pop" => match recv {
             V::Arr(a) => match a.borrow_mut().pop() { Some(v) => __opt_some(v), None => __opt_none() },
             _ => __trap("pop on a non-Vec value", line),
+        },
+        "reserve" => {
+            let n = __as_i64(&arg(0), line);
+            if n < 0 { __trap("reserve() expects a non-negative capacity", line); }
+            if n > 100_000_000 { __trap("reserve() capacity is too large", line); }
+            match recv {
+                V::Arr(a) => { let mut items = a.borrow_mut(); let cur = items.len() as i64; if cur < n { items.reserve((n - cur) as usize); } V::Null }
+                V::Map(m) => { let mut items = m.borrow_mut(); let cur = items.len() as i64; if cur < n { items.reserve((n - cur) as usize); } V::Null }
+                _ => __trap("reserve() on a non-collection value", line),
+            }
+        }
+        "capacity" => match recv {
+            V::Arr(a) => V::Int(a.borrow().capacity() as i64),
+            V::Map(m) => V::Int(m.borrow().capacity() as i64),
+            V::Str(s) => V::Int(s.capacity() as i64),
+            _ => __trap("capacity() on a value with no capacity", line),
+        },
+        "shrink_to_fit" => match recv {
+            V::Arr(a) => { a.borrow_mut().shrink_to_fit(); V::Null }
+            V::Map(m) => { m.borrow_mut().shrink_to_fit(); V::Null }
+            _ => __trap("shrink_to_fit() on a non-collection value", line),
+        },
+        "clear" => match recv {
+            V::Arr(a) => { a.borrow_mut().clear(); V::Null }
+            V::Map(m) => { m.borrow_mut().clear(); V::Null }
+            _ => __trap("clear() on a non-collection value", line),
         },
         "insert" => match recv {
             V::Arr(a) => {
@@ -2809,6 +2905,9 @@ class RustTranspiler {
       if (last === "new" && prefix === "Map") return `__map_new()`;
       if (last === "new" && prefix === "Vec") return `__arrv(vec![])`;
       if (last === "new" && prefix === "String") return `__strv("")`;
+      if (last === "with_capacity" && prefix === "Vec") return `__vec_with_capacity(__as_i64(&(${argStrs()[0] ?? "V::Int(0)"}), ${line}), ${line})`;
+      if (last === "with_capacity" && prefix === "Map") return `__map_with_capacity(__as_i64(&(${argStrs()[0] ?? "V::Int(0)"}), ${line}), ${line})`;
+      if (last === "with_capacity" && prefix === "String") return `__strv("")`;
       if (["Some", "Ok", "Err", "None"].includes(last)) {
         return `__variant(${rustStr(last)}, vec![${argStrs().join(", ")}])`;
       }
@@ -2911,6 +3010,19 @@ class RustTranspiler {
       case "with_header": return `__with_header(&(${a[0] ?? "V::Null"}), &${s(1)}, &${s(2)})`;
       case "with_cors": return `__with_cors(&(${a[0] ?? "V::Null"}))`;
       case "static_response": return `__static_response(&${s(0)}, &${s(1)})`;
+      case "vec_with_capacity": return `__vec_with_capacity(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), ${line})`;
+      case "map_with_capacity": return `__map_with_capacity(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), ${line})`;
+      case "arena_new": return `__arena_new()`;
+      case "arena_alloc": return `__arena_alloc(&(${a[0] ?? "V::Null"}), ${a[1] ?? "V::Null"}, ${line})`;
+      case "arena_vec": return `__arena_vec(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "arena_string": return `__arena_string(&(${a[0] ?? "V::Null"}), &${s(1)}, ${line})`;
+      case "arena_used": return `__arena_used(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "arena_count": return `__arena_count(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "arena_reset": case "arena_free": return `__arena_reset(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "pool_new": return `__pool_new()`;
+      case "pool_get": return `__pool_get(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "pool_put": return `__pool_put(&(${a[0] ?? "V::Null"}), ${a[1] ?? "V::Null"}, ${line})`;
+      case "pool_size": return `__pool_size(&(${a[0] ?? "V::Null"}), ${line})`;
       default: return null;
     }
   }

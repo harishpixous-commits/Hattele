@@ -499,9 +499,41 @@ function __len(o) {
   if (typeof o === "string") return [...o].length;
   throw new Error("len() of a value with no length (" + __disp(o) + ")");
 }
-function __push(o, x) { o.push(x); return null; }
+function __push(o, x) { o.push(x); if (Array.isArray(o) && o.length > __getCap(o)) __setCap(o, o.length); return null; }
 function __pop(o) { return o.length ? __variant("Some", o.pop()) : __variant("None"); }
 function __isEmpty(o) { return __len(o) === 0; }
+function __estBytes(v) {
+  if (typeof v === "string") return 16 + 2 * [...v].length;
+  if (Array.isArray(v)) return 32 + 16 * v.length;
+  if (v instanceof Map) return 64 + 16 * v.size;
+  if (v && typeof v === "object") return 64 + 16 * Object.keys(v).length;
+  return 16;
+}
+function __setCap(v, cap) { try { Object.defineProperty(v, "__hatteleCap", { value: Math.max(0, Math.trunc(Number(cap)) || 0), writable: true, configurable: true, enumerable: false }); } catch (e) {} return v; }
+function __getCap(v) {
+  if (Array.isArray(v)) return typeof v.__hatteleCap === "number" ? v.__hatteleCap : v.length;
+  if (v instanceof Map) return typeof v.__hatteleCap === "number" ? v.__hatteleCap : v.size;
+  if (typeof v === "string") return [...v].length;
+  throw new Error("capacity() on a value with no capacity");
+}
+function __vecWithCapacity(n) { const c = Math.trunc(Number(n)); if (!Number.isFinite(c) || c < 0) throw new Error("vec_with_capacity() expects a non-negative capacity"); if (c > 100000000) throw new Error("vec_with_capacity() capacity is too large"); const a = []; __setCap(a, c); return a; }
+function __mapWithCapacity(n) { const c = Math.trunc(Number(n)); if (!Number.isFinite(c) || c < 0) throw new Error("map_with_capacity() expects a non-negative capacity"); if (c > 100000000) throw new Error("map_with_capacity() capacity is too large"); const m = new Map(); __setCap(m, c); return m; }
+function __reserve(o, n) { const c = Math.trunc(Number(n)); if (!Number.isFinite(c) || c < 0) throw new Error("reserve() expects a non-negative capacity"); if (c > 100000000) throw new Error("reserve() capacity is too large"); if (c > __getCap(o)) __setCap(o, c); return null; }
+function __shrinkToFit(o) { const len = Array.isArray(o) ? o.length : o.size; __setCap(o, len); return null; }
+function __clearColl(o) { if (Array.isArray(o)) { o.length = 0; return null; } if (o instanceof Map) { o.clear(); return null; } throw new Error("clear() on a non-collection value"); }
+function __arenaNew() { return { $t: "Arena", items: [], bytes: 0 }; }
+function __arenaCheck(a, who) { if (!a || typeof a !== "object" || a.$t !== "Arena") throw new Error(who + "() expects an Arena from arena_new()"); return a; }
+function __arenaAlloc(a, v) { __arenaCheck(a, "arena_alloc"); const est = __estBytes(v); a.items.push(v); a.bytes += est; return v; }
+function __arenaVec(a) { __arenaCheck(a, "arena_vec"); const arr = []; __setCap(arr, 0); return __arenaAlloc(a, arr); }
+function __arenaString(a, s) { __arenaCheck(a, "arena_string"); return __arenaAlloc(a, String(s ?? "")); }
+function __arenaUsed(a) { __arenaCheck(a, "arena_used"); return a.items.reduce(function (s, v) { return s + __estBytes(v); }, 0); }
+function __arenaCount(a) { return __arenaCheck(a, "arena_count").items.length; }
+function __arenaReset(a) { __arenaCheck(a, "arena_reset"); a.items.length = 0; a.bytes = 0; return null; }
+function __poolNew() { return { $t: "Pool", items: [] }; }
+function __poolCheck(p, who) { if (!p || typeof p !== "object" || p.$t !== "Pool") throw new Error(who + "() expects a Pool from pool_new()"); return p; }
+function __poolGet(p) { __poolCheck(p, "pool_get"); const v = p.items.pop(); if (Array.isArray(v)) { v.length = 0; return v; } const a = []; __setCap(a, 0); return a; }
+function __poolPut(p, v) { __poolCheck(p, "pool_put"); if (!Array.isArray(v)) throw new Error("pool_put() expects a Vec buffer to recycle"); v.length = 0; if (p.items.length < 64) p.items.push(v); return null; }
+function __poolSize(p) { return __poolCheck(p, "pool_size").items.length; }
 function __idx(o, i) {
   if (o instanceof Map) { if (!o.has(i)) throw new Error("no entry found for key " + __disp(i)); return o.get(i); }
   if (Array.isArray(o)) { if (typeof i !== "number" || i < 0 || i >= o.length) throw new Error("index out of bounds: the len is " + o.length + " but the index is " + i); return o[i]; }
@@ -603,7 +635,10 @@ function __mapMethod(m, args) {
     case "keys": return [...this.keys()];
     case "values": return [...this.values()];
     case "clear": this.clear(); return null;
-    case "clone": return new Map(this);
+    case "capacity": return __getCap(this);
+    case "reserve": return __reserve(this, args[0]);
+    case "shrink_to_fit": return __shrinkToFit(this);
+    case "clone": { const m = new Map(this); __setCap(m, __getCap(this)); return m; }
     default: throw new Error("no method " + m + " found for Map");
   }
 }
@@ -621,8 +656,12 @@ function __callm(o, m, ...args) {
   switch (m) {
     case "len": return __len(o);
     case "is_empty": return __len(o) === 0;
-    case "push": o.push(args[0]); return null;
+    case "push": o.push(args[0]); if (Array.isArray(o) && o.length > __getCap(o)) __setCap(o, o.length); return null;
     case "pop": return o.length ? __variant("Some", o.pop()) : __variant("None");
+    case "reserve": return __reserve(o, args[0]);
+    case "capacity": return __getCap(o);
+    case "shrink_to_fit": return __shrinkToFit(o);
+    case "clear": return __clearColl(o);
     case "insert": { const i = args[0]; if (i > o.length) throw new Error("insert index out of bounds"); o.splice(i, 0, args[1]); return null; }
     case "get": { const i = args[0]; if (Array.isArray(o)) return i >= 0 && i < o.length ? __variant("Some", o[i]) : __variant("None"); if (typeof o === "string") { const cs = [...o]; return i >= 0 && i < cs.length ? __variant("Some", cs[i]) : __variant("None"); } return __variant("None"); }
     case "first": return Array.isArray(o) && o.length ? __variant("Some", o[0]) : __variant("None");
@@ -1511,6 +1550,9 @@ class Transpiler {
       if (last === "new" && prefix === "Map") return `new Map()`;
       if (last === "new" && prefix === "Vec") return `[]`;
       if (last === "new" && prefix === "String") return `""`;
+      if (last === "with_capacity" && prefix === "Vec") return `__vecWithCapacity(${argStrs()[0] ?? "0"})`;
+      if (last === "with_capacity" && prefix === "Map") return `__mapWithCapacity(${argStrs()[0] ?? "0"})`;
+      if (last === "with_capacity" && prefix === "String") return `""`;
       // variant constructors
       if (["Some", "Ok", "Err", "None"].includes(last)) return `__variant(${JSON.stringify(last)}${e.args.length ? ", " + argStrs().join(", ") : ""})`;
       if (prefix && this.checker.enums.has(prefix) && this.checker.enums.get(prefix).has(last)) {
@@ -1621,6 +1663,19 @@ class Transpiler {
       case "ws_send": return `__wsSend(${args[0] ?? "null"}, ${args[1] ?? '""'})`;
       case "ws_recv_async": return `__wsRecvAsync(${args[0] ?? "null"})`;
       case "ws_close": return `__wsClose(${args[0] ?? "null"})`;
+      case "vec_with_capacity": return `__vecWithCapacity(${args[0] ?? "0"})`;
+      case "map_with_capacity": return `__mapWithCapacity(${args[0] ?? "0"})`;
+      case "arena_new": return `__arenaNew()`;
+      case "arena_alloc": return `__arenaAlloc(${args[0] ?? "null"}, ${args[1] ?? "null"})`;
+      case "arena_vec": return `__arenaVec(${args[0] ?? "null"})`;
+      case "arena_string": return `__arenaString(${args[0] ?? "null"}, ${args[1] ?? '""'})`;
+      case "arena_used": return `__arenaUsed(${args[0] ?? "null"})`;
+      case "arena_count": return `__arenaCount(${args[0] ?? "null"})`;
+      case "arena_reset": case "arena_free": return `__arenaReset(${args[0] ?? "null"})`;
+      case "pool_new": return `__poolNew()`;
+      case "pool_get": return `__poolGet(${args[0] ?? "null"})`;
+      case "pool_put": return `__poolPut(${args[0] ?? "null"}, ${args[1] ?? "null"})`;
+      case "pool_size": return `__poolSize(${args[0] ?? "null"})`;
       default: return null;
     }
   }
@@ -1640,6 +1695,10 @@ class Transpiler {
       if (e.name === "is_empty" && !this.checker.structs.has(b)) return `__isEmpty(${obj})`;
       if (e.name === "push" && !this.checker.structs.has(b)) return `__push(${obj}, ${args[0] ?? "null"})`;
       if (e.name === "pop" && !this.checker.structs.has(b)) return `__pop(${obj})`;
+      if (e.name === "reserve" && !this.checker.structs.has(b)) return `__reserve(${obj}, ${args[0] ?? "0"})`;
+      if (e.name === "capacity" && !this.checker.structs.has(b)) return `__getCap(${obj})`;
+      if (e.name === "shrink_to_fit" && !this.checker.structs.has(b)) return `__shrinkToFit(${obj})`;
+      if (e.name === "clear" && !this.checker.structs.has(b)) return `__clearColl(${obj})`;
     }
     if ((b === "Vec" || ot.startsWith("[")) && e.name === "map" && args[0]) return `(${obj}).map(${args[0]})`;
     if ((b === "Vec" || ot.startsWith("[")) && e.name === "filter" && args[0]) return `(${obj}).filter(${args[0]})`;
