@@ -183,6 +183,16 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 - `disasm`: prints bytecode listings.
 - `new <name>`: scaffolds `main.ht` + `hattele.toml`.
 - `add <path>`: appends a dependency path to `hattele.toml` `deps` (deduplicated).
+- `package <file> [--platform docker|compose|systemd|windows|aws|ecs|fly|render|all]
+  [--aot] [-o dir]`: generates deploy artifacts (Dockerfile for JS/AOT backend,
+  docker-compose, Procfile, systemd unit, Windows WinSW/IIS files, ECS task
+  definition + CloudFormation, fly.toml, render.yaml, DEPLOY.md) into `dist-package/`
+  by default; copies `frontend/` and `hattele.toml` when present; port is detected
+  from the `serve`/`serve_ws` call (literal or `int(env_or("PORT", "…"))` pattern).
+- `deploy <file> [--platform docker|fly]`: package, then `docker build` (or
+  `flyctl deploy`) when the CLI is available, else printed guidance.
+- `service install|uninstall <app.exe> [name]`: Windows service via `sc.exe`
+  (Windows only; WinSW recommended for console exes — see `docs/DEPLOY.md`).
 - `test <files...>`: runs `#[test]` functions (VM by default, `--native` via transpiled
   subprocesses, `--json` for structured results); exit 1 if any fail.
 - `doc <file> [-o out.html]`: generates HTML API documentation from signatures/contracts.

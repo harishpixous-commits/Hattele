@@ -26,7 +26,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
   return m.transpile;
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
-import { existsSync, mkdirSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, extname } from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -289,7 +289,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -328,7 +328,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42 };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -357,6 +357,9 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "--library") f.library = true;
     else if (a === "--runs") f.fuzzRuns = parseInt(argv[++i] ?? "", 10) || null;
     else if (a === "--seed") f.fuzzSeed = parseInt(argv[++i] ?? "", 10) || 0;
+    else if (a === "--platform") f.platform = argv[++i] ?? null;
+    else if (a.startsWith("--platform=")) f.platform = a.slice("--platform=".length);
+    else if (a === "--image") f.image = argv[++i] ?? null;
     else if (a === "--target") f.target = argv[++i] ?? null;
     else if (a.startsWith("--target=")) f.target = a.slice("--target=".length);
     else if (a.startsWith("-") && a !== "-") { /* unknown flag: ignore */ }
@@ -530,6 +533,24 @@ function findRustc(): { cmd: string; toolchainArg: string } | null {
   return null;
 }
 
+async function buildAotBinary(rsSource: string, out: string, hash: string): Promise<number> {
+  const tmpDir = join(process.cwd(), ".hattele-build");
+  mkdirSync(tmpDir, { recursive: true });
+  const rsFile = join(tmpDir, `aot-${hash}.rs`);
+  writeFileSync(rsFile, rsSource);
+  const found = findRustc();
+  if (!found) {
+    process.stderr.write("error: AOT compile requires rustc on PATH (install Rust via https://rustup.rs) or use --target rust to emit source only\n");
+    return 1;
+  }
+  const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1"];
+  let r = spawnSync(found.cmd, [...baseArgs, "-C", "panic=abort", rsFile, "-o", out], { stdio: "inherit" });
+  if (r.status !== 0) {
+    r = spawnSync(found.cmd, [...baseArgs, rsFile, "-o", out], { stdio: "inherit" });
+  }
+  return r.status ?? 1;
+}
+
 async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   const file = files[0];
   if (!file) { process.stderr.write("hattele build: missing file\n"); return 2; }
@@ -555,22 +576,8 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
       console.log(`built ${out} (Rust AOT source, ${res.hash})`);
       return 0;
     }
-    const tmpDir = join(process.cwd(), ".hattele-build");
-    mkdirSync(tmpDir, { recursive: true });
-    const rsFile = join(tmpDir, `aot-${res.hash}.rs`);
-    writeFileSync(rsFile, rs);
-    const found = findRustc();
-    if (!found) {
-      process.stderr.write("error: --aot requires rustc on PATH (install Rust via https://rustup.rs) or use --target rust to emit source only\n");
-      return 1;
-    }
     const out = flags.out ?? file.replace(/\.ht$/, process.platform === "win32" ? ".exe" : "");
-    const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1"];
-    let r = spawnSync(found.cmd, [...baseArgs, "-C", "panic=abort", rsFile, "-o", out], { stdio: "inherit" });
-    if (r.status !== 0) {
-      r = spawnSync(found.cmd, [...baseArgs, rsFile, "-o", out], { stdio: "inherit" });
-    }
-    return r.status ?? 1;
+    return buildAotBinary(rs, out, res.hash);
   }
   if (flags.exe) {
     const out = flags.out ?? file.replace(/\.ht$/, ".exe");
@@ -1271,6 +1278,432 @@ function cmdFuzz(flags: Flags, files: string[]): number {
   return crashes.length ? 1 : 0;
 }
 
+export function serviceCreateArgs(exePath: string, name = "Hattele"): string[] {
+  return ["create", name, `binPath= "${exePath}"`, "start=", "auto"];
+}
+
+function cmdService(flags: Flags, files: string[]): number {
+  const action = files[0];
+  const name = files[2] ?? "Hattele";
+  if (action !== "install" && action !== "uninstall") {
+    process.stderr.write("usage: hattele service install <app.exe> [service-name] | hattele service uninstall [app.exe] [service-name]\n");
+    return 2;
+  }
+  if (process.platform !== "win32") {
+    process.stderr.write("hattele service is Windows-only (on Linux use the generated systemd unit from hattele package --platform systemd)\n");
+    return 2;
+  }
+  if (action === "uninstall") {
+    const r = spawnSync("sc.exe", ["delete", name], { stdio: "inherit" });
+    return r.status ?? 1;
+  }
+  const exe = files[1];
+  if (!exe) { process.stderr.write("hattele service install: missing <app.exe>\n"); return 2; }
+  const resolved = resolve(exe);
+  const r = spawnSync("sc.exe", serviceCreateArgs(resolved, name), { stdio: "inherit" });
+  if (r.status !== 0) return r.status ?? 1;
+  spawnSync("sc.exe", ["failure", name, "reset=", "86400", "actions=", "restart/5000/restart/10000"], { stdio: "inherit" });
+  console.log(`installed Windows service "${name}" -> ${resolved} (start: net start ${name})`);
+  return 0;
+}
+
+export function detectServePort(program: any): number {
+  const letInits = new Map<string, any>();
+  const collectLets = (x: any): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { x.forEach(collectLets); return; }
+    if (x.k === "let" && (x.pat?.k === "pname" || x.pat?.k === "pname_or_variant") && x.init) letInits.set(x.pat.name, x.init);
+    for (const k in x) {
+      if (k === "_sig" || k === "sp") continue;
+      const v = x[k];
+      if (v && typeof v === "object") collectLets(v);
+    }
+  };
+  collectLets(program);
+  const portFromExpr = (e: any, depth = 0): number | null => {
+    if (!e || depth > 4) return null;
+    if (e.k === "lit" && typeof e.v === "number") return e.v;
+    if (e.k === "name") {
+      const init = letInits.get(e.name);
+      return init ? portFromExpr(init, depth + 1) : null;
+    }
+    if (e.k === "call" && e.f?.k === "name" && e.f.name === "int") {
+      const inner = e.args?.[0];
+      if (inner?.k === "call" && inner.f?.k === "name" && inner.f.name === "env_or") {
+        const litArg = inner.args?.[1];
+        if (litArg?.k === "lit" && typeof litArg.v === "string") {
+          const n = parseInt(litArg.v, 10);
+          return Number.isInteger(n) ? n : null;
+        }
+        return null;
+      }
+      return portFromExpr(inner, depth + 1);
+    }
+    return null;
+  };
+  let found: number | null = null;
+  const walk = (x: any): void => {
+    if (found !== null || !x || typeof x !== "object") return;
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (x.k === "call" && x.f?.k === "name" && (x.f.name === "serve" || x.f.name === "serve_ws")) {
+      found = portFromExpr(x.args?.[0]);
+      return;
+    }
+    for (const k in x) {
+      if (k === "_sig" || k === "sp") continue;
+      const v = x[k];
+      if (v && typeof v === "object") walk(v);
+    }
+  };
+  walk(program);
+  return found !== null && found >= 1 && found <= 65535 ? found : 3000;
+}
+
+async function cmdPackage(flags: Flags, files: string[]): Promise<number> {
+  if (!files.length) {
+    const pf = projectFiles();
+    if (pf) files = pf;
+  }
+  if (!files.length) { process.stderr.write("hattele package: missing file (or a hattele.toml project in this directory)\n"); return 2; }
+  const file = files[files.length - 1];
+  let res: CompileResult;
+  try { res = compileFiles(files, { release: flags.release }); }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  printDiagnostics(res, file);
+  if (!gate(res, flags, file)) return 1;
+  const platform = flags.platform ?? "docker";
+  const aot = flags.aot || flags.target === "rust";
+  const port = detectServePort(res.program);
+  const outDir = flags.out ?? join(process.cwd(), "dist-package");
+  mkdirSync(outDir, { recursive: true });
+  const srcDir = dirname(resolve(file));
+  let hasFrontend = false;
+  const frontendSrc = join(srcDir, "frontend");
+  if (existsSync(frontendSrc)) {
+    cpSync(frontendSrc, join(outDir, "frontend"), { recursive: true });
+    hasFrontend = true;
+  }
+  const tomlSrc = join(srcDir, "hattele.toml");
+  if (existsSync(tomlSrc)) writeFileSync(join(outDir, "hattele.toml"), readFileSync(tomlSrc, "utf8"));
+  writeFileSync(join(outDir, ".dockerignore"), ".git\ndist-package\ndata\n*.db-wal\n*.db-shm\nnode_modules\n");
+
+  if (aot) {
+    if (res.source.includes("db_") || res.source.includes("serve_ws")) {
+      process.stderr.write("warning: this program uses db_*/serve_ws, which are unavailable in the AOT backend — package with the JS backend for those features\n");
+    }
+    const { transpileRust } = await import("./rust-transpiler.ts");
+    const rs = transpileRust(res.program, res.checker!);
+    writeFileSync(join(outDir, "main.rs"), rs);
+    const dockerfile = [
+      "FROM rust:1-bookworm AS build",
+      "WORKDIR /src",
+      "COPY main.rs .",
+      "RUN rustc --edition 2021 -O -C opt-level=2 -C lto=fat -C codegen-units=1 -C panic=abort main.rs -o app",
+      "FROM debian:bookworm-slim",
+      "WORKDIR /app",
+      "COPY --from=build /src/app ./app",
+      ...(hasFrontend ? ["COPY frontend ./frontend"] : []),
+      "RUN mkdir -p /app/data",
+      `EXPOSE ${port}`,
+      'CMD ["./app"]',
+      "",
+    ].join("\n");
+    writeFileSync(join(outDir, "Dockerfile"), dockerfile);
+  } else {
+    const transpile = await loadTranspile();
+    const js = transpile(res.program, res.checker!, { sourceName: basename(file) });
+    writeFileSync(join(outDir, "app.mjs"), js);
+    const dockerfile = [
+      "FROM oven/bun:1",
+      "WORKDIR /app",
+      "COPY app.mjs ./",
+      ...(hasFrontend ? ["COPY frontend ./frontend"] : []),
+      "RUN mkdir -p /app/data",
+      `EXPOSE ${port}`,
+      'CMD ["bun", "run", "app.mjs"]',
+      "",
+    ].join("\n");
+    writeFileSync(join(outDir, "Dockerfile"), dockerfile);
+  }
+
+  writeFileSync(join(outDir, "docker-compose.yml"), [
+    "services:",
+    "  app:",
+    "    build: .",
+    "    ports:",
+    `      - "${port}:${port}"`,
+    "    environment:",
+    `      - PORT=${port}`,
+    "    volumes:",
+    "      - ./data:/app/data",
+    "    restart: unless-stopped",
+    "",
+  ].join("\n"));
+  writeFileSync(join(outDir, "Procfile"), aot ? "web: ./app\n" : "web: bun run app.mjs\n");
+
+  const writeIf = (cond: boolean, rel: string, content: string) => {
+    if (!cond) return;
+    const dest = join(outDir, rel);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, content);
+  };
+  const wantAll = platform === "all";
+  writeIf(wantAll || platform === "systemd", "systemd/hattele.service", [
+    "[Unit]",
+    "Description=Hattele server",
+    "After=network.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    "User=hattele",
+    "WorkingDirectory=/opt/hattele",
+    aot ? "ExecStart=/opt/hattele/app" : "ExecStart=/usr/local/bin/bun run /opt/hattele/app.mjs",
+    `Environment=PORT=${port}`,
+    "Restart=always",
+    "RestartSec=3",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "windows", "windows/hattele.WinSW.xml", [
+    "<service>",
+    "  <id>Hattele</id>",
+    "  <name>Hattele</name>",
+    "  <description>Hattele server</description>",
+    "  <executable>%BASE%\\app.exe</executable>",
+    "  <workingdirectory>%BASE%</workingdirectory>",
+    "  <logpath>%BASE%\\logs</logpath>",
+    '  <log mode="roll-by-size">',
+    "    <sizeThreshold>10240</sizeThreshold>",
+    "    <keepFiles>3</keepFiles>",
+    "  </log>",
+    '  <onfailure action="restart" delay="5 sec"/>',
+    '  <onfailure action="restart" delay="10 sec"/>',
+    "</service>",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "windows", "windows/install-service.ps1", [
+    "# Install the Hattele Windows service (run in PowerShell as Administrator).",
+    "$ErrorActionPreference = 'Stop'",
+    "$exe = Join-Path $PWD.Path 'app.exe'",
+    "if (-not (Test-Path $exe)) { throw \"app.exe not found — build it first: hattele build <file.ht> --aot -o app.exe\" }",
+    "$winsw = Join-Path $PWD.Path 'hattele.WinSW.exe'",
+    "if (Test-Path $winsw) {",
+    "  & $winsw install",
+    "  & $winsw start",
+    "} else {",
+    "  Write-Warning 'hattele.WinSW.exe not found: falling back to sc.exe (a console exe may not start as a service without a wrapper like WinSW/NSSM)'",
+    "  sc.exe create Hattele binPath= \"`\"$exe`\"\" start= auto",
+    "  sc.exe failure Hattele reset= 86400 actions= restart/5000/restart/10000",
+    "  sc.exe start Hattele",
+    "}",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "windows", "windows/iis-web.config", [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<!-- IIS reverse-proxy for a Hattele backend on http://localhost:3000 (requires URL Rewrite + ARR) -->",
+    '<configuration><system.webServer><rewrite><rules>',
+    `  <rule name="HatteleAPI" stopProcessing="true"><match url="^(.*)$" /><action type="Rewrite" url="http://localhost:${port}/{R:1}" /></rule>`,
+    "</rules></rewrite></system.webServer></configuration>",
+    "",
+  ].join("\n"));
+  const ecsTask = {
+    family: "hattele",
+    networkMode: "awsvpc",
+    requiresCompatibilities: ["FARGATE"],
+    cpu: "256",
+    memory: "512",
+    executionRoleArn: "arn:aws:iam::REPLACE_ACCOUNT_ID:role/ecsTaskExecutionRole",
+    containerDefinitions: [{
+      name: "app",
+      image: "REPLACE_ME.dkr.ecr.REGION.amazonaws.com/hattele:latest",
+      essential: true,
+      portMappings: [{ containerPort: port, protocol: "tcp" }],
+      environment: [{ name: "PORT", value: String(port) }],
+      logConfiguration: { logDriver: "awslogs", options: { "awslogs-group": "/ecs/hattele", "awslogs-region": "REPLACE_ME", "awslogs-stream-prefix": "hattele" } },
+      mountPoints: [{ sourceVolume: "data", containerPath: "/app/data", readOnly: false }],
+    }],
+    volumes: [{ name: "data", efsVolumeConfiguration: { fileSystemId: "REPLACE_ME", transitEncryption: "ENABLED" } }],
+  };
+  writeIf(wantAll || platform === "aws" || platform === "ecs", "aws/ecs-task-definition.json", JSON.stringify(ecsTask, null, 2) + "\n");
+  writeIf(wantAll || platform === "aws" || platform === "ecs", "aws/cloudformation.yaml", [
+    "AWSTemplateFormatVersion: '2010-09-09'",
+    "Description: Hattele on ECS Fargate (container service with public port)",
+    "Parameters:",
+    "  ImageURI:",
+    "    Type: String",
+    "    Description: ECR image URI for the Hattele app",
+    `  ContainerPort: { Type: Number, Default: ${port} }`,
+    "  DesiredCount: { Type: Number, Default: 1 }",
+    "Resources:",
+    "  LogGroup:",
+    "    Type: AWS::Logs::LogGroup",
+    "    Properties: { LogGroupName: /ecs/hattele, RetentionInDays: 30 }",
+    "  Cluster:",
+    "    Type: AWS::ECS::Cluster",
+    "    Properties: { ClusterName: hattele }",
+    "  ExecutionRole:",
+    "    Type: AWS::IAM::Role",
+    "    Properties:",
+    "      AssumeRolePolicyDocument:",
+    "        Statement: [{ Effect: Allow, Principal: { Service: ecs-tasks.amazonaws.com }, Action: sts:AssumeRole }]",
+    "      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy]",
+    "  TaskDefinition:",
+    "    Type: AWS::ECS::TaskDefinition",
+    "    Properties:",
+    "      Family: hattele",
+    "      NetworkMode: awsvpc",
+    "      RequiresCompatibilities: [FARGATE]",
+    "      Cpu: '256'",
+    "      Memory: '512'",
+    "      ExecutionRoleArn: !GetAtt ExecutionRole.Arn",
+    "      ContainerDefinitions:",
+    "        - Name: app",
+    "          Image: !Ref ImageURI",
+    "          Essential: true",
+    "          PortMappings: [{ ContainerPort: !Ref ContainerPort, Protocol: tcp }]",
+    "          Environment: [{ Name: PORT, Value: !Ref ContainerPort }]",
+    "          LogConfiguration:",
+    "            LogDriver: awslogs",
+    "            Options:",
+    "              awslogs-group: !Ref LogGroup",
+    "              awslogs-region: !Ref AWS::Region",
+    "              awslogs-stream-prefix: hattele",
+    "  Service:",
+    "    Type: AWS::ECS::Service",
+    "    Properties:",
+    "      Cluster: !Ref Cluster",
+    "      TaskDefinition: !Ref TaskDefinition",
+    "      DesiredCount: !Ref DesiredCount",
+    "      LaunchType: FARGATE",
+    "      NetworkConfiguration:",
+    "        AwsvpcConfiguration:",
+    "          AssignPublicIp: ENABLED",
+    "          SecurityGroups: [!Ref ServiceSG]",
+    "  ServiceSG:",
+    "    Type: AWS::EC2::SecurityGroup",
+    "    Properties:",
+    "      GroupDescription: Hattele service port",
+    "      SecurityGroupIngress:",
+    "        - IpProtocol: tcp",
+    "          FromPort: !Ref ContainerPort",
+    "          ToPort: !Ref ContainerPort",
+    "          CidrIp: 0.0.0.0/0",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "fly", "fly.toml", [
+    'app = "hattele-app"',
+    'primary_region = "auto"',
+    "",
+    "[build]",
+    '  dockerfile = "Dockerfile"',
+    "",
+    "[http_service]",
+    `  internal_port = ${port}`,
+    "  force_https = true",
+    "  auto_stop_machines = false",
+    "  min_machines_running = 1",
+    "",
+  ].join("\n"));
+  writeIf(wantAll || platform === "render", "render.yaml", [
+    "services:",
+    "  - type: web",
+    "    name: hattele-app",
+    "    runtime: docker",
+    "    dockerfilePath: ./Dockerfile",
+    "    envVars:",
+    "      - key: PORT",
+    `        value: "${port}"`,
+    "",
+  ].join("\n"));
+
+  writeFileSync(join(outDir, "DEPLOY.md"), [
+    "# Deploying this Hattele app",
+    "",
+    `Generated by \`hattele package\` (backend: ${aot ? "AOT Rust" : "JS/Bun"}, port: ${port}).`,
+    "Your app should read its port from the environment where the platform requires it:",
+    '`let port = int(env_or("PORT", "' + String(port) + '")); serve(port, ...)`',
+    "",
+    "## Docker (any cloud)",
+    "```sh",
+    `docker build -t hattele-app ${outDir}`,
+    `docker run -d -p ${port}:${port} -v hattele-data:/app/data hattele-app`,
+    "```",
+    "",
+    "## Docker Compose",
+    "```sh",
+    `cd ${outDir} && docker compose up -d --build`,
+    "```",
+    "",
+    "## Fly.io / Render / Railway / Heroku (container)",
+    "- Fly: `fly launch` (uses fly.toml if present) then `fly deploy`, or use the Dockerfile with any container host.",
+    "- Render: blueprint from render.yaml, or Web Service → Docker → this Dockerfile; set PORT env to match EXPOSE.",
+    "- Railway: deploy the folder; it auto-detects the Dockerfile; set PORT in Variables.",
+    "- Heroku: `heroku container:push web && heroku container:release web` (Procfile also provided for slug builds with Bun).",
+    "",
+    "## AWS",
+    "- ECS Fargate: push the image to ECR, then apply aws/cloudformation.yaml (or register aws/ecs-task-definition.json) with your image URI. See docs/DEPLOY.md in the Hattele repo.",
+    "- EC2 / Lightsail: build the binary (or copy app.mjs + install Bun), install systemd/hattele.service, enable and start it.",
+    "",
+    "## Windows hosting",
+    "- AOT exe as a service: copy app.exe + windows/hattele.WinSW.xml (+ WinSW exe), run windows/install-service.ps1 as Administrator. Or `hattele service install app.exe`.",
+    "- IIS: use windows/iis-web.config reverse-proxy rules (URL Rewrite + ARR) in front of localhost:" + String(port) + ".",
+    "",
+    "## Data persistence",
+    "SQLite files (db_open) live relative to the working directory. Mount a volume at /app/data and open paths like \"data/app.db\" (WAL mode recommended: PRAGMA journal_mode=WAL).",
+    "",
+  ].join("\n"));
+
+  if ((platform === "windows" || wantAll) && aot) {
+    const { transpileRust } = await import("./rust-transpiler.ts");
+    const rs2 = transpileRust(res.program, res.checker!);
+    const code = await buildAotBinary(rs2, join(outDir, process.platform === "win32" ? "app.exe" : "app"), res.hash);
+    if (code !== 0) {
+      process.stderr.write(`warning: AOT binary build failed (see rustc output above); sources and service templates are still in ${outDir}\n`);
+    }
+  }
+  console.log(`packaged -> ${outDir} (platform=${platform}, backend=${aot ? "aot-rust" : "js"}, port=${port})`);
+  return 0;
+}
+
+async function cmdDeploy(flags: Flags, files: string[]): Promise<number> {
+  const platform = flags.platform ?? "docker";
+  if (platform === "docker") {
+    const code = await cmdPackage({ ...flags, platform: "docker" }, files);
+    if (code !== 0) return code;
+    const outDir = flags.out ?? join(process.cwd(), "dist-package");
+    const ver = spawnSync("docker", ["--version"], { encoding: "utf8" });
+    if (ver.error || ver.status !== 0) {
+      process.stderr.write(`docker not found — artifacts are ready in ${outDir}; install Docker then run: docker build -t hattele-app ${outDir}\n`);
+      return 1;
+    }
+    const image = flags.image ?? "hattele-app:latest";
+    const b = spawnSync("docker", ["build", "-t", image, outDir], { stdio: "inherit" });
+    if (b.status === 0) {
+      console.log(`built ${image}\nrun: docker run -d --restart unless-stopped -v hattele-data:/app/data ${image} (map the EXPOSEd port with -p)`);
+    }
+    return b.status ?? 1;
+  }
+  if (platform === "fly") {
+    const code = await cmdPackage({ ...flags, platform: "fly" }, files);
+    if (code !== 0) return code;
+    const outDir = flags.out ?? join(process.cwd(), "dist-package");
+    const ver = spawnSync("flyctl", ["--version"], { encoding: "utf8" });
+    if (ver.error || ver.status !== 0) {
+      process.stderr.write(`flyctl not found — artifacts are ready in ${outDir}; install flyctl then run: fly deploy (in that folder)\n`);
+      return 1;
+    }
+    const r = spawnSync("flyctl", ["deploy"], { cwd: outDir, stdio: "inherit" });
+    return r.status ?? 1;
+  }
+  const code = await cmdPackage(flags, files);
+  if (code !== 0) return code;
+  const outDir = flags.out ?? join(process.cwd(), "dist-package");
+  console.log(`artifacts ready in ${outDir} — follow DEPLOY.md there to finish the ${platform} deployment`);
+  return 0;
+}
+
 function cmdNew(name: string): number {
   const dir = resolve(name);
   mkdirSync(dir, { recursive: true });
@@ -1359,6 +1792,9 @@ Usage:
   hattele lsp              Language server (LSP) for editors
   hattele test <files...>  run #[test] functions [--native] [--json]
   hattele fuzz <file>      fuzz fuzz_case(x) with mutated seeds [--runs N] [--seed N]
+  hattele package <file>   generate deployment artifacts [--platform docker|compose|systemd|windows|aws|fly|render|all] [--aot] [-o dir]
+  hattele deploy <file>    package + docker build (or fly deploy) [--platform docker|fly] [--image name:tag]
+  hattele service ...      install/uninstall a Windows service (Windows only)
   hattele doc <file>       generate HTML API documentation
   hattele add <path>       add a dependency path to hattele.toml
   hattele new <name>
@@ -1390,6 +1826,9 @@ export async function main(argv: string[]): Promise<number> {
     case "lsp": { const m = await import("./lsp.ts"); return m.runLsp(); }
     case "bench": return cmdBench(flags.files[0]);
     case "fuzz": return cmdFuzz(flags, flags.files);
+    case "package": return cmdPackage(flags, flags.files);
+    case "deploy": return cmdDeploy(flags, flags.files);
+    case "service": return cmdService(flags, flags.files);
     default:
       // bare file path: hattele file.ht
       if (!cmd.startsWith("-") && (cmd.endsWith(".ht") || existsSync(cmd))) {

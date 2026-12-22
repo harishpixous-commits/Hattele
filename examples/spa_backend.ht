@@ -1,5 +1,6 @@
 fn main() {
-    serve(3000, |req| {
+    let port = int(env_or("PORT", "3000"));
+    serve(port, |req| {
         if req.method == "OPTIONS" {
             with_cors(respond(204, ""))
         } else if req.path == "/api/health" {

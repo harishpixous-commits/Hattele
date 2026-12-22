@@ -2,7 +2,8 @@ fn main() {
     let db = db_open("notes.db");
     db_exec(db, "PRAGMA journal_mode=WAL").unwrap();
     db_exec(db, "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)").unwrap();
-    serve(3000, |req| {
+    let port = int(env_or("PORT", "3000"));
+    serve(port, |req| {
         if req.path == "/" {
             html_response("<h1>Hattele Notes</h1><p>POST /notes to add a note, GET /api/notes to list them.</p>")
         } else if req.path == "/api/notes" {
