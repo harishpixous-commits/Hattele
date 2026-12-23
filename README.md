@@ -32,6 +32,8 @@ bun run src/cli.ts verify examples/vec_contracts.ht
 bun run src/cli.ts check examples/*.ht --json
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html   # UI written in Hattele
+bun run src/cli.ts dev examples/ui_framework.ht                   # reactive UI: SSR + hydration + live reload
+bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # production SSR bundle
 bun test
 bun run benchmarks/bench.ts
 ```
@@ -73,14 +75,23 @@ macros (`println!`, `vec!`, `assert!`, `assert_eq!`, `prove! {}`), module files 
 where convenient; annotations are checked where present. Full reference:
 [`docs/SPEC.md`](docs/SPEC.md).
 
-**Full-stack:** write the frontend UI in Hattele itself — `ui_el`, `ui_text`,
-`ui_attr`, `ui_fragment`, `ui_classes`, `ui_doc` render escaped HTML on every
-backend (server-side too), and browser DOM builtins (`dom_mount`, `dom_set`,
-`dom_text`, `dom_value`, `dom_attr`, `dom_on`, `dom_remove`, `dom_append`,
-`web_fetch`) power interactive apps built with `hattele build --target web`
-(self-contained `.html` or `index.html` + `app.mjs`). See `examples/ui_app.ht`
-and `docs/FRONTEND.md`. Integer math builtins (`gcd`, `lcm`, `is_prime`,
-`prime_factors`, `binom`, `mod_pow`) are exact on all backends.
+**Full-stack reactive UI in Hattele itself:** signals (`signal`/`state`,
+`computed`, `effect`/`use_effect`, `batch`, `untracked`); components as plain
+functions returning `View` (`el`, `text`, `fragment`, `when`, `on`, `each`,
+`each_keyed` with keyed DOM reuse); two-way forms (`field`, `number_field`,
+`checkbox`, `select_field`); typed routing (`route`, `router`, `link`,
+`navigate`, `route_path`); scoped CSS (`style`, `scoped`); async data
+(`query_fetch`, `query_json` with loading/ok/error and `.reload()`); SSR +
+hydration (`render_to_string`, `mount`, `hydrate`); and a live-reload dev server
+(`hattele dev app.ht`). Low-level HTML rendering builtins (`ui_el`, `ui_text`,
+`ui_attr`, `ui_fragment`, `ui_classes`, `ui_doc`) and DOM builtins (`dom_mount`,
+`dom_set`, `dom_text`, `dom_value`, `dom_attr`, `dom_on`, `dom_remove`,
+`dom_append`, `web_fetch`) remain available too. Build with
+`hattele build --target web` (self-contained `.html` or `index.html` + `app.mjs`)
+or `--ssr` (`app.mjs` + `index.html` + `server.mjs` for Bun). See
+`examples/ui_framework.ht`, `examples/ui_app.ht`, and `docs/FRONTEND.md`.
+Integer math builtins (`gcd`, `lcm`, `is_prime`, `prime_factors`, `binom`,
+`mod_pow`) are exact on all backends.
 
 **Backend-ready:** file I/O (`read_file`/`write_file`), JSON (`Json` type,
 `json_parse`/`json_stringify`), an HTTP server (`serve(port, handler)` with
@@ -157,8 +168,8 @@ directly; `hattele build --target js` emits the `.mjs`.
 | Path | Contents |
 |---|---|
 | `src/` | lexer, parser, checker+verifier, compiler, VM, formatter, CLI/daemon |
-| `examples/` | hello, fib, features, shapes (traits), vec_contracts, even_ghost, primes, word_frequency, closures, bench_loop, input, backend, webapp, spa_backend, ui_app (frontend UI in Hattele), math |
-| `test/` | 133 tests (lexer, parser, execution, verification, formatter, CLI, daemon, MCP, LSP, native backend, ownership/stdlib/projects, backend HTTP/DB/SPA, security crypto/PQ/taint/sandbox, async/WebSocket, AOT Rust) |
+| `examples/` | hello, fib, features, shapes (traits), vec_contracts, even_ghost, primes, word_frequency, closures, bench_loop, input, backend, webapp, spa_backend, ui_framework (reactive signals/routing/forms/SSR demo), ui_app (low-level UI in Hattele), math |
+| `test/` | full suite (lexer, parser, execution, verification, formatter, CLI, daemon, MCP, LSP, native backend, ownership/stdlib/projects, backend HTTP/DB/SPA, reactive UI framework + real browser/SSR/dev-server checks, security crypto/PQ/taint/sandbox, async/WebSocket, AOT Rust) |
 | `benchmarks/bench.ts` | measured numbers (see BENCHMARKS.md) |
 | `docs/SPEC.md` | full language specification |
 | `docs/AGENT.md` | agent daemon protocol |

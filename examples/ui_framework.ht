@@ -1,0 +1,313 @@
+// Hattele reactive UI framework demo — the whole frontend is Hattele code.
+//
+// Build a self-contained SPA:   hattele build examples/ui_framework.ht --target web -o ui_framework.html
+// Dev server (SSR + hydration + live reload):  hattele dev examples/ui_framework.ht
+// Production SSR bundle:        hattele build examples/ui_framework.ht --target web --ssr -o dist
+//                               bun dist/server.mjs --port 3000
+//
+// The async-data card fetches /ui_data.json, which sits next to this file; both
+// `hattele dev` and the generated SSR server serve sibling static files.
+
+struct Task {
+    id: i64,
+    title: str,
+}
+
+fn attrs_id(id: str) -> Map<str, str> {
+    let mut m: Map<str, str> = Map::new();
+    m.insert("id", id);
+    m
+}
+
+fn attrs_id_class(id: str, class: str) -> Map<str, str> {
+    let mut m = attrs_id(id);
+    m.insert("class", class);
+    m
+}
+
+fn cls(name: str) -> Map<str, str> {
+    let mut m: Map<str, str> = Map::new();
+    m.insert("class", name);
+    m
+}
+
+fn input_attrs(id: str, placeholder: str) -> Map<str, str> {
+    let mut m = attrs_id(id);
+    m.insert("placeholder", placeholder);
+    m.insert("autocomplete", "off");
+    m
+}
+
+fn btn(id: str, class: str) -> Map<str, str> {
+    let mut m = attrs_id_class(id, class);
+    m.insert("type", "button");
+    m
+}
+
+fn submit_btn(id: str, class: str) -> Map<str, str> {
+    let mut m = attrs_id_class(id, class);
+    m.insert("type", "submit");
+    m
+}
+
+fn initial_tasks() -> Vec<Task> {
+    vec![
+        Task { id: 1, title: "Signals and computed" },
+        Task { id: 2, title: "Keyed list diffing" },
+        Task { id: 3, title: "Forms and routing" },
+    ]
+}
+
+fn global_css() -> str {
+    ":root { color-scheme: light; }\nbody { margin: 0; font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; background: #f4f6fb; color: #172033; }\n* { box-sizing: border-box; }\n.app { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }\n.nav { display: flex; align-items: center; gap: 14px; padding: 14px 18px; background: #101a33; color: #fff; border-radius: 14px; margin-bottom: 20px; }\n.nav a { color: #cdd7ff; text-decoration: none; font-weight: 600; }\n.nav a.brand { color: #fff; font-size: 20px; margin-right: auto; }\n.nav a:hover { color: #fff; }\n.card { background: #fff; border: 1px solid #dbe2f0; border-radius: 14px; padding: 18px; margin-bottom: 18px; box-shadow: 0 6px 18px rgba(16, 26, 51, 0.06); }\n.card h2 { margin: 0 0 8px; font-size: 20px; }\n.muted { color: #5a6784; margin: 0 0 12px; }\n.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; }\n.btn { padding: 8px 14px; border-radius: 10px; border: 1px solid #c9d3e8; background: #fff; cursor: pointer; font-weight: 600; color: #172033; }\n.btn:hover { border-color: #7b8cff; }\n.btn.primary { background: #3d5afe; border-color: #3d5afe; color: #fff; }\n.btn.primary:hover { background: #2f49dc; }\n.count { font-size: 32px; font-weight: 800; color: #3d5afe; }\n.task-list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }\n.task { display: flex; gap: 10px; padding: 10px 12px; border: 1px solid #dbe2f0; border-radius: 10px; background: #f8faff; }\n.task-id { color: #7c8bb0; font-weight: 700; }\n.task-title { font-weight: 600; }\ninput, select { padding: 8px 10px; border: 1px solid #c9d3e8; border-radius: 9px; font: inherit; }\ninput:focus, select:focus { outline: 2px solid #3d5afe; outline-offset: 1px; }\n.facts { margin: 8px 0 0; padding-left: 20px; }\n.saved { margin: 8px 0 0; padding-left: 20px; }\n.foot { text-align: center; color: #6b7895; font-size: 13px; margin-top: 18px; }\n"
+}
+
+fn nav() -> View {
+    el("nav", cls("nav"), vec![
+        link("/", cls("brand"), vec![text("Hattele UI")]),
+        link("/", cls("nav-link"), vec![text("Playground")]),
+        link("/about", cls("nav-link"), vec![text("About")]),
+        link("/users/42?tab=posts", cls("nav-link"), vec![text("User 42")]),
+    ])
+}
+
+fn counter_card(count: Signal<i64>) -> View {
+    let doubled = computed(|| count.get() * 2);
+    let inc = on(el("button", btn("inc", "btn primary"), vec![text("+1")]), "click", |e| {
+        count.update(|n| n + 1);
+    });
+    let dec = on(el("button", btn("dec", "btn"), vec![text("-1")]), "click", |e| {
+        if count.get() > 0 { count.set(count.get() - 1); }
+    });
+    let reset = on(el("button", btn("reset", "btn"), vec![text("Reset")]), "click", |e| {
+        count.set(0);
+    });
+    el("section", cls("card"), vec![
+        el("h2", Map::new(), vec![text("Signals + computed")]),
+        el("p", cls("muted"), vec![text("state() and signal() track dependencies; computed() derives values; only changed DOM nodes update.")]),
+        el("div", cls("row"), vec![
+            el("span", cls("muted"), vec![text("Count:")]),
+            el("span", attrs_id_class("count", "count"), vec![text(str(count.get()))]),
+            el("span", cls("muted"), vec![text("Doubled:")]),
+            el("strong", attrs_id("doubled"), vec![text(str(doubled.get()))]),
+        ]),
+        el("div", cls("row"), vec![inc, dec, reset]),
+    ])
+}
+
+fn tasks_card(tasks: Signal<Vec<Task>>, next_id: Signal<i64>) -> View {
+    let add = on(el("button", btn("add-task", "btn primary"), vec![text("Add task")]), "click", |e| {
+        let id = next_id.get();
+        let mut list = tasks.get().clone();
+        list.push(Task { id: id, title: "Task " + str(id) });
+        next_id.set(id + 1);
+        tasks.set(list);
+    });
+    let reverse = on(el("button", btn("reverse-tasks", "btn"), vec![text("Reverse")]), "click", |e| {
+        let mut list = tasks.get().clone();
+        list.reverse();
+        tasks.set(list);
+    });
+    let remove = on(el("button", btn("remove-task", "btn"), vec![text("Remove first")]), "click", |e| {
+        let list = tasks.get();
+        if list.len() > 0 {
+            let mut rest: Vec<Task> = Vec::new();
+            let mut i = 0;
+            while i < list.len() {
+                if i > 0 {
+                    rest.push(Task { id: list[i].id, title: list[i].title.clone() });
+                }
+                i = i + 1;
+            }
+            tasks.set(rest);
+        }
+    });
+    let items = each_keyed(tasks.get(), |t| str(t.id), |t| {
+        let mut liAttrs: Map<str, str> = Map::new();
+        liAttrs.insert("class", "task");
+        liAttrs.insert("data-id", str(t.id));
+        el("li", liAttrs, vec![
+            el("span", cls("task-id"), vec![text("#" + str(t.id))]),
+            el("span", cls("task-title"), vec![text(t.title.clone())]),
+        ])
+    });
+    el("section", cls("card"), vec![
+        el("h2", Map::new(), vec![text("Keyed lists")]),
+        el("p", cls("muted"), vec![text("each_keyed() reuses DOM nodes by key on reorder, insert and remove.")]),
+        el("div", cls("row"), vec![add, reverse, remove]),
+        el("ul", attrs_id_class("task-list", "task-list"), vec![items]),
+    ])
+}
+
+fn form_card(draft: Signal<str>, urgent: Signal<bool>, amount: Signal<i64>, priority: Signal<str>, saved: Signal<Vec<str>>) -> View {
+    let saved_list = each_keyed(saved.get(), |s| s.clone(), |s| el("li", Map::new(), vec![text(s.clone())]));
+    let form = on(el("form", attrs_id("todo-form"), vec![
+        el("div", cls("row"), vec![
+            field(draft, input_attrs("todo-input", "Task title")),
+            checkbox(urgent, attrs_id_class("urgent", "check")),
+            el("label", cls("muted"), vec![text("urgent")]),
+        ]),
+        el("div", cls("row"), vec![
+            el("label", cls("muted"), vec![text("Qty")]),
+            number_field(amount, attrs_id_class("amount", "num")),
+            el("label", cls("muted"), vec![text("Priority")]),
+            select_field(priority, vec!["low", "normal", "high"], attrs_id("priority")),
+            el("button", submit_btn("save", "btn primary"), vec![text("Save")]),
+        ]),
+        el("p", cls("muted"), vec![text("Live model: priority = "), el("strong", attrs_id("priority-model"), vec![text(priority.get())]), text(", qty = "), el("strong", Map::new(), vec![text(str(amount.get()))])]),
+        el("ul", attrs_id_class("saved-list", "saved"), vec![saved_list]),
+    ]), "submit", |e| {
+        ev_prevent(e);
+        let title = draft.get();
+        if len(title) > 0 {
+            let mut line = title + " x" + str(amount.get()) + " [" + priority.get() + "]";
+            if urgent.get() { line = line + " URGENT"; }
+            let mut list = saved.get().clone();
+            list.push(line);
+            saved.set(list);
+            draft.set("");
+        }
+    });
+    el("section", cls("card"), vec![
+        el("h2", Map::new(), vec![text("Forms two-way bound to signals")]),
+        el("p", cls("muted"), vec![text("field(), checkbox(), number_field() and select_field() keep DOM and state in sync.")]),
+        form,
+    ])
+}
+
+fn scoped_card() -> View {
+    let css = ":self { border: 1px solid #f0a6c8; border-radius: 14px; padding: 18px; background: #fff7fb; margin-bottom: 18px; }\nh2 { color: rgb(190, 24, 93); margin: 0 0 8px; font-size: 20px; }\np { color: #7a2850; margin: 0; }";
+    scoped("profile", css, vec![
+        el("h2", Map::new(), vec![text("Scoped CSS")]),
+        el("p", Map::new(), vec![text("Rules are rewritten to the .ht-profile scope, so h2 here cannot affect other cards.")]),
+    ])
+}
+
+fn facts_status_attrs() -> Map<str, str> {
+    attrs_id_class("facts-status", "muted")
+}
+
+fn facts_view(q: Query<Json>) -> View {
+    if q.state() == "loading" {
+        el("p", facts_status_attrs(), vec![text("Loading facts...")])
+    } else if q.state() == "error" {
+        el("p", facts_status_attrs(), vec![text("Could not load facts: "), text(q.error())])
+    } else {
+        let data = q.data();
+        match data {
+            Json::Obj(m) => {
+                let facts = m.get("facts");
+                match facts {
+                    Some(v) => match v {
+                        Json::Arr(arr) => el("ul", attrs_id_class("facts-list", "facts"), vec![
+                            each_keyed(arr, |j| json_stringify(j), |j| match j {
+                                Json::Str(s) => el("li", Map::new(), vec![text(s.clone())]),
+                                Json::Null => el("li", Map::new(), vec![text("?")]),
+                                Json::Bool(_b) => el("li", Map::new(), vec![text("?")]),
+                                Json::Num(_n) => el("li", Map::new(), vec![text("?")]),
+                                Json::Arr(_a) => el("li", Map::new(), vec![text("?")]),
+                                Json::Obj(_o) => el("li", Map::new(), vec![text("?")]),
+                            }),
+                        ]),
+                        Json::Null => el("p", facts_status_attrs(), vec![text("The facts field is not a list.")]),
+                        Json::Bool(_b) => el("p", facts_status_attrs(), vec![text("The facts field is not a list.")]),
+                        Json::Num(_n) => el("p", facts_status_attrs(), vec![text("The facts field is not a list.")]),
+                        Json::Str(_s) => el("p", facts_status_attrs(), vec![text("The facts field is not a list.")]),
+                        Json::Obj(_o) => el("p", facts_status_attrs(), vec![text("The facts field is not a list.")]),
+                    },
+                    None => el("p", facts_status_attrs(), vec![text("No facts field in the response.")]),
+                }
+            },
+            Json::Null => el("p", facts_status_attrs(), vec![text("Unexpected response shape.")]),
+            Json::Bool(_b) => el("p", facts_status_attrs(), vec![text("Unexpected response shape.")]),
+            Json::Num(_n) => el("p", facts_status_attrs(), vec![text("Unexpected response shape.")]),
+            Json::Str(_s) => el("p", facts_status_attrs(), vec![text("Unexpected response shape.")]),
+            Json::Arr(_a) => el("p", facts_status_attrs(), vec![text("Unexpected response shape.")]),
+        }
+    }
+}
+
+fn page_home(count: Signal<i64>, tasks: Signal<Vec<Task>>, next_id: Signal<i64>, draft: Signal<str>, urgent: Signal<bool>, amount: Signal<i64>, priority: Signal<str>, saved: Signal<Vec<str>>, q: Query<Json>) -> View {
+    el("main", cls("page"), vec![
+        counter_card(count),
+        tasks_card(tasks, next_id),
+        form_card(draft, urgent, amount, priority, saved),
+        scoped_card(),
+        el("section", cls("card"), vec![
+            el("h2", Map::new(), vec![text("Async data")]),
+            el("p", cls("muted"), vec![text("query_json() gives loading / ok / error signals and calls .reload() on demand.")]),
+            facts_view(q),
+            on(el("button", btn("reload-facts", "btn"), vec![text("Reload")]), "click", |e| q.reload()),
+        ]),
+        el("p", cls("foot"), vec![text("Route: "), el("code", attrs_id("route-path"), vec![text(route_path())])]),
+    ])
+}
+
+fn page_about() -> View {
+    el("section", cls("card"), vec![
+        el("h2", Map::new(), vec![text("About this framework")]),
+        el("p", cls("muted"), vec![text("The whole UI is Hattele code compiled to one small JavaScript module. Signals, components, keyed lists, routing, forms, scoped CSS, async queries, SSR + hydration and live reload are builtin to the language.")]),
+        el("div", cls("row"), vec![
+            link("/", cls("btn primary"), vec![text("Open playground")]),
+            link("/users/7?tab=settings", cls("btn"), vec![text("Try a route with params")]),
+        ]),
+    ])
+}
+
+fn page_user(params: Map<str, str>) -> View {
+    let id = match params.get("id") { Some(v) => v.clone(), None => "unknown" };
+    let tab = match params.get("tab") { Some(v) => v.clone(), None => "overview" };
+    el("section", cls("card"), vec![
+        el("h2", Map::new(), vec![text("Route params")]),
+        el("p", cls("muted"), vec![text("Pattern /users/:id matches and passes params plus query values as a Map<str, str>.")]),
+        el("div", cls("row"), vec![
+            el("span", cls("muted"), vec![text("User id:")]),
+            el("strong", attrs_id("user-id"), vec![text(id)]),
+        ]),
+        el("div", cls("row"), vec![
+            el("span", cls("muted"), vec![text("Tab:")]),
+            el("strong", attrs_id("user-tab"), vec![text(tab)]),
+        ]),
+        link("/", cls("btn primary"), vec![text("Back to playground")]),
+    ])
+}
+
+fn page_not_found(_params: Map<str, str>) -> View {
+    el("section", cls("card"), vec![
+        el("h2", Map::new(), vec![text("404")]),
+        el("p", cls("muted"), vec![text("No route matches this path.")]),
+        link("/", cls("btn primary"), vec![text("Go home")]),
+    ])
+}
+
+fn app() -> View {
+    let count = state(0);
+    let tasks = state(initial_tasks());
+    let next_id = state(4);
+    let draft = state("");
+    let urgent = state(false);
+    let amount = state(1);
+    let priority = state("normal");
+    let mut initial_saved: Vec<str> = Vec::new();
+    let saved = state(initial_saved);
+    let facts = query_json("/ui_data.json");
+    use_effect(|| {
+        dom_attr("body", "data-count", str(count.get()));
+    });
+    let pages = router(vec![
+        route("/", |_| page_home(count, tasks, next_id, draft, urgent, amount, priority, saved, facts)),
+        route("/about", |_| page_about()),
+        route("/users/:id", |p| page_user(p)),
+        route("*", |p| page_not_found(p)),
+    ]);
+    el("div", cls("app"), vec![
+        style(global_css()),
+        nav(),
+        pages,
+        el("footer", cls("foot"), vec![text("Hattele UI — signals, keyed lists, routing, forms, scoped CSS, async data, SSR + hydration.")]),
+    ])
+}
+
+fn main() {
+    hydrate("#app", || app());
+}

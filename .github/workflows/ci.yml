@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           for f in examples/*.ht; do
-            case "$f" in *backend.ht|*webapp.ht|*spa_backend.ht|*ui_app.ht) echo "== $f (skipped here; covered by test/backend.test.ts + test/webapp.test.ts + test/spa.test.ts + test/ui.test.ts)"; continue;; esac
+            case "$f" in *backend.ht|*webapp.ht|*spa_backend.ht|*ui_app.ht|*ui_framework.ht) echo "== $f (skipped here; covered by test/backend.test.ts + test/webapp.test.ts + test/spa.test.ts + test/ui.test.ts + test/framework.test.ts)"; continue;; esac
             echo "== $f"
             bun run src/cli.ts check "$f" --json > /dev/null || exit 1
             bun run src/cli.ts run "$f" > /tmp/vm.out || exit 1

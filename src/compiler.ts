@@ -61,6 +61,13 @@ export const NATIVES = [
   "dom_mount", "dom_set", "dom_text", "dom_value", "dom_attr", "dom_on", "dom_remove", "dom_append",
   "web_fetch",
   "gcd", "lcm", "is_prime", "prime_factors", "binom", "mod_pow",
+  "signal", "state", "computed", "effect", "use_effect", "batch", "untracked",
+  "el", "text", "fragment", "when", "on", "each", "each_keyed",
+  "field", "number_field", "checkbox", "select_field",
+  "ev_value", "ev_checked", "ev_key", "ev_target", "ev_prevent",
+  "style", "scoped",
+  "route", "router", "link", "navigate", "route_path", "router_mode",
+  "query_fetch", "query_json", "mount", "hydrate", "render_to_string",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 

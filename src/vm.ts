@@ -1242,6 +1242,14 @@ export function uiClasses(names: any): string { return (Array.isArray(names) ? n
 const __browserOnlyMsgs: Record<string, string> = {
   dom_mount: "dom_mount()", dom_set: "dom_set()", dom_text: "dom_text()", dom_value: "dom_value()",
   dom_attr: "dom_attr()", dom_on: "dom_on()", dom_remove: "dom_remove()", dom_append: "dom_append()", web_fetch: "web_fetch()",
+  signal: "signal()", state: "state()", computed: "computed()", effect: "effect()", use_effect: "use_effect()",
+  batch: "batch()", untracked: "untracked()", el: "el()", text: "text()", fragment: "fragment()", when: "when()",
+  on: "on()", each: "each()", each_keyed: "each_keyed()", field: "field()", number_field: "number_field()",
+  checkbox: "checkbox()", select_field: "select_field()", ev_value: "ev_value()", ev_checked: "ev_checked()",
+  ev_key: "ev_key()", ev_target: "ev_target()", ev_prevent: "ev_prevent()", style: "style()", scoped: "scoped()",
+  route: "route()", router: "router()", link: "link()", navigate: "navigate()", route_path: "route_path()",
+  router_mode: "router_mode()", query_fetch: "query_fetch()", query_json: "query_json()",
+  mount: "mount()", hydrate: "hydrate()", render_to_string: "render_to_string()",
 };
 
 export class VM {
@@ -2367,7 +2375,13 @@ export class VM {
       case "ui_fragment": return uiFragment(args[0]);
       case "ui_classes": return uiClasses(args[0]);
       case "dom_mount": case "dom_set": case "dom_text": case "dom_value": case "dom_attr": case "dom_on": case "dom_remove": case "dom_append": case "web_fetch":
-        return this.trap(__browserOnlyMsgs[name] + " requires the web/browser target (build with --target web)", fn, ip);
+      case "signal": case "state": case "computed": case "effect": case "use_effect": case "batch": case "untracked":
+      case "el": case "text": case "fragment": case "when": case "on": case "each": case "each_keyed":
+      case "field": case "number_field": case "checkbox": case "select_field":
+      case "ev_value": case "ev_checked": case "ev_key": case "ev_target": case "ev_prevent":
+      case "style": case "scoped": case "route": case "router": case "link": case "navigate": case "route_path": case "router_mode":
+      case "query_fetch": case "query_json": case "mount": case "hydrate": case "render_to_string":
+        return this.trap(__browserOnlyMsgs[name] + " requires the Hattele web runtime (web/browser target; build with --target web or run hattele dev)", fn, ip);
       case "http_get": {
         try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8" }))]); }
         catch (e: any) { return makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }

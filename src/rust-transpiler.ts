@@ -4779,6 +4779,13 @@ class RustTranspiler {
       case "dom_remove": return `__web_only("dom_remove")`;
       case "dom_append": return `__web_only("dom_append")`;
       case "web_fetch": return `__web_only("web_fetch")`;
+      case "signal": case "state": case "computed": case "effect": case "use_effect": case "batch": case "untracked":
+      case "el": case "text": case "fragment": case "when": case "on": case "each": case "each_keyed":
+      case "field": case "number_field": case "checkbox": case "select_field":
+      case "ev_value": case "ev_checked": case "ev_key": case "ev_target": case "ev_prevent":
+      case "style": case "scoped": case "route": case "router": case "link": case "navigate": case "route_path": case "router_mode":
+      case "query_fetch": case "query_json": case "mount": case "hydrate": case "render_to_string":
+        return `__web_only(${rustStr(name)})`;
       case "my_close": return `__net_close_v(&(${a[0] ?? "V::Null"}))`;
       case "multipart_parse": return `__multipart_parse(&${s(0)}, &${s(1)})`;
       case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close":

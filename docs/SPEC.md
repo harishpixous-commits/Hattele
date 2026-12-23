@@ -123,14 +123,14 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
 - HTTP client (all backends): `http_get(url) -> Result<str, str>` and
   `http_post(url, body, contentType) -> Result<str, str>` (via curl subprocess on
   the VM and AOT backends; supported on the native backend too).
-- UI in Hattele (all backends for HTML rendering; DOM builtins need `--target web`):
-  `ui_text(s) -> str` (HTML-escapes text), `ui_attr(s) -> str` (escapes an attribute
-  value), `ui_el(tag, attrs: Map<str, str>, children: Vec<str>) -> str` (validates
-  tag/attribute names, self-closes void elements), `ui_fragment(children) -> str`,
-  `ui_classes(names: Vec<str>) -> str`, `ui_doc(title, body, css) -> str` (full
-  HTML5 document with viewport meta and optional inline style). Browser DOM
-  builtins: `dom_mount(selector, html)`, `dom_set(selector, html)`,
-  `dom_text(selector, text)`, `dom_value(selector) -> str`,
+- UI in Hattele (all backends for HTML rendering; reactive/DOM builtins need
+  the web/JS backend): `ui_text(s) -> str` (HTML-escapes text), `ui_attr(s) -> str`
+  (escapes an attribute value), `ui_el(tag, attrs: Map<str, str>, children: Vec<str>) -> str`
+  (validates tag/attribute names, self-closes void elements),
+  `ui_fragment(children) -> str`, `ui_classes(names: Vec<str>) -> str`,
+  `ui_doc(title, body, css) -> str` (full HTML5 document with viewport meta and
+  optional inline style). Browser DOM builtins: `dom_mount(selector, html)`,
+  `dom_set(selector, html)`, `dom_text(selector, text)`, `dom_value(selector) -> str`,
   `dom_attr(selector, name, value)`, `dom_on(selector, event, closure)`,
   `dom_remove(selector)`, `dom_append(selector, html)`, and
   `web_fetch(method, url, body) -> Future<Result<str, str>>` (browser `fetch`).
@@ -138,6 +138,32 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   `hattele build app.ht --target web -o app.html` (self-contained file) or
   `-o dist` (`dist/index.html` + `dist/app.mjs`), or serve it through
   `static_response("dist", req.path)`.
+- Reactive UI framework in Hattele (web/JS backend runtime; VM/AOT trap with
+  guidance; Bun required for `dev` and `--ssr`): signals `signal(init)` /
+  `state(init) -> Signal<T>` (`.get/.peek/.set/.update`), `computed(|| ...) -> Signal<T>`,
+  `effect(|| ...) -> Effect` (`.stop`), `use_effect(|| ...)`, `batch(|| ...)`,
+  `untracked(|| ...)`; views/components (plain functions returning View)
+  `el(tag, attrs, Vec<View>)`, `text(s)`, `fragment(Vec<View>)`,
+  `when(cond, || view)`, `on(view, event, |e| ...)`, `each(items, |x| view)`,
+  `each_keyed(items, |x| key, |x| view)` (keyed DOM reconciliation); two-way
+  forms `field(Signal<str>, attrs)`, `number_field(Signal<i64>, attrs)`,
+  `checkbox(Signal<bool>, attrs)`,`select_field(Signal<str>, Vec<str>, attrs)`,
+  event helpers `ev_value(e)`, `ev_checked(e)`, `ev_key(e)`, `ev_target(e)`,
+  `ev_prevent(e)`; routing `route(pattern, |params| view)`, `router(Vec<Route>)`
+  (`:param` segments plus query values in `Map<str, str>`), `link(to, attrs, children)`,
+  `navigate(to)`, `route_path()`, `router_mode(mode)` (`auto` default: history on
+  HTTP, hash on `file://`); CSS `style(css)` and `scoped(scope, css, children)`
+  (rewrites selectors under `.ht-<scope>`, `:self` for the wrapper); async data
+  `query_fetch(method, url, body) -> Query<str>`,
+  `query_json(url) -> Query<Json>` (`.state()` = `"loading"|"ok"|"error"`,
+  `.data()`, `.error()`, `.reload()`); SSR `render_to_string(|| app)`,
+  `mount(selector, || app)`, `hydrate(selector, || app)` (hydrates SSR markup
+  and captures `globalThis.__hatteleSsrMarkup` when no DOM exists).
+  `hattele build app.ht --target web --ssr -o dist` emits `app.mjs`,
+  `index.html`, `server.mjs` (serve with `bun dist/server.mjs --port 3000`);
+  `hattele dev app.ht [--port 3000] [--host 127.0.0.1] [--no-ssr]` runs SSR +
+  hydration + live-reload dev server (SSE at `/__hattele/reload`). See
+  `examples/ui_framework.ht` and `docs/FRONTEND.md`.
 - Math stdlib (all backends, exact integers): `gcd(a, b)`, `lcm(a, b)`,
   `is_prime(n) -> bool`, `prime_factors(n) -> Vec<i64>`, `binom(n, k)`,
   `mod_pow(base, exp, modulus)`. Integer methods also include `gcd`/`lcm`.

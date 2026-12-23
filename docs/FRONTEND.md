@@ -53,6 +53,85 @@ backends. The produced UI app combines directly with the backend in this guide:
 serve `frontend/dist` from `spa_backend.ht` (below) or render pages server-side
 with `html_response(page(n))`.
 
+## Reactive UI framework (built into Hattele)
+
+The framework lives inside the language runtime: no npm packages and no React/
+Angular needed. The whole demo is `examples/ui_framework.ht`:
+
+```sh
+hattele dev examples/ui_framework.ht                  # SSR + hydration + live reload on :3000
+hattele build examples/ui_framework.ht --target web -o ui_framework.html  # single file
+hattele build examples/ui_framework.ht --target web --ssr -o dist         # app.mjs + index.html + server.mjs
+bun dist/server.mjs --port 3000                      # production SSR + static assets
+```
+
+A tiny counter component:
+
+```hattele
+fn counter(count: Signal<i64>) -> View {
+    let doubled = computed(|| count.get() * 2);
+    el("div", Map::new(), vec![
+        el("span", Map::new(), vec![text(str(count.get()))]),
+        el("span", Map::new(), vec![text(str(doubled.get()))]),
+        on(el("button", Map::new(), vec![text("+1")]), "click", |e| count.update(|n| n + 1)),
+    ])
+}
+
+fn app() -> View {
+    let count = state(0);
+    el("main", Map::new(), vec![counter(count)])
+}
+
+fn main() { hydrate("#app", || app()); }
+```
+
+What is builtin:
+
+- **Signals & scheduling:** `signal(init)` / `state(init)` (`Signal<T>` with
+  `.get/.peek/.set/.update`), `computed(|| ...)`, `effect(|| ...)`,
+  `use_effect(|| ...)` (hook-scoped, auto-stopped), `batch(|| ...)`,
+  `untracked(|| ...)`. Updates are batched into microtasks; only the DOM nodes
+  whose text/attributes changed are patched.
+- **Components & views:** plain Hattele functions return `View`; `el(tag, attrs,
+  Vec<View>)`, `text(s)`, `fragment(...)`, `when(cond, || view)`,
+  `on(view, event, |e| ...)`, `each(items, |x| view)`, and
+  `each_keyed(items, |x| key, |x| view)`. Keyed lists reconcile by key: reorder,
+  insert and remove reuse the existing DOM nodes (verified by marker identity in
+  the test suite).
+- **Forms:** `field(sigStr, attrs)`, `number_field(sigI64, attrs)`,
+  `checkbox(sigBool, attrs)`, `select_field(sigStr, options, attrs)` bind two-way
+  to signals; `ev_value(e)`, `ev_checked(e)`, `ev_key(e)`, `ev_target(e)`,
+  `ev_prevent(e)` read/mutate events. Hook values can be kept in `state(...)`
+  before the router so they survive route changes.
+- **Routing:** `route("/users/:id", |params| view)` (params include `:param`
+  segments and query values in `Map<str, str>`), `router(vec![...])` (use
+  `"*"` as a catch-all), `link(to, attrs, children)`, `navigate(to)`,
+  `route_path()`, `router_mode("auto"|"history"|"hash")`. Auto mode uses history
+  pushState on HTTP and hashes on `file://`.
+- **Scoped CSS:** `style(css)` and `scoped(scope, css, children)`; selectors are
+  rewritten under `.ht-<scope>` (`:self` targets the wrapper), so component
+  styles cannot leak.
+- **Async data:** `query_json(url)` / `query_fetch(method, url, body)` return
+  `Query<T>` with `.state()` (`"loading"`, `"ok"`, `"error"`), `.data()`,
+  `.error()`, `.reload()`. On the server they start in `loading` and skip
+  network I/O; the browser hydrates, fetches, and re-renders.
+- **SSR + hydration:** `render_to_string(|| app)` renders markup on any backend
+  (including the JS/SSR server); `hydrate("#app", || app)` reuses matching SSR
+  DOM on the client, and `mount("#app", || app)` does a fresh client render.
+  `hattele build --target web --ssr -o dist` writes `app.mjs`, `index.html` and
+  `server.mjs`; the Bun server serves `/app.mjs`, sibling static assets (e.g.
+  `ui_data.json`) and SSR HTML for every route.
+- **Live reload:** `hattele dev app.ht` compiles and imports the app, serves SSR
+  HTML for every route, watches the source, rebuilds on change and notifies
+  browsers over SSE (`/__hattele/reload`, `event: reload`) so the page reloads.
+  `--no-ssr` serves a client-only shell; `--port`/`--host` control binding.
+
+`Signal`, `Query`, `Effect`, `View` and `Route` are Copy types in the checker, so
+passing them to component functions does not move them. The runtime is emitted
+only for the JS/web backend; on the VM and Rust AOT these builtins trap with a
+message pointing to `--target web` / `hattele dev`. SSR build and `dev` need Bun.
+See `test/framework.test.ts` for the real-browser checks.
+
 ## Hattele as backend for React / Angular / Vue SPAs
 
 Prefer a JS framework? One Hattele binary still serves **both** your API and the

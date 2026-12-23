@@ -448,6 +448,8 @@ export class Checker {
     const t = ty.trim();
     if (t.startsWith("&mut")) return false;
     if (t.startsWith("&")) return true;
+    const bt0 = baseType(t);
+    if (bt0 === "Signal" || bt0 === "Query" || bt0 === "Effect" || bt0 === "View" || bt0 === "Route") return true;
     const f = family(t);
     if (f === "int" || f === "float" || f === "bool" || f === "char" || f === "unit") return true;
     if (t === "range") return true;
@@ -1180,6 +1182,156 @@ export class Checker {
       for (let i = 3; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
       return "()";
     }
+    // ---- Hattele reactive UI framework builtins ----
+    if (name === "signal" || name === "state") {
+      const t = e.args[0] ? this.infer(e.args[0], "unknown", scopes, ctx) : "unknown";
+      return `Signal<${t}>`;
+    }
+    if (name === "computed") {
+      const t = e.args[0] ? this.inferLambdaWith(e.args[0], [], scopes, ctx) : "unknown";
+      return `Signal<${t}>`;
+    }
+    if (name === "effect") {
+      if (e.args[0]) this.inferLambdaWith(e.args[0], [], scopes, ctx);
+      return "Effect";
+    }
+    if (name === "use_effect") {
+      if (e.args[0]) this.inferLambdaWith(e.args[0], [], scopes, ctx);
+      return "()";
+    }
+    if (name === "batch") {
+      if (e.args[0]) this.inferLambdaWith(e.args[0], [], scopes, ctx);
+      return "()";
+    }
+    if (name === "untracked") {
+      return e.args[0] ? this.inferLambdaWith(e.args[0], [], scopes, ctx) : "unknown";
+    }
+    if (name === "el") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "Map<str, str>", scopes, ctx);
+      if (e.args[2]) this.infer(e.args[2], "Vec<View>", scopes, ctx);
+      return "View";
+    }
+    if (name === "text") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      return "View";
+    }
+    if (name === "fragment") {
+      if (e.args[0]) this.infer(e.args[0], "Vec<View>", scopes, ctx);
+      return "View";
+    }
+    if (name === "when") {
+      if (e.args[0]) this.infer(e.args[0], "bool", scopes, ctx);
+      if (e.args[1]) this.inferLambdaWith(e.args[1], [], scopes, ctx);
+      return "View";
+    }
+    if (name === "on") {
+      if (e.args[0]) this.infer(e.args[0], "View", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "str", scopes, ctx);
+      if (e.args[2]) this.inferLambdaWith(e.args[2], ["Event"], scopes, ctx);
+      for (let i = 3; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
+      return "View";
+    }
+    if (name === "each" || name === "each_keyed") {
+      const at = e.args[0] ? this.infer(e.args[0], "Vec<unknown>", scopes, ctx) : "unknown";
+      const elem = baseType(at) === "Vec" ? (typeArgsOf(at)[0] ?? "unknown") : "unknown";
+      if (name === "each") {
+        if (e.args[1]) this.inferLambdaWith(e.args[1], [elem], scopes, ctx);
+      } else {
+        if (e.args[1]) this.inferLambdaWith(e.args[1], [elem], scopes, ctx);
+        if (e.args[2]) this.inferLambdaWith(e.args[2], [elem], scopes, ctx);
+      }
+      return "View";
+    }
+    if (name === "field") {
+      if (e.args[0]) this.infer(e.args[0], "Signal<str>", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "Map<str, str>", scopes, ctx);
+      return "View";
+    }
+    if (name === "number_field") {
+      if (e.args[0]) this.infer(e.args[0], "Signal<i64>", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "Map<str, str>", scopes, ctx);
+      return "View";
+    }
+    if (name === "checkbox") {
+      if (e.args[0]) this.infer(e.args[0], "Signal<bool>", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "Map<str, str>", scopes, ctx);
+      return "View";
+    }
+    if (name === "select_field") {
+      if (e.args[0]) this.infer(e.args[0], "Signal<str>", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "Vec<str>", scopes, ctx);
+      if (e.args[2]) this.infer(e.args[2], "Map<str, str>", scopes, ctx);
+      return "View";
+    }
+    if (name === "ev_value" || name === "ev_key" || name === "ev_target") {
+      if (e.args[0]) this.infer(e.args[0], "Event", scopes, ctx);
+      return "str";
+    }
+    if (name === "ev_checked") {
+      if (e.args[0]) this.infer(e.args[0], "Event", scopes, ctx);
+      return "bool";
+    }
+    if (name === "ev_prevent") {
+      if (e.args[0]) this.infer(e.args[0], "Event", scopes, ctx);
+      return "()";
+    }
+    if (name === "style") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      return "View";
+    }
+    if (name === "scoped") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "str", scopes, ctx);
+      if (e.args[2]) this.infer(e.args[2], "Vec<View>", scopes, ctx);
+      return "View";
+    }
+    if (name === "route") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      if (e.args[1]) this.inferLambdaWith(e.args[1], ["Map<str, str>"], scopes, ctx);
+      return "Route";
+    }
+    if (name === "router") {
+      if (e.args[0]) this.infer(e.args[0], "Vec<Route>", scopes, ctx);
+      return "View";
+    }
+    if (name === "link") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "Map<str, str>", scopes, ctx);
+      if (e.args[2]) this.infer(e.args[2], "Vec<View>", scopes, ctx);
+      return "View";
+    }
+    if (name === "navigate") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      return "()";
+    }
+    if (name === "route_path") {
+      e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+      return "str";
+    }
+    if (name === "router_mode") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      return "()";
+    }
+    if (name === "query_fetch") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "str", scopes, ctx);
+      if (e.args[2]) this.infer(e.args[2], "str", scopes, ctx);
+      return "Query<str>";
+    }
+    if (name === "query_json") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      return "Query<Json>";
+    }
+    if (name === "mount" || name === "hydrate") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      if (e.args[1]) this.inferLambdaWith(e.args[1], [], scopes, ctx);
+      return "()";
+    }
+    if (name === "render_to_string") {
+      if (e.args[0]) this.inferLambdaWith(e.args[0], [], scopes, ctx);
+      return "str";
+    }
     if (builtinRet[name] !== undefined) {
       e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
       return builtinRet[name];
@@ -1249,6 +1401,37 @@ export class Checker {
 
   nativeMethodType(ot: string, name: string, args: any[], scopes: Map<string, VarInfo>[], ctx: any, e: any): string | null {
     const b = baseType(ot);
+    if (b === "Signal") {
+      const tv = typeArgsOf(ot)[0] ?? "unknown";
+      switch (name) {
+        case "get": case "peek":
+          args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+          return tv;
+        case "set":
+          args.forEach((a: any, i: number) => this.infer(a, i === 0 ? tv : "unknown", scopes, ctx));
+          return "()";
+        case "update":
+          if (args[0]) this.inferLambdaWith(args[0], [tv], scopes, ctx);
+          args.slice(1).forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+          return "()";
+        default: return null;
+      }
+    }
+    if (b === "Query") {
+      const tv = typeArgsOf(ot)[0] ?? "unknown";
+      args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+      switch (name) {
+        case "state": case "error": return "str";
+        case "data": return tv;
+        case "reload": return "()";
+        default: return null;
+      }
+    }
+    if (b === "Effect") {
+      args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
+      if (name === "stop") return "()";
+      return null;
+    }
     if (b === "HashSet") {
       const elem = typeArgsOf(ot)[0] ?? "unknown";
       const inferArgsS = () => args.map((a: any) => this.infer(a, elem, scopes, ctx));

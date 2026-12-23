@@ -3,7 +3,8 @@
 //   hattele run <file.ht> [--release] [--no-verify] [--strict] [-- args...]
 //   hattele check <files...> [--json] [--strict]
 //   hattele verify <file.ht> [--json]
-//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; wasm: WASI binary)
+//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--ssr] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; web --ssr: SSR server + client; wasm: WASI binary)
+//   hattele dev <file.ht> [--port 3000] [--host 127.0.0.1] [--no-ssr]   (SSR + hydration + live-reload dev server for Hattele UI apps)
 //   hattele fmt <file.ht | -> [--check]
 //   hattele repl
 //   hattele debug <file.ht>          interactive VM debugger (break/step/print)
@@ -28,8 +29,9 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
   return m.transpile;
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
-import { cpSync, existsSync, mkdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, extname } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, readSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve, extname, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
@@ -307,7 +309,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; ssr: boolean; noSsr: boolean }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -346,7 +348,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, ssr: false, noSsr: false };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -378,6 +380,10 @@ function parseFlags(argv: string[]): Flags {
     else if (a.startsWith("--cases=")) f.casesFile = a.slice("--cases=".length);
     else if (a === "--bench") f.harnessBench = true;
     else if (a === "--coverage") f.coverage = true;
+    else if (a === "--port") f.port = parseInt(argv[++i] ?? "", 10) || null;
+    else if (a === "--host") f.host = argv[++i] ?? null;
+    else if (a === "--ssr") f.ssr = true;
+    else if (a === "--no-ssr") f.noSsr = true;
     else if (a === "--triple") f.triple = argv[++i] ?? null;
     else if (a.startsWith("--triple=")) f.triple = a.slice("--triple=".length);
     else if (a === "--runs") f.fuzzRuns = parseInt(argv[++i] ?? "", 10) || null;
@@ -585,6 +591,203 @@ async function buildAotBinary(rsSource: string, out: string, hash: string, tripl
   return r.status ?? 1;
 }
 
+function htmlEscCli(s: string): string {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function webContentType(path: string): string {
+  const ext = extname(path).toLowerCase();
+  const types: Record<string, string> = {
+    ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".json": "application/json",
+    ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+    ".webp": "image/webp", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8", ".woff2": "font/woff2",
+  };
+  return types[ext] ?? "application/octet-stream";
+}
+function webHtmlShell(title: string, ssrHtml: string, scripts: string): string {
+  return `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${htmlEscCli(title)}</title>\n</head>\n<body>\n<div id="app">${ssrHtml}</div>\n${scripts}\n</body>\n</html>\n`;
+}
+function makeSsrServerSource(title: string): string {
+  const head = `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${htmlEscCli(title)}</title>\n</head>\n<body>\n<div id="app">`;
+  const tail = `</div>\n<script type="module" src="/app.mjs"></script>\n</body>\n</html>\n`;
+  return [
+    "// Generated by hattele build --target web --ssr: Bun SSR server for this Hattele app.",
+    'import { existsSync, readFileSync, statSync } from "node:fs";',
+    'import { dirname, extname, join, resolve, sep } from "node:path";',
+    'import { fileURLToPath, pathToFileURL } from "node:url";',
+    "const here = dirname(fileURLToPath(import.meta.url));",
+    "const args = process.argv.slice(2);",
+    'function flag(name, def) { const i = args.indexOf(name); return i >= 0 && args[i + 1] ? args[i + 1] : def; }',
+    'const port = Number(flag("--port", process.env.PORT || "3000"));',
+    'const host = flag("--host", "127.0.0.1");',
+    'const HEAD = ' + JSON.stringify(head) + ';',
+    'const TAIL = ' + JSON.stringify(tail) + ';',
+    'const TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8", ".woff2": "font/woff2" };',
+    'await import(pathToFileURL(join(here, "app.mjs")).href + "?v=" + Date.now());',
+    "const server = Bun.serve({",
+    "  hostname: host, port,",
+    "  async fetch(req) {",
+    "    const url = new URL(req.url);",
+    "    const pathname = url.pathname;",
+    '    if (pathname === "/app.mjs") {',
+    '      return new Response(readFileSync(join(here, "app.mjs"), "utf8"), { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" } });',
+    "    }",
+    '    if (pathname !== "/" && pathname !== "/index.html") {',
+    '      if (pathname === "/favicon.ico") return new Response(null, { status: 204 });',
+    "      let rel = pathname;",
+    "      try { rel = decodeURIComponent(rel); } catch (e) {}",
+    '      rel = rel.split("/").filter(function (s) { return s.length > 0; }).join("/");',
+    "      const base = resolve(here);",
+    "      const cand = resolve(here, rel);",
+    "      const inside = cand === base || cand.startsWith(base + sep);",
+    '      const blocked = cand.endsWith("server.mjs") || cand.endsWith("index.html") || cand.endsWith(".ht");',
+    "      if (inside && !blocked && existsSync(cand)) {",
+    "        try {",
+    "          if (statSync(cand).isFile()) return new Response(readFileSync(cand), { headers: { \"content-type\": TYPES[extname(cand).toLowerCase()] || \"application/octet-stream\" } });",
+    "        } catch (e) {}",
+    "      }",
+    "    }",
+    '    let ssr = "";',
+    "    try {",
+    '      if (typeof globalThis.__hatteleSsrRender === "function") ssr = globalThis.__hatteleSsrRender(pathname + url.search);',
+    '    } catch (e) { console.error("SSR error:", e); }',
+    '    return new Response(HEAD + ssr + TAIL, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });',
+    "  },",
+    "});",
+    'console.log("hattele ssr server listening on http://" + host + ":" + server.port);',
+    "",
+  ].join("\n");
+}
+async function cmdDev(flags: Flags, files: string[]): Promise<number> {
+  const file = files[0];
+  if (!file) { process.stderr.write("hattele dev: missing file\n"); return 2; }
+  const BunGlobal = (globalThis as any).Bun;
+  if (!BunGlobal || typeof BunGlobal.serve !== "function") {
+    process.stderr.write("hattele dev needs the Bun runtime (run with: bun run src/cli.ts dev <file.ht>)\n");
+    return 1;
+  }
+  const target = resolve(file);
+  if (!existsSync(target)) { process.stderr.write(`hattele dev: file not found: ${file}\n`); return 1; }
+  const appDir = dirname(target);
+  const title = basename(file).replace(/\.ht$/, "");
+  const buildDir = join(process.cwd(), ".hattele-build");
+  mkdirSync(buildDir, { recursive: true });
+  const port = flags.port ?? 3000;
+  const host = flags.host ?? "127.0.0.1";
+  const useSSR = !flags.noSsr;
+  let version = 0;
+  let modulePath = "";
+  const clients = new Set<any>();
+  const encoder = new TextEncoder();
+  const sendEvent = (event: string, data: string) => {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(String(data))}\n\n`;
+    for (const c of Array.from(clients)) {
+      try { c.enqueue(encoder.encode(payload)); } catch { clients.delete(c); }
+    }
+  };
+  const compileAndLoad = async (isReload: boolean): Promise<boolean> => {
+    let res: CompileResult;
+    try { res = compileFiles([target], { release: flags.release }); }
+    catch (e: any) {
+      const msg = String(e?.message ?? e);
+      process.stderr.write(`[hattele dev] compile error: ${msg}\n`);
+      if (isReload) sendEvent("compile-error", msg);
+      return false;
+    }
+    if (!res.ok || !res.program || !res.checker) {
+      const msg = [...res.diagnostics.map((d) => `${d.line}:${d.col}: ${d.msg}`), ...res.compilerErrors.map((e) => `${e.line}:${e.col}: ${e.msg}`)].join("\n") || "compile failed";
+      if (isReload) { process.stderr.write(`[hattele dev] compile error:\n${msg}\n`); sendEvent("compile-error", msg); }
+      else printDiagnostics(res, file);
+      return false;
+    }
+    const transpile = await loadTranspile();
+    const js = transpile(res.program, res.checker, { sourceName: basename(file) });
+    version++;
+    modulePath = join(buildDir, `dev-${process.pid}-${version}.mjs`);
+    writeFileSync(modulePath, js);
+    try {
+      try { delete (globalThis as any).__hatteleSSRRoot; } catch { /* ignore */ }
+      await import(pathToFileURL(modulePath).href + `?v=${version}`);
+    } catch (e: any) {
+      const msg = "app init error: " + String(e?.stack ?? e?.message ?? e);
+      process.stderr.write(`[hattele dev] ${msg}\n`);
+      if (isReload) sendEvent("compile-error", msg);
+      return false;
+    }
+    if (isReload) {
+      process.stderr.write(`[hattele dev] rebuilt (${res.hash}); reloading clients\n`);
+      sendEvent("reload", String(version));
+    }
+    return true;
+  };
+  const ok = await compileAndLoad(false);
+  if (!ok) return 1;
+  const reloadScript = "<script>(function(){try{var es=new EventSource(\"/__hattele/reload\");es.addEventListener(\"reload\",function(){location.reload();});es.addEventListener(\"compile-error\",function(ev){try{var d=JSON.parse(ev.data);var p=document.getElementById(\"ht-dev-error\");if(!p){p=document.createElement(\"pre\");p.id=\"ht-dev-error\";p.style.cssText=\"position:fixed;left:0;right:0;bottom:0;margin:0;padding:12px;background:#220d0d;color:#ffb4b4;font:12px monospace;z-index:99999;white-space:pre-wrap;\";document.body.appendChild(p);}p.textContent=d;}catch(e){}});}catch(e){}})();</script>";
+  const server = BunGlobal.serve({
+    hostname: host, port,
+    async fetch(req: any) {
+      const url = new URL(req.url);
+      const pathname = url.pathname;
+      if (pathname === "/__hattele/reload") {
+        let ctrl: any = null;
+        const stream = new ReadableStream({
+          start(controller: any) {
+            ctrl = controller;
+            clients.add(controller);
+            try { controller.enqueue(encoder.encode(": connected\n\n")); } catch { /* ignore */ }
+          },
+          cancel() { if (ctrl) clients.delete(ctrl); },
+        });
+        try { req.signal?.addEventListener?.("abort", () => { if (ctrl) clients.delete(ctrl); }); } catch { /* ignore */ }
+        return new Response(stream as any, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "connection": "keep-alive" } });
+      }
+      if (pathname === "/__hattele/app.mjs") {
+        const js = existsSync(modulePath) ? readFileSync(modulePath, "utf8") : "";
+        return new Response(js, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" } });
+      }
+      if (pathname !== "/" && pathname !== "/index.html") {
+        if (pathname === "/favicon.ico") return new Response(null, { status: 204 });
+        let rel = pathname;
+        try { rel = decodeURIComponent(rel); } catch { /* ignore */ }
+        rel = rel.split("/").filter((x) => x.length > 0).join("/");
+        const base = resolve(appDir);
+        const cand = resolve(appDir, rel);
+        const inside = cand === base || cand.startsWith(base + sep);
+        if (inside && existsSync(cand)) {
+          try {
+            if (statSync(cand).isFile() && extname(cand).toLowerCase() !== ".ht") {
+              return new Response(readFileSync(cand), { headers: { "content-type": webContentType(cand), "cache-control": "no-store" } });
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      let ssr = "";
+      if (useSSR) {
+        try {
+          const fn = (globalThis as any).__hatteleSsrRender;
+          if (typeof fn === "function") ssr = fn(pathname + url.search);
+        } catch (e: any) {
+          ssr = `<pre class="ht-error" style="color:#b00020;white-space:pre-wrap">SSR error: ${htmlEscCli(String(e?.stack ?? e?.message ?? e))}</pre>`;
+          process.stderr.write(`[hattele dev] SSR error: ${String(e?.stack ?? e?.message ?? e)}\n`);
+        }
+      }
+      const scripts = `<script type="module" src="/__hattele/app.mjs"></script>\n${reloadScript}`;
+      return new Response(webHtmlShell(title, ssr, scripts), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    },
+  });
+  console.log(`hattele dev: http://${host}:${server.port} (SSR ${useSSR ? "on" : "off"}, live reload on; watching ${file})`);
+  let timer: any = null;
+  try {
+    watch(target, () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { void compileAndLoad(true); }, 120);
+    });
+  } catch (e: any) {
+    process.stderr.write(`[hattele dev] warning: file watch failed (${e?.message ?? e}); reload manually\n`);
+  }
+  return await new Promise<number>(() => { /* runs until killed */ });
+}
+
 async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   const file = files[0];
   if (!file) { process.stderr.write("hattele build: missing file\n"); return 2; }
@@ -598,8 +801,20 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
     const transpile = await loadTranspile();
     const js = transpile(res.program, res.checker!, { sourceName: basename(file) });
     const title = basename(file).replace(/\.ht$/, "");
-    const htmlShell = (scriptTag: string) => `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${title}</title>\n</head>\n<body>\n<div id="app"></div>\n${scriptTag}\n</body>\n</html>\n`;
-    const out = flags.out ?? file.replace(/\.ht$/, ".html");
+    const htmlShell = (scriptTag: string) => webHtmlShell(title, "", scriptTag);
+    const out = flags.out ?? (flags.ssr ? file.replace(/\.ht$/, "") : file.replace(/\.ht$/, ".html"));
+    if (flags.ssr) {
+      if (/\.html?$/i.test(out)) {
+        process.stderr.write("hattele build: --target web --ssr needs an output directory (for example -o dist)\n");
+        return 1;
+      }
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "app.mjs"), js);
+      writeFileSync(join(out, "index.html"), htmlShell('<script src="./app.mjs" type="module"></script>'));
+      writeFileSync(join(out, "server.mjs"), makeSsrServerSource(title));
+      console.log(`built ${out}/app.mjs + index.html + server.mjs (SSR web app, ${res.hash})`);
+      return 0;
+    }
     if (/\.html?$/i.test(out)) {
       const inlineScript = "<script type=\"module\">\n" + js.replace(/<\/script/gi, "<\\/script") + "\n</script>";
       writeFileSync(out, htmlShell(inlineScript));
@@ -2320,7 +2535,8 @@ function cmdSchema(): number {
       { name: "fuzz", synopsis: "hattele fuzz <file> [--runs N] [--seed N] [--json]" },
       { name: "fmt", synopsis: "hattele fmt <file.ht|-> [--check]" },
       { name: "fix", synopsis: "hattele fix <file.ht>  (auto-fix unused variables + missing effects, then format)" },
-      { name: "build", synopsis: "hattele build <file.ht> [-o out] [--exe] [--aot] [--target js|rust|browser|web|wasm] [--library] [--triple <rustc-target>]" },
+      { name: "build", synopsis: "hattele build <file.ht> [-o out] [--exe] [--aot] [--target js|rust|browser|web|wasm] [--ssr] [--library] [--triple <rustc-target>]" },
+      { name: "dev", synopsis: "hattele dev <file.ht> [--port 3000] [--host 127.0.0.1] [--no-ssr]  (SSR + hydration + live reload)" },
       { name: "package", synopsis: "hattele package <file> [--platform docker|compose|systemd|windows|aws|ecs|fly|render|nginx|shared|static|kubernetes|all] [--aot] [-o dir]" },
       { name: "deploy", synopsis: "hattele deploy <file> [--platform docker|fly] [--image name:tag]" },
       { name: "service", synopsis: "hattele service install <app.exe> [name] | uninstall [app.exe] [name]  (Windows)" },
@@ -2337,7 +2553,7 @@ function cmdSchema(): number {
       { name: "disasm", synopsis: "hattele disasm <file.ht>" },
     ],
     builtins: [...NATIVES],
-    stdlibFunctions: ["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "set_env", "time_ms", "sleep_ms", "sleep_async", "now_iso", "random_i64", "read_file", "write_file", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "password_verify", "secure_compare", "crypto_random_hex", "keygen_hex", "aes_gcm_encrypt", "aes_gcm_decrypt", "pq_keygen", "pq_public", "pq_sign", "pq_verify", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "http_get", "http_post", "http_get_async", "http_post_async", "json_parse", "json_stringify", "serve", "serve_ws", "ws_connect", "ws_send", "ws_recv_async", "ws_close", "join_all", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "vec_with_capacity", "map_with_capacity", "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free", "pool_new", "pool_get", "pool_put", "pool_size", "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get", "csv_parse", "csv_build", "read_bytes", "write_bytes", "append_file", "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims", "parse_cookies", "make_cookie", "log_debug", "log_info", "log_warn", "log_error", "has_flag", "flag_value", "positionals", "money_parse", "money_format", "date_parse_ms", "date_format_ms", "map_get_or", "uuid_v4", "redirect", "ui_text", "ui_attr", "ui_el", "ui_doc", "ui_fragment", "ui_classes", "dom_mount", "dom_set", "dom_text", "dom_value", "dom_attr", "dom_on", "dom_remove", "dom_append", "web_fetch"],
+    stdlibFunctions: ["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "set_env", "time_ms", "sleep_ms", "sleep_async", "now_iso", "random_i64", "read_file", "write_file", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "password_verify", "secure_compare", "crypto_random_hex", "keygen_hex", "aes_gcm_encrypt", "aes_gcm_decrypt", "pq_keygen", "pq_public", "pq_sign", "pq_verify", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "http_get", "http_post", "http_get_async", "http_post_async", "json_parse", "json_stringify", "serve", "serve_ws", "ws_connect", "ws_send", "ws_recv_async", "ws_close", "join_all", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "vec_with_capacity", "map_with_capacity", "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free", "pool_new", "pool_get", "pool_put", "pool_size", "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get", "csv_parse", "csv_build", "read_bytes", "write_bytes", "append_file", "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims", "parse_cookies", "make_cookie", "log_debug", "log_info", "log_warn", "log_error", "has_flag", "flag_value", "positionals", "money_parse", "money_format", "date_parse_ms", "date_format_ms", "map_get_or", "uuid_v4", "redirect", "ui_text", "ui_attr", "ui_el", "ui_doc", "ui_fragment", "ui_classes", "dom_mount", "dom_set", "dom_text", "dom_value", "dom_attr", "dom_on", "dom_remove", "dom_append", "web_fetch", "signal", "state", "computed", "effect", "use_effect", "batch", "untracked", "el", "text", "fragment", "when", "on", "each", "each_keyed", "field", "number_field", "checkbox", "select_field", "ev_value", "ev_checked", "ev_key", "ev_target", "ev_prevent", "style", "scoped", "route", "router", "link", "navigate", "route_path", "router_mode", "query_fetch", "query_json", "mount", "hydrate", "render_to_string"],
     types: ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64", "bool", "char", "str", "Vec<T>", "Option<T>", "Result<T, E>", "Map<K, V>", "Json (Null|Bool|Num|Str|Arr|Obj)", "Future<T>", "Db (opaque)", "Ws (opaque)", "Response", "Arena (bulk allocator)", "Pool (buffer pool)", "HashSet<T>", "[T; N]", "[T]", "(A, B)", "&T", "&mut T"],
     smartMemory: {
       capacityHints: ["Vec::with_capacity(n)", "Map::with_capacity(n)", "vec_with_capacity(n)", "map_with_capacity(n)", "v.reserve(n)", "v.capacity()", "v.shrink_to_fit()", "v.clear()"],
@@ -2446,7 +2662,7 @@ function cmdClean(): number {
   return 0;
 }
 
-const HATTELE_COMMANDS = ["run", "check", "verify", "build", "fmt", "test", "fuzz", "doc", "new", "add", "remove", "bench", "disasm", "repl", "debug", "serve", "mcp", "lsp", "schema", "fix", "mem", "harness", "profile", "completions", "clean", "package", "deploy", "service"];
+const HATTELE_COMMANDS = ["run", "check", "verify", "build", "fmt", "test", "fuzz", "doc", "new", "add", "remove", "bench", "disasm", "repl", "debug", "serve", "mcp", "lsp", "schema", "fix", "mem", "harness", "profile", "completions", "clean", "package", "deploy", "service", "dev"];
 function completionScript(shell: string): string | null {
   const cmds = HATTELE_COMMANDS.join(" ");
   switch (shell) {
@@ -2673,7 +2889,8 @@ Usage:
   hattele run <file.ht> [--release] [--strict] [--no-verify] [--native] [--input file] [-- args...]   (--native: JIT backend)
   hattele check <files...> [--json] [--strict]
   hattele verify <file.ht> [--json]
-  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; wasm: WASI binary)
+  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--ssr] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; web --ssr: SSR server + client; wasm: WASI binary)
+  hattele dev <file.ht> [--port 3000] [--host 127.0.0.1] [--no-ssr]   (SSR + hydration + live-reload dev server for Hattele UI apps)
   hattele fmt <file.ht | -> [--check]
   hattele repl
   hattele debug <file.ht>  interactive VM debugger (break/step/print)
@@ -2713,6 +2930,7 @@ export async function main(argv: string[]): Promise<number> {
     case "verify": return cmdVerify(flags, flags.files);
     case "fmt": return cmdFmt(flags, flags.files);
     case "build": return cmdBuild(flags, flags.files);
+    case "dev": return cmdDev(flags, flags.files);
     case "disasm": return cmdDisasm(flags, flags.files);
     case "repl": return cmdRepl();
     case "debug": return cmdDebug(flags, flags.files);

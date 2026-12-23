@@ -16,7 +16,7 @@ bun run src/cli.ts run --native examples/fib.ht # JIT backend (must agree on out
 bun run src/cli.ts check <files...> [--json] [--strict]
 bun run src/cli.ts verify <file.ht> [--json]
 bun run src/cli.ts fmt <file.ht>                # canonical formatting (idempotent)
-bun test                                        # full suite (79 tests)
+bun test                                        # full suite
 bun run benchmarks/bench.ts                     # measured performance table
 bun run src/cli.ts test <files...>              # #[test] runner (--native, --json)
 bun run src/cli.ts doc <file> -o out.html       # API documentation
@@ -30,7 +30,9 @@ bun run src/cli.ts run <file> --sandbox --timeout-ms 5000 --max-memory 64MB
 bun run src/cli.ts schema                       # machine-readable language schema (JSON)
 bun run src/cli.ts fix <file>                   # auto-fix unused vars + missing effects
 bun run src/cli.ts build <file> --target browser -o lib.mjs  # browser/frontend library module
-bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html  # full browser UI app written in Hattele (index.html+app.mjs with -o dir)
+bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html  # low-level browser UI app written in Hattele (index.html+app.mjs with -o dir)
+bun run src/cli.ts dev examples/ui_framework.ht --port 3000  # SSR + hydration + live-reload dev server for reactive UI apps
+bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # SSR bundle: app.mjs + index.html + server.mjs (run: bun dist/server.mjs --port 3000)
 bun run src/cli.ts mem <file> [--json]                # smart memory allocation report (arena/pool/capacity tips)
 bun run src/cli.ts run <file> --mem-stats             # VM allocator stats to stderr
 bun run src/cli.ts harness <file> --cases cases.json --native --bench --json  # THE Harness: compile+verify+mem+sandboxed cases+parity, one verdict (also daemon method `harness`, MCP tool `hattele_harness`)
@@ -96,9 +98,16 @@ Agent programmatic access (prefer these over scraping stderr):
   `serve(port, handler)` HTTP server + `respond/html_response/json_response/
   file_response/with_header/with_cors/static_response` (native backend for
   serve/DB; helpers also VM; SPA hosting per docs/FRONTEND.md), frontend UI
-  builtins `ui_text/ui_attr/ui_el/ui_fragment/ui_classes/ui_doc` (all backends)
-  and browser-only `dom_mount/dom_set/dom_text/dom_value/dom_attr/dom_on/
-  dom_remove/dom_append/web_fetch` (built with `--target web`), math builtins
+  builtins `ui_text/ui_attr/ui_el/ui_fragment/ui_classes/ui_doc` (all backends),
+  reactive UI framework (web/JS backend only; trap with guidance on VM/AOT):
+  signals `signal/state/computed/effect/use_effect/batch/untracked`, views
+  `el/text/fragment/when/on/each/each_keyed`, forms `field/number_field/
+  checkbox/select_field/ev_*`, routing `route/router/link/navigate/route_path/
+  router_mode`, CSS `style/scoped`, async `query_fetch/query_json`, SSR
+  `mount/hydrate/render_to_string`; plus browser-only `dom_mount/dom_set/
+  dom_text/dom_value/dom_attr/dom_on/dom_remove/dom_append/web_fetch` (built with
+  `--target web` or `--ssr` for Bun server rendering; `hattele dev` adds live
+  reload), math builtins
   `gcd/lcm/is_prime/prime_factors/binom/mod_pow`, synchronous
   SQLite `db_open/db_exec/db_run/db_query/db_query_p/db_close` (native only). Macros:
   `println! print! eprintln! format! assert! assert_eq! assert_ne!
@@ -117,7 +126,7 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/transpiler.ts` | AST → JS (native/JIT backend, `--exe`) |
 | `src/formatter.ts` | idempotent AST printer |
 | `src/cli.ts` | CLI + `serve` daemon + `mcp` server + REPL |
-| `examples/*.ht` | 11 runnable examples (keep VM/native parity) |
+| `examples/*.ht` | runnable examples (keep VM/native parity for non-UI examples; ui_framework/ui_app need `--target web`) |
 | `test/*.test.ts` | suites incl. native parity + MCP protocol |
 | `docs/SPEC.md`, `docs/AGENT.md` | language spec, daemon protocol |
 | `llms.txt` | llms.txt index for LLM consumption |

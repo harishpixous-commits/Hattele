@@ -1551,6 +1551,893 @@ async function __webFetch(method, url, body) {
     return __variant("Ok", await r.text());
   } catch (e) { return __variant("Err", String((e && e.message) || e)); }
 }
+// ---- Hattele reactive UI framework runtime (signals, VDOM, router, forms, SSR) ----
+class __HtSignal {
+  constructor(v) { this.v = v; this.subs = new Set(); this.$ht = "signal"; }
+  get() { __htTrack(this); return this.v; }
+  peek() { return this.v; }
+  set(nv) {
+    if (Object.is(nv, this.v) && (nv === null || typeof nv !== "object")) return null;
+    this.v = nv;
+    __htPropagate(this);
+    return null;
+  }
+  update(fn) { return this.set(fn(this.v)); }
+}
+class __HtComputed {
+  constructor(fn) { this.fn = fn; this.$ht = "signal"; this.deps = new Set(); this.subs = new Set(); this.dirty = true; this.value = undefined; }
+  get() { __htTrack(this); this.ensure(); return this.value; }
+  peek() { this.ensure(); return this.value; }
+  set() { throw new Error("computed signal is read-only; use .get()"); }
+  update() { throw new Error("computed signal is read-only; use .get()"); }
+  ensure() {
+    if (!this.dirty) return;
+    for (var s of this.deps) s.subs.delete(this);
+    this.deps.clear();
+    var prev = __uiCtx;
+    __uiCtx = this;
+    try { this.value = this.fn(); } finally { __uiCtx = prev; }
+    this.dirty = false;
+  }
+  invalidate() {
+    if (this.dirty) return;
+    this.dirty = true;
+    __htPropagate(this);
+  }
+}
+class __HtEffect {
+  constructor(fn, root, defer) {
+    this.fn = fn; this.$ht = "effect"; this.deps = new Set(); this.root = !!root;
+    this.pending = false; this.stopped = false;
+    if (root) return;
+    if (!defer) this.run();
+  }
+  detach() {
+    for (var s of this.deps) s.subs.delete(this);
+    this.deps.clear();
+  }
+  invalidate() {
+    if (this.stopped) return;
+    if (this.root) { __ui.rootDirty = true; __htScheduleFlush(); return; }
+    if (!this.pending) { this.pending = true; __ui.pendingEffects.add(this); __htScheduleFlush(); }
+  }
+  run() {
+    if (this.stopped) return undefined;
+    this.detach();
+    var prev = __uiCtx;
+    __uiCtx = this;
+    try { return this.fn(); } finally { __uiCtx = prev; }
+  }
+  stop() { this.stopped = true; this.detach(); __ui.pendingEffects.delete(this); return null; }
+}
+const __ui = {
+  app: null, rootDirty: false, pendingEffects: new Set(), scheduled: false, batch: 0,
+  ssr: false, ssrPath: null, hookCtx: null, scheduledCount: 0,
+};
+let __uiCtx = null;
+let __uiHookCtx = null;
+let __uiListSeq = 0;
+function __htTrack(src) {
+  if (!__uiCtx) return;
+  __uiCtx.deps.add(src);
+  src.subs.add(__uiCtx);
+}
+function __htPropagate(src) {
+  var subs = Array.from(src.subs);
+  for (var s of subs) { if (s && typeof s.invalidate === "function") s.invalidate(); }
+}
+function __htScheduleFlush() {
+  if (__ui.scheduled || __ui.batch > 0 || __ui.ssr) return;
+  __ui.scheduled = true;
+  Promise.resolve().then(function () { __htFlush(); });
+}
+function __htFlush() {
+  __ui.scheduled = false;
+  if (__ui.ssr) return;
+  var guard = 0;
+  while (guard++ < 100) {
+    var did = false;
+    if (__ui.rootDirty && __ui.app) {
+      __ui.rootDirty = false;
+      try { __htRenderRoot(); } catch (e) { console.error("Hattele UI render error:", e); }
+      did = true;
+    }
+    if (__ui.pendingEffects.size) {
+      var list = Array.from(__ui.pendingEffects);
+      __ui.pendingEffects.clear();
+      for (var e of list) {
+        if (!e.stopped) {
+          e.pending = false;
+          try { e.run(); } catch (err) { console.error("Hattele UI effect error:", err); }
+        }
+      }
+      did = true;
+    }
+    if (!did) break;
+    if (!__ui.rootDirty && __ui.pendingEffects.size === 0) break;
+  }
+  if (guard >= 100) console.error("Hattele UI: reactive update loop did not settle after 100 passes");
+}
+function __htSignal(init) { return new __HtSignal(init); }
+function __htState(init) {
+  if (__uiHookCtx) {
+    var i = __uiHookCtx.idx++;
+    if (i < __uiHookCtx.hooks.length) return __uiHookCtx.hooks[i];
+    var s = new __HtSignal(init);
+    __uiHookCtx.hooks.push(s);
+    return s;
+  }
+  return new __HtSignal(init);
+}
+function __htComputed(fn) {
+  if (typeof fn !== "function") throw new Error("computed() expects a closure");
+  return new __HtComputed(fn);
+}
+function __htEffect(fn) {
+  if (typeof fn !== "function") throw new Error("effect() expects a closure");
+  if (__ui.ssr) return new __HtEffect(fn, false, true);
+  return new __HtEffect(fn, false, false);
+}
+function __htUseEffect(fn) {
+  if (typeof fn !== "function") throw new Error("use_effect() expects a closure");
+  if (__ui.ssr) return null;
+  if (!__uiHookCtx) { __htEffect(fn); return null; }
+  var i = __uiHookCtx.idx++;
+  var h = __uiHookCtx.hooks;
+  if (h[i] && h[i].$ht === "effect") { h[i].fn = fn; return null; }
+  var eff = new __HtEffect(fn, false, true);
+  h[i] = eff;
+  eff.pending = true;
+  __ui.pendingEffects.add(eff);
+  __htScheduleFlush();
+  return null;
+}
+function __htBatch(fn) {
+  __ui.batch++;
+  try { return fn(); } finally {
+    __ui.batch--;
+    if (__ui.batch === 0 && (__ui.rootDirty || __ui.pendingEffects.size)) __htScheduleFlush();
+  }
+}
+function __htUntracked(fn) {
+  var prev = __uiCtx;
+  __uiCtx = null;
+  try { return fn(); } finally { __uiCtx = prev; }
+}
+
+// ---- view tree (virtual DOM) ----
+var __HT_VOID = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };
+function __htDisp(v) { return typeof v === "string" ? v : __disp(v); }
+function __htTextV(s) { return { $ht: "vnode", t: 0, s: String(s ?? ""), dom: null, key: null }; }
+function __htText(s) { return __htTextV(__htDisp(s)); }
+function __htAttrNameOk(k) { return /^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(k); }
+function __htTagOk(t) { return /^[A-Za-z][A-Za-z0-9-]*$/.test(t); }
+function __htAttrs(attrs) {
+  var o = {};
+  if (attrs instanceof Map) {
+    for (var e of attrs) {
+      var k = String(e[0]);
+      if (!__htAttrNameOk(k)) throw new Error("el: invalid attribute name " + JSON.stringify(k));
+      if (e[1] === null || e[1] === undefined || e[1] === false) continue;
+      o[k] = e[1] === true ? "" : String(e[1]);
+    }
+  } else if (attrs && typeof attrs === "object") {
+    for (var kk of Object.keys(attrs)) {
+      if (!__htAttrNameOk(kk)) throw new Error("el: invalid attribute name " + JSON.stringify(kk));
+      var vv = attrs[kk];
+      if (vv === null || vv === undefined || vv === false) continue;
+      o[kk] = vv === true ? "" : String(vv);
+    }
+  }
+  return o;
+}
+function __htEl(tag, attrs, children) {
+  var t = String(tag ?? "");
+  if (!__htTagOk(t)) throw new Error("el: invalid tag name " + JSON.stringify(t));
+  return { $ht: "vnode", t: 1, tag: t, props: __htAttrs(attrs), events: null, children: __htNorm(children, []), key: null, dom: null };
+}
+function __htFragment(children) { return { $ht: "vnode", t: 2, children: __htNorm(children, []), key: null, dom: null }; }
+function __htNorm(v, out) {
+  out = out || [];
+  if (v === null || v === undefined || v === false || v === true) return out;
+  if (Array.isArray(v)) { for (var x of v) __htNorm(x, out); return out; }
+  if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") { out.push(__htTextV(typeof v === "string" ? v : __disp(v))); return out; }
+  if (typeof v === "object" && v.$ht === "vnode") {
+    if (v.t === 2) { for (var c of v.children) __htNorm(c, out); }
+    else out.push(v);
+    return out;
+  }
+  out.push(__htTextV(__disp(v)));
+  return out;
+}
+function __htKeyNode(v, key) {
+  var arr = __htNorm(v, []);
+  if (arr.length === 1) { arr[0].key = key; return arr; }
+  for (var i = 0; i < arr.length; i++) arr[i].key = key + "@" + i;
+  return arr;
+}
+function __htEach(items, renderFn) {
+  var lid = __uiListSeq++;
+  var arr = Array.isArray(items) ? items : [];
+  var out = [];
+  for (var i = 0; i < arr.length; i++) {
+    var v = renderFn(arr[i], i);
+    var keyed = __htKeyNode(v, "i" + lid + ":" + i);
+    for (var k of keyed) out.push(k);
+  }
+  return out;
+}
+function __htEachKeyed(items, keyFn, renderFn) {
+  var lid = __uiListSeq++;
+  var arr = Array.isArray(items) ? items : [];
+  var out = [];
+  var seen = {};
+  for (var i = 0; i < arr.length; i++) {
+    var key = String(keyFn(arr[i], i));
+    if (seen[key]) key = key + "#" + i;
+    seen[key] = true;
+    var v = renderFn(arr[i], i);
+    var keyed = __htKeyNode(v, "k" + lid + ":" + key);
+    for (var k of keyed) out.push(k);
+  }
+  return out;
+}
+function __htWhen(cond, yesFn) {
+  if ((!!cond)) return yesFn();
+  return __htTextV("");
+}
+function __htOn(view, ev, handler) {
+  if (typeof handler !== "function") throw new Error("on: handler must be a closure/fn");
+  var vs = __htNorm(view, []);
+  if (vs.length !== 1 || vs[0].t !== 1) throw new Error("on: expects a single element view");
+  var v = vs[0];
+  var name = String(ev ?? "");
+  if (!v.events) v.events = {};
+  if (!v.events[name]) v.events[name] = [];
+  v.events[name].push(handler);
+  return v;
+}
+function __htValueAttrs(sig, attrs, inputType) {
+  var p = __htAttrs(attrs);
+  if (!p.type) p.type = inputType;
+  var v = __htEl("input", p, []);
+  v.valueSig = sig;
+  v.value = String(sig.get() ?? "");
+  v.events = { input: [function (e) { sig.set(String(e.target.value)); }] };
+  return v;
+}
+function __htField(sig, attrs) { return __htValueAttrs(sig, attrs, "text"); }
+function __htNumberField(sig, attrs) {
+  var p = __htAttrs(attrs);
+  if (!p.type) p.type = "number";
+  var v = __htEl("input", p, []);
+  v.valueSig = sig;
+  v.value = __disp(sig.get());
+  v.numberSig = true;
+  v.events = { input: [function (e) {
+    var n = Number(e.target.value);
+    sig.set(Number.isFinite(n) ? Math.trunc(n) : 0);
+  }] };
+  return v;
+}
+function __htCheckbox(sig, attrs) {
+  var p = __htAttrs(attrs);
+  p.type = "checkbox";
+  var v = __htEl("input", p, []);
+  v.checked = !!sig.get();
+  v.checkedSig = sig;
+  v.events = { change: [function (e) { sig.set(!!e.target.checked); }] };
+  return v;
+}
+function __htSelectField(sig, options, attrs) {
+  var cur = String(sig.get() ?? "");
+  var opts = Array.isArray(options) ? options : [];
+  var optViews = [];
+  for (var opt of opts) {
+    var os = String(opt);
+    var op = new Map();
+    op.set("value", os);
+    if (os === cur) op.set("selected", "");
+    var ov = __htEl("option", op, [__htText(os)]);
+    optViews.push(ov);
+  }
+  var v = __htEl("select", attrs, optViews);
+  v.valueSig = sig;
+  v.value = cur;
+  v.events = { change: [function (e) { sig.set(String(e.target.value)); }] };
+  return v;
+}
+function __htEvValue(e) { return e && e.target && "value" in e.target ? String(e.target.value ?? "") : ""; }
+function __htEvChecked(e) { return !!(e && e.target && e.target.checked); }
+function __htEvKey(e) { return e && e.key != null ? String(e.key) : ""; }
+function __htEvTarget(e) { return e && e.target ? String(e.target.id || e.target.name || "") : ""; }
+function __htEvPrevent(e) { if (e && typeof e.preventDefault === "function") e.preventDefault(); return null; }
+
+// ---- scoped CSS + global style tag ----
+function __htHash(s) {
+  var h = 5381;
+  s = String(s ?? "");
+  for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+function __htStyle(css) {
+  var text = String(css ?? "");
+  var v = __htEl("style", new Map([["data-ht-style", __htHash(text)]]), [__htTextV(text)]);
+  return v;
+}
+function __htScopeClass(scope) {
+  return "ht-" + String(scope ?? "scope").replace(/[^A-Za-z0-9_-]/g, "-");
+}
+function __htScopeCss(scope, css) {
+  var cls = "." + __htScopeClass(scope);
+  var text = String(css ?? "");
+  function rewriteSel(sel) {
+    var parts = sel.split(",");
+    var out = [];
+    for (var p of parts) {
+      p = p.trim();
+      if (!p) continue;
+      if (p === ":self" || p === ":host") { out.push(cls); continue; }
+      if (p.indexOf(":self") >= 0) { out.push(p.replace(/:self/g, cls)); continue; }
+      if (p === "body" || p === "html" || p === "root") { out.push(p); continue; }
+      out.push(cls + " " + p);
+    }
+    return out.join(", ");
+  }
+  function parseBlock(src) {
+    var out = "";
+    var i = 0;
+    while (i < src.length) {
+      while (i < src.length && /\s/.test(src[i])) { out += src[i]; i++; }
+      if (i >= src.length) break;
+      if (src[i] === "/" && src[i + 1] === "*") {
+        var endc = src.indexOf("*/", i + 2);
+        if (endc < 0) break;
+        i = endc + 2;
+        continue;
+      }
+      if (src[i] === "@") {
+        var j = i;
+        while (j < src.length && src[j] !== "{" && src[j] !== ";") j++;
+        if (j >= src.length) { out += src.slice(i); break; }
+        if (src[j] === ";") { out += src.slice(i, j + 1); i = j + 1; continue; }
+        var head = src.slice(i, j + 1);
+        var depth = 1;
+        var k = j + 1;
+        while (k < src.length && depth > 0) {
+          if (src[k] === "{") depth++;
+          else if (src[k] === "}") depth--;
+          if (depth > 0) k++;
+        }
+        var body = src.slice(j + 1, k);
+        if (/^@(media|supports|layer|container|document)/i.test(head)) out += head + parseBlock(body) + "}";
+        else out += head + body + "}";
+        i = k + 1;
+        continue;
+      }
+      var b = src.indexOf("{", i);
+      if (b < 0) { out += src.slice(i); break; }
+      var sel = src.slice(i, b);
+      var d2 = 1;
+      var q = b + 1;
+      while (q < src.length && d2 > 0) {
+        if (src[q] === "{") d2++;
+        else if (src[q] === "}") d2--;
+        if (d2 > 0) q++;
+      }
+      var decls = src.slice(b + 1, q);
+      out += rewriteSel(sel) + "{" + decls + "}";
+      i = q + 1;
+    }
+    return out;
+  }
+  return parseBlock(text);
+}
+function __htScoped(scope, css, children) {
+  var cls = __htScopeClass(scope);
+  var styleView = __htStyle(__htScopeCss(scope, css));
+  var wrapper = __htEl("div", new Map([["class", cls], ["data-ht-scope", String(scope ?? "")]]), children);
+  return [styleView, wrapper];
+}
+
+// ---- router ----
+var __rRouterMode = "auto";
+var __rRouteTick = new __HtSignal(0);
+var __rRouterEvents = false;
+function __htSplitPath(p) {
+  p = String(p ?? "/");
+  if (p === "" || p === "/") return [];
+  return p.replace(/^\/+|\/+$/g, "").split("/");
+}
+function __htMatchRoute(pattern, fullPath) {
+  var raw = String(fullPath ?? "/");
+  var qi = raw.indexOf("?");
+  var pathname = qi >= 0 ? raw.slice(0, qi) : raw;
+  var qs = qi >= 0 ? raw.slice(qi + 1) : "";
+  if (!pathname.startsWith("/")) pathname = "/" + pathname;
+  if (pathname.length > 1 && pathname.endsWith("/")) pathname = pathname.slice(0, -1);
+  var params = new Map();
+  if (qs) {
+    for (var pair of qs.split("&")) {
+      if (!pair) continue;
+      var eq = pair.indexOf("=");
+      var k = eq < 0 ? pair : pair.slice(0, eq);
+      var v = eq < 0 ? "" : pair.slice(eq + 1);
+      try {
+        k = decodeURIComponent(k.replace(/\+/g, " "));
+        v = decodeURIComponent(v.replace(/\+/g, " "));
+      } catch (e) { /* keep raw */ }
+      params.set(k, v);
+    }
+  }
+  var pat = String(pattern ?? "/");
+  if (pat === "*") { params.set("*", __htSplitPath(pathname).join("/")); return params; }
+  var wildcard = false;
+  if (pat.endsWith("/*")) { wildcard = true; pat = pat.slice(0, -2) || "/"; }
+  var patSegs = __htSplitPath(pat);
+  var pathSegs = __htSplitPath(pathname);
+  if (wildcard) { if (pathSegs.length < patSegs.length) return null; }
+  else if (patSegs.length !== pathSegs.length) return null;
+  for (var i = 0; i < patSegs.length; i++) {
+    var seg = patSegs[i];
+    if (seg.startsWith(":")) {
+      var val = pathSegs[i];
+      try { val = decodeURIComponent(val); } catch (e) { /* keep raw */ }
+      params.set(seg.slice(1), val);
+    } else if (seg !== "*" && seg !== pathSegs[i]) return null;
+  }
+  if (wildcard) params.set("*", pathSegs.slice(patSegs.length).map(function (s) { try { return decodeURIComponent(s); } catch (e) { return s; } }).join("/"));
+  return params;
+}
+function __htEffectiveMode() {
+  if (__rRouterMode === "hash" || __rRouterMode === "history") return __rRouterMode;
+  if (typeof document === "undefined") return "history";
+  if (typeof location !== "undefined" && location.protocol === "file:") return "hash";
+  return "history";
+}
+function __htCurrentPath() {
+  if (typeof document === "undefined") {
+    if (__ui.ssr && __ui.ssrPath != null) return String(__ui.ssrPath);
+    if (typeof globalThis !== "undefined" && globalThis.__hatteleSSRPath != null) return String(globalThis.__hatteleSSRPath);
+    return "/";
+  }
+  if (__htEffectiveMode() === "history" && typeof location !== "undefined") return location.pathname + location.search;
+  if (typeof location !== "undefined") {
+    var h = location.hash || "";
+    return h.startsWith("#") ? (h.slice(1) || "/") : "/";
+  }
+  return "/";
+}
+function __htInitRouterEvents() {
+  if (__rRouterEvents || typeof window === "undefined") return;
+  __rRouterEvents = true;
+  window.addEventListener("hashchange", function () { __rRouteTick.set(__rRouteTick.v + 1); });
+  window.addEventListener("popstate", function () { __rRouteTick.set(__rRouteTick.v + 1); });
+}
+function __htRouterMode(mode) {
+  var m = String(mode);
+  __rRouterMode = (m === "history" || m === "hash") ? m : "auto";
+  __htInitRouterEvents();
+  return null;
+}
+function __htRoute(pattern, renderFn) {
+  if (typeof renderFn !== "function") throw new Error("route() expects a render closure");
+  return { $ht: "route", pattern: String(pattern), render: renderFn };
+}
+function __htRouter(routes) {
+  __htInitRouterEvents();
+  var path = __htCurrentPath();
+  __rRouteTick.get();
+  var list = Array.isArray(routes) ? routes : [];
+  for (var pass = 0; pass < 2; pass++) {
+    for (var r of list) {
+      if (!r || r.$ht !== "route") continue;
+      var isWild = r.pattern === "*" || r.pattern.endsWith("/*");
+      if (pass === 0 && isWild) continue;
+      if (pass === 1 && !isWild) continue;
+      var params = __htMatchRoute(r.pattern, path);
+      if (params) return r.render(params);
+    }
+  }
+  return __htEl("div", new Map([["class", "ht-not-found"]]), [__htText("404: " + path)]);
+}
+function __htNavigate(to) {
+  var t = String(to ?? "/");
+  if (!t.startsWith("/")) t = "/" + t;
+  if (typeof document === "undefined") { __ui.ssrPath = t; return null; }
+  if (__htEffectiveMode() === "history") {
+    try { history.pushState({}, "", t); } catch (e) { location.hash = "#" + t; }
+  } else {
+    location.hash = "#" + t;
+  }
+  __rRouteTick.set(__rRouteTick.v + 1);
+  try { window.scrollTo(0, 0); } catch (e) { /* ignore */ }
+  return null;
+}
+function __htLink(to, attrs, children) {
+  var p = __htAttrs(attrs);
+  var t = String(to ?? "/");
+  if (!t.startsWith("/")) t = "/" + t;
+  p.href = __htEffectiveMode() === "history" ? t : "#" + t;
+  var v = __htEl("a", p, children);
+  if (!v.events) v.events = {};
+  v.events.click = [function (e) {
+    if (!e) return;
+    if (e.defaultPrevented) return;
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (v.props && v.props.target && v.props.target !== "_self") return;
+    if (typeof e.preventDefault === "function") e.preventDefault();
+    __htNavigate(t);
+  }];
+  return v;
+}
+
+// ---- async data (browser fetch; loading/ok/error states) ----
+function __htQuery(method, url, isJson, body) {
+  var st = new __HtSignal("loading");
+  var data = new __HtSignal(isJson ? __variant("Null") : "");
+  var err = new __HtSignal("");
+  var q = {
+    $ht: "query", stateSig: st, dataSig: data, errorSig: err, count: 0,
+    state: function () { return st.get(); },
+    data: function () { return data.get(); },
+    error: function () { return err.get(); },
+    reload: function () { doFetch(); return null; },
+  };
+  function doFetch() {
+    if (typeof document === "undefined") return;
+    var seq = ++q.count;
+    st.set("loading");
+    err.set("");
+    try {
+      var opts = { method: String(method ?? "GET").toUpperCase() };
+      if (opts.method !== "GET" && opts.method !== "HEAD") opts.body = String(body ?? "");
+      Promise.resolve(fetch(String(url ?? ""), opts))
+        .then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return isJson ? r.text().then(function (t) { return __jsonParse(t); }) : r.text().then(function (t) { return __variant("Ok", t); });
+        })
+        .then(function (res) {
+          if (seq !== q.count) return;
+          if (res && res.$v === "Err") throw new Error(String(res.a[0] ?? "invalid JSON"));
+          if (isJson) { data.set(res.$v === "Ok" ? res.a[0] : res); }
+          else { data.set(String(res.a[0] ?? "")); }
+          st.set("ok");
+        })
+        .catch(function (e) {
+          if (seq !== q.count) return;
+          err.set(String((e && e.message) || e));
+          st.set("error");
+        });
+    } catch (e) {
+      err.set(String((e && e.message) || e));
+      st.set("error");
+    }
+  }
+  if (typeof document !== "undefined") doFetch();
+  return q;
+}
+function __htUseQuery(method, url, isJson, body) {
+  if (__uiHookCtx) {
+    var i = __uiHookCtx.idx++;
+    var h = __uiHookCtx.hooks;
+    var key = String(method) + "|" + String(url) + "|" + String(body) + "|" + (isJson ? "1" : "0");
+    if (h[i] && h[i].$ht === "query" && h[i].key === key) return h[i];
+    var q = __htQuery(method, url, isJson, body);
+    q.key = key;
+    h[i] = q;
+    return q;
+  }
+  return __htQuery(method, url, isJson, body);
+}
+function __htQueryFetch(method, url, body) { return __htUseQuery(method, url, false, body); }
+function __htQueryJson(url) { return __htUseQuery("GET", url, true, ""); }
+
+// ---- DOM patching, hydration, SSR ----
+function __htSetAttr(el, name, value) {
+  if (value === null || value === undefined || value === false) el.removeAttribute(name);
+  else if (value === true) el.setAttribute(name, "");
+  else el.setAttribute(name, String(value));
+}
+function __htSameType(a, b) {
+  if (!a || !b) return false;
+  if (a.t !== b.t) return false;
+  if (a.t === 0) return true;
+  if (a.t === 1) return a.tag === b.tag;
+  return false;
+}
+function __htInvoke(fn, e) {
+  try {
+    var r = fn(e);
+    if (r && typeof r.then === "function" && typeof r.catch === "function") {
+      r.catch(function (err) { console.error("Hattele UI handler error:", err); });
+    }
+  } catch (err) { console.error("Hattele UI handler error:", err); }
+}
+function __htSyncEvents(el, v) {
+  el.__htHandlers = v.events || {};
+  if (!el.__htWired) el.__htWired = {};
+  var evs = Object.keys(v.events || {});
+  for (var ev of evs) {
+    if (el.__htWired[ev]) continue;
+    el.__htWired[ev] = true;
+    (function (name) {
+      el.addEventListener(name, function (e) {
+        var hs = el.__htHandlers && el.__htHandlers[name];
+        if (!hs) return;
+        if (Array.isArray(hs)) { for (var h of hs.slice()) __htInvoke(h, e); }
+        else __htInvoke(hs, e);
+      });
+    })(ev);
+  }
+}
+function __htCreate(v) {
+  if (v.t === 0) { var d = document.createTextNode(v.s); v.dom = d; return d; }
+  var el = document.createElement(v.tag);
+  v.dom = el;
+  var props = v.props || {};
+  for (var k in props) if (Object.prototype.hasOwnProperty.call(props, k)) __htSetAttr(el, k, props[k]);
+  if (v.valueSig) el.value = v.value;
+  if (v.checked !== undefined && "checked" in el) el.checked = v.checked;
+  __htSyncEvents(el, v);
+  if (!__HT_VOID[v.tag.toLowerCase()]) {
+    for (var c of v.children) el.appendChild(__htCreate(c));
+  }
+  if (v.tag === "select" && v.valueSig) { try { el.value = v.value; } catch (e) { /* ignore */ } }
+  return el;
+}
+function __htPatchProps(el, oldV, newV) {
+  var op = oldV.props || {}, np = newV.props || {};
+  for (var k in np) {
+    if (!Object.prototype.hasOwnProperty.call(np, k)) continue;
+    if (!Object.prototype.hasOwnProperty.call(op, k) || op[k] !== np[k]) __htSetAttr(el, k, np[k]);
+  }
+  for (var ok in op) {
+    if (!Object.prototype.hasOwnProperty.call(op, ok)) continue;
+    if (!Object.prototype.hasOwnProperty.call(np, ok)) el.removeAttribute(ok);
+  }
+  if (newV.valueSig) {
+    if (el.value !== newV.value) el.value = newV.value;
+  }
+  if (newV.checked !== undefined && "checked" in el) {
+    if (el.checked !== newV.checked) el.checked = newV.checked;
+  }
+}
+function __htPatchNode(oldV, newV) {
+  if (newV.t === 0) {
+    if (oldV.s !== newV.s) oldV.dom.nodeValue = newV.s;
+    newV.dom = oldV.dom;
+    return oldV.dom;
+  }
+  var el = oldV.dom;
+  newV.dom = el;
+  __htPatchProps(el, oldV, newV);
+  __htSyncEvents(el, newV);
+  var container = el;
+  if (__HT_VOID[newV.tag.toLowerCase()]) return el;
+  __htPatchChildren(container, oldV.children || [], newV.children || []);
+  if (newV.tag === "select" && newV.valueSig) { try { el.value = newV.value; } catch (e) { /* ignore */ } }
+  return el;
+}
+function __htPatchChildren(parentEl, oldVNodes, newVNodes) {
+  var oldByKey = new Map();
+  var oldUnkeyed = [];
+  for (var o of oldVNodes) {
+    if (o.key !== null && o.key !== undefined) oldByKey.set(o.key, o);
+    else oldUnkeyed.push(o);
+  }
+  var used = new Set();
+  var newList = [];
+  var ui = 0;
+  for (var nv of newVNodes) {
+    var match = null;
+    if (nv.key !== null && nv.key !== undefined) {
+      var cand = oldByKey.get(nv.key);
+      if (cand && !used.has(cand) && __htSameType(cand, nv)) match = cand;
+    } else {
+      while (ui < oldUnkeyed.length && used.has(oldUnkeyed[ui])) ui++;
+      var cand2 = oldUnkeyed[ui] || null;
+      if (cand2 && !used.has(cand2) && __htSameType(cand2, nv)) match = cand2;
+      ui++;
+    }
+    var dom;
+    if (match) {
+      used.add(match);
+      if (nv.key !== null && nv.key !== undefined) {
+        // remove from unkeyed usage marker not needed
+      }
+      dom = __htPatchNode(match, nv);
+    } else {
+      dom = __htCreate(nv);
+    }
+    nv.dom = dom;
+    newList.push(nv);
+  }
+  for (var o2 of oldVNodes) {
+    if (used.has(o2)) continue;
+    if (o2.dom && o2.dom.parentNode === parentEl) parentEl.removeChild(o2.dom);
+    else if (o2.dom && o2.dom.parentNode) o2.dom.parentNode.removeChild(o2.dom);
+  }
+  var anchor = parentEl.firstChild;
+  for (var n2 of newList) {
+    var d = n2.dom;
+    if (d === anchor) { anchor = anchor.nextSibling; continue; }
+    parentEl.insertBefore(d, anchor);
+  }
+  return newList;
+}
+function __htAdopt(v, existing) {
+  if (!existing) return null;
+  if (v.t === 0) {
+    if (existing.nodeType === 3) {
+      if (existing.nodeValue !== v.s) existing.nodeValue = v.s;
+      v.dom = existing;
+      return existing;
+    }
+    return null;
+  }
+  if (existing.nodeType !== 1 || existing.tagName.toLowerCase() !== v.tag.toLowerCase()) return null;
+  v.dom = existing;
+  var props = v.props || {};
+  var oldAttrs = Array.from(existing.attributes).map(function (a) { return a.name; });
+  for (var k in props) if (Object.prototype.hasOwnProperty.call(props, k)) __htSetAttr(existing, k, props[k]);
+  for (var a of oldAttrs) if (!Object.prototype.hasOwnProperty.call(props, a)) existing.removeAttribute(a);
+  if (v.valueSig) existing.value = v.value;
+  if (v.checked !== undefined && "checked" in existing) existing.checked = v.checked;
+  __htSyncEvents(existing, v);
+  if (!__HT_VOID[v.tag.toLowerCase()]) __htHydrateChildren(existing, v.children || []);
+  if (v.tag === "select" && v.valueSig) { try { existing.value = v.value; } catch (e) { /* ignore */ } }
+  return existing;
+}
+function __htHydrateChildren(parentEl, vnodes) {
+  var kids = Array.from(parentEl.childNodes);
+  var i = 0;
+  for (var vi = 0; vi < vnodes.length; vi++) {
+    var v = vnodes[vi];
+    var existing = kids[i] || null;
+    var adopted = __htAdopt(v, existing);
+    if (!adopted) {
+      adopted = __htCreate(v);
+      if (existing && existing.parentNode === parentEl) parentEl.replaceChild(adopted, existing);
+      else parentEl.appendChild(adopted);
+    }
+    v.dom = adopted;
+    i++;
+  }
+  for (var j = i; j < kids.length; j++) {
+    if (kids[j].parentNode === parentEl) parentEl.removeChild(kids[j]);
+  }
+}
+function __htEsc(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function __htSsrNode(v) {
+  if (!v) return "";
+  if (v.t === 0) return __htEsc(v.s);
+  var tag = v.tag;
+  var html = "<" + tag;
+  var props = v.props || {};
+  for (var k in props) {
+    if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
+    var val = props[k];
+    if (val === null || val === undefined || val === false) continue;
+    if (val === true) val = "";
+    html += " " + k + "=\"" + __htEsc(val) + "\"";
+  }
+  if (v.valueSig && v.value !== undefined) html += " value=\"" + __htEsc(v.value) + "\"";
+  if (v.checked !== undefined && v.checked) html += " checked=\"\"";
+  html += ">";
+  if (__HT_VOID[tag.toLowerCase()]) return html;
+  if (tag === "style") {
+    for (var c of v.children) html += String(c.s ?? "").replace(/<\/style/gi, "<\\/style");
+  } else {
+    for (var c2 of v.children) html += __htSsrNode(c2);
+  }
+  return html + "</" + tag + ">";
+}
+function __htRenderToStringWithPath(rootFn, path) {
+  if (typeof rootFn !== "function") throw new Error("render_to_string expects a closure/fn");
+  var saved = {
+    app: __ui.app, rootDirty: __ui.rootDirty, pending: __ui.pendingEffects,
+    ssr: __ui.ssr, ssrPath: __ui.ssrPath, hookCtx: __ui.hookCtx, listSeq: __uiListSeq,
+  };
+  var savedCtx = __uiCtx;
+  var savedHook = __uiHookCtx;
+  __ui.app = null; __ui.rootDirty = false; __ui.pendingEffects = new Set();
+  __ui.ssr = true; __ui.ssrPath = String(path ?? "/"); __uiHookCtx = { hooks: [], idx: 0 }; __uiListSeq = 0;
+  __uiCtx = null; __uiHookCtx = __uiHookCtx;
+  var out = "";
+  try {
+    var view = rootFn();
+    var vnodes = __htNorm(view, []);
+    for (var v of vnodes) out += __htSsrNode(v);
+  } finally {
+    __ui.app = saved.app; __ui.rootDirty = saved.rootDirty; __ui.pendingEffects = saved.pending;
+    __ui.ssr = saved.ssr; __ui.ssrPath = saved.ssrPath; __ui.listSeq = saved.listSeq;
+    __uiCtx = savedCtx; __uiHookCtx = savedHook;
+  }
+  return out;
+}
+function __htRenderToString(fn) { return __htRenderToStringWithPath(fn, __htCurrentPath()); }
+function __htRenderRoot() {
+  var app = __ui.app;
+  if (!app) return;
+  __htInitRouterEvents();
+  app.rootComp.detach();
+  __uiHookCtx = { hooks: app.hookState, idx: 0 };
+  __uiListSeq = 0;
+  var prevCtx = __uiCtx;
+  __uiCtx = app.rootComp;
+  var view;
+  try { view = app.rootFn(); } finally { __uiCtx = prevCtx; __uiHookCtx = null; }
+  var vnodes = __htNorm(view, []);
+  if (app.hydrating) {
+    __htHydrateChildren(app.container, vnodes);
+    app.vnodes = vnodes;
+    return;
+  }
+  app.vnodes = __htPatchChildren(app.container, app.vnodes || [], vnodes);
+}
+function __htResolveContainer(sel) {
+  if (typeof document === "undefined") throw new Error("Hattele UI DOM is unavailable outside the browser — build with --target web or run hattele dev");
+  var el = document.querySelector(String(sel));
+  if (!el) throw new Error("mount/hydrate: no element matches selector " + JSON.stringify(String(sel)));
+  return el;
+}
+function __htStartApp(sel, rootFn, doHydrate) {
+  if (typeof rootFn !== "function") throw new Error("mount/hydrate expects a root closure/fn");
+  if (typeof document === "undefined") {
+    if (typeof globalThis !== "undefined") globalThis.__hatteleSSRRoot = rootFn;
+    return null;
+  }
+  __htInitRouterEvents();
+  var container = __htResolveContainer(sel);
+  if (__ui.app) {
+    if (__ui.app.rootComp) __ui.app.rootComp.stopped = true;
+  }
+  __ui.rootDirty = false;
+  __ui.pendingEffects = new Set();
+  var app = {
+    container: container, rootFn: rootFn, rootComp: new __HtEffect(null, true, true),
+    hookState: [], vnodes: [], hydrating: !!doHydrate,
+  };
+  __ui.app = app;
+  app.rootComp.fn = rootFn;
+  var previous = container.vnodes || [];
+  if (doHydrate) {
+    __uiHookCtx = { hooks: app.hookState, idx: 0 };
+    __uiListSeq = 0;
+    var prevCtx = __uiCtx;
+    __uiCtx = app.rootComp;
+    var view;
+    try { view = rootFn(); } finally { __uiCtx = prevCtx; __uiHookCtx = null; }
+    var vnodes = __htNorm(view, []);
+    __htHydrateChildren(container, vnodes);
+    app.vnodes = vnodes;
+    app.hydrating = false;
+  } else {
+    while (container.firstChild) container.removeChild(container.firstChild);
+    app.vnodes = [];
+    __htRenderRoot();
+  }
+  void previous;
+  __htScheduleFlush();
+  return null;
+}
+function __htMount(sel, rootFn) { return __htStartApp(sel, rootFn, false); }
+function __htHydrate(sel, rootFn) { return __htStartApp(sel, rootFn, true); }
+if (typeof document === "undefined" && typeof globalThis !== "undefined") {
+  globalThis.__hatteleSsrRender = function (path) {
+    var root = globalThis.__hatteleSSRRoot;
+    if (typeof root !== "function") return "";
+    return __htRenderToStringWithPath(root, path == null ? "/" : String(path));
+  };
+  globalThis.__hatteleSsrRenderToString = function (path) {
+    return globalThis.__hatteleSsrRender(path);
+  };
+}
+
 function __idx(o, i) {
   if (o instanceof Map) { if (!o.has(i)) throw new Error("no entry found for key " + __disp(i)); return o.get(i); }
   if (Array.isArray(o)) { if (typeof i !== "number" || i < 0 || i >= o.length) throw new Error("index out of bounds: the len is " + o.length + " but the index is " + i); return o[i]; }
@@ -1660,6 +2547,7 @@ function __mapMethod(m, args) {
   }
 }
 function __callm(o, m, ...args) {
+  if (o && typeof o === "object" && o.$ht && typeof o[m] === "function") return o[m](...args);
   if (o instanceof Set) {
     switch (m) {
       case "insert": { const had = o.has(args[0]); o.add(args[0]); return !had; }
@@ -2788,6 +3676,42 @@ class Transpiler {
       case "dom_remove": return `__domRemove(${args[0] ?? '""'})`;
       case "dom_append": return `__domAppend(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
       case "web_fetch": return `__webFetch(${args[0] ?? '"GET"'}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
+      case "signal": return `__htSignal(${args[0] ?? "null"})`;
+      case "state": return `__htState(${args[0] ?? "null"})`;
+      case "computed": return `__htComputed(${args[0] ?? "null"})`;
+      case "effect": return `__htEffect(${args[0] ?? "null"})`;
+      case "batch": return `__htBatch(${args[0] ?? "null"})`;
+      case "untracked": return `__htUntracked(${args[0] ?? "null"})`;
+      case "use_effect": return `__htUseEffect(${args[0] ?? "null"})`;
+      case "el": return `__htEl(${args[0] ?? '""'}, ${args[1] ?? "new Map()"}, ${args[2] ?? "[]"})`;
+      case "text": return `__htText(${args[0] ?? '""'})`;
+      case "fragment": return `__htFragment(${args[0] ?? "[]"})`;
+      case "when": return `__htWhen(${args[0] ?? "false"}, ${args[1] ?? "null"})`;
+      case "on": return `__htOn(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "null"})`;
+      case "each": return `__htEach(${args[0] ?? "[]"}, ${args[1] ?? "null"})`;
+      case "each_keyed": return `__htEachKeyed(${args[0] ?? "[]"}, ${args[1] ?? "null"}, ${args[2] ?? "null"})`;
+      case "field": return `__htField(${args[0] ?? "null"}, ${args[1] ?? "new Map()"})`;
+      case "number_field": return `__htNumberField(${args[0] ?? "null"}, ${args[1] ?? "new Map()"})`;
+      case "checkbox": return `__htCheckbox(${args[0] ?? "null"}, ${args[1] ?? "new Map()"})`;
+      case "select_field": return `__htSelectField(${args[0] ?? "null"}, ${args[1] ?? "[]"}, ${args[2] ?? "new Map()"})`;
+      case "ev_value": return `__htEvValue(${args[0] ?? "null"})`;
+      case "ev_checked": return `__htEvChecked(${args[0] ?? "null"})`;
+      case "ev_key": return `__htEvKey(${args[0] ?? "null"})`;
+      case "ev_target": return `__htEvTarget(${args[0] ?? "null"})`;
+      case "ev_prevent": return `__htEvPrevent(${args[0] ?? "null"})`;
+      case "style": return `__htStyle(${args[0] ?? '""'})`;
+      case "scoped": return `__htScoped(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "route": return `__htRoute(${args[0] ?? '""'}, ${args[1] ?? "null"})`;
+      case "router": return `__htRouter(${args[0] ?? "[]"})`;
+      case "link": return `__htLink(${args[0] ?? '""'}, ${args[1] ?? "new Map()"}, ${args[2] ?? "[]"})`;
+      case "navigate": return `__htNavigate(${args[0] ?? '"/"'})`;
+      case "route_path": return `__htCurrentPath()`;
+      case "router_mode": return `__htRouterMode(${args[0] ?? '"hash"'})`;
+      case "query_fetch": return `__htQueryFetch(${args[0] ?? '"GET"'}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
+      case "query_json": return `__htQueryJson(${args[0] ?? '""'})`;
+      case "mount": return `__htMount(${args[0] ?? '"#app"'}, ${args[1] ?? "null"})`;
+      case "hydrate": return `__htHydrate(${args[0] ?? '"#app"'}, ${args[1] ?? "null"})`;
+      case "render_to_string": return `__htRenderToString(${args[0] ?? "null"})`;
       default: return null;
     }
   }

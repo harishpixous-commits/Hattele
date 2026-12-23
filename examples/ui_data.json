@@ -1,0 +1,7 @@
+{
+  "facts": [
+    "Hattele UI renders on the server and hydrates on the client from the same view code.",
+    "Keyed lists reuse DOM nodes when items move.",
+    "Forms, routing and async queries are typed Hattele values, not stringly glue."
+  ]
+}
