@@ -7,6 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { join as pathJoin } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
+import { createRequire } from "node:module";
 import { execSync } from "node:child_process";
 
 export class VmTrap extends Error {
@@ -452,6 +453,579 @@ export function logThreshold(): number {
 export function logLine(level: string, msg: any): string | null {
   if ((LOG_LEVELS[level] ?? 1) < logThreshold()) return null;
   return JSON.stringify({ ts: formatDateMs(Date.now()), level, msg: String(msg ?? "") }) + "\n";
+}
+
+// ---- synchronous blocking sockets via Bun FFI (winsock/libc) ----
+// The VM is synchronous, so TCP/UDP/database wire protocols use real blocking
+// socket syscalls through bun:ffi. Works on the Bun runtime (the CLI host);
+// numeric IPv4 and "localhost" only (no DNS resolver on this layer).
+interface SockLib {
+  win: boolean; socket: any; connect: any; bind: any; listen: any; accept: any;
+  send: any; recv: any; sendto: any; recvfrom: any; setsockopt: any; closeSock: any;
+}
+let _sockLib: SockLib | null | undefined;
+export function loadSockLib(): SockLib | null {
+  if (_sockLib !== undefined) return _sockLib;
+  try {
+    const req = createRequire(import.meta.url);
+    const ffi: any = req("bun:ffi");
+    const win = process.platform === "win32";
+    const U = win ? "u64" : "i32";
+    const defs: any = {
+      socket: { args: ["i32", "i32", "i32"], returns: U },
+      connect: { args: [U, "ptr", "i32"], returns: "i32" },
+      bind: { args: [U, "ptr", "i32"], returns: "i32" },
+      listen: { args: [U, "i32"], returns: "i32" },
+      accept: { args: [U, "ptr", "ptr"], returns: U },
+      send: { args: [U, "ptr", "i32", "i32"], returns: "i32" },
+      recv: { args: [U, "ptr", "i32", "i32"], returns: "i32" },
+      sendto: { args: [U, "ptr", "i32", "i32", "ptr", "i32"], returns: "i32" },
+      recvfrom: { args: [U, "ptr", "i32", "i32", "ptr", "ptr"], returns: "i32" },
+      setsockopt: { args: [U, "i32", "i32", "ptr", "i32"], returns: "i32" },
+    };
+    if (win) {
+      defs.WSAStartup = { args: ["u16", "ptr"], returns: "i32" };
+      defs.closesocket = { args: [U], returns: "i32" };
+    } else {
+      defs.close = { args: [U], returns: "i32" };
+    }
+    const libName = win ? "ws2_32.dll" : process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
+    const lib = ffi.dlopen(libName, defs);
+    if (win) lib.symbols.WSAStartup(0x0202, new Uint8Array(512));
+    _sockLib = {
+      win, socket: lib.symbols.socket, connect: lib.symbols.connect, bind: lib.symbols.bind,
+      listen: lib.symbols.listen, accept: lib.symbols.accept, send: lib.symbols.send,
+      recv: lib.symbols.recv, sendto: lib.symbols.sendto, recvfrom: lib.symbols.recvfrom,
+      setsockopt: lib.symbols.setsockopt, closeSock: win ? lib.symbols.closesocket : lib.symbols.close,
+    };
+  } catch { _sockLib = null; }
+  return _sockLib;
+}
+function needSockLib(): SockLib {
+  const lib = loadSockLib();
+  if (!lib) throw new Error("sockets require the Bun runtime (bun:ffi synchronous sockets)");
+  return lib;
+}
+function sockInvalid(lib: SockLib, fd: any): boolean {
+  return lib.win ? fd === 0xffffffffffffffffn : fd < 0;
+}
+export function ipv4Bytes(host: string): number[] {
+  if (host === "localhost") return [127, 0, 0, 1];
+  const parts = String(host).split(".");
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && parseInt(p, 10) <= 255)) return parts.map((p) => parseInt(p, 10));
+  throw new Error(`cannot resolve host '${host}' on this backend (numeric IPv4 or localhost only)`);
+}
+export function sockaddrV4(host: string, port: number): Uint8Array {
+  const b = new Uint8Array(16);
+  const dv = new DataView(b.buffer);
+  dv.setUint16(0, 2, true);
+  dv.setUint16(2, port & 0xffff, false);
+  b.set(ipv4Bytes(host), 4);
+  return b;
+}
+function sockCreate(lib: SockLib, type: number): any {
+  const fd = lib.socket(2, type, 0);
+  if (sockInvalid(lib, fd)) throw new Error("socket() failed");
+  return fd;
+}
+export function sockConnect(host: string, port: number): any {
+  const lib = needSockLib();
+  const fd = sockCreate(lib, 1);
+  try {
+    if (lib.connect(fd, sockaddrV4(host, port), 16) !== 0) throw new Error(`connect failed: ${host}:${port}`);
+  } catch (e) { try { lib.closeSock(fd); } catch { /* ignore */ } throw e; }
+  return fd;
+}
+export function sockListen(port: number): any {
+  const lib = needSockLib();
+  const fd = sockCreate(lib, 1);
+  try {
+    const level = lib.win ? 0xffff : 1;
+    lib.setsockopt(fd, level, 2, new Int32Array([1]), 4);
+    if (lib.bind(fd, sockaddrV4("0.0.0.0", port), 16) !== 0) throw new Error(`bind failed on port ${port} (already in use?)`);
+    if (lib.listen(fd, 16) !== 0) throw new Error(`listen failed on port ${port}`);
+  } catch (e) { try { lib.closeSock(fd); } catch { /* ignore */ } throw e; }
+  return fd;
+}
+export function sockAccept(lfd: any): any {
+  const lib = needSockLib();
+  const fd = lib.accept(lfd, null, null);
+  if (sockInvalid(lib, fd)) throw new Error("accept failed");
+  return fd;
+}
+export function sockSendAll(fd: any, bytes: Uint8Array): void {
+  const lib = needSockLib();
+  let off = 0;
+  while (off < bytes.length) {
+    const n = lib.send(fd, bytes.subarray(off), bytes.length - off, 0);
+    if (n <= 0) throw new Error("send failed");
+    off += n;
+  }
+}
+export function sockRecv(fd: any, max: number): { data: Uint8Array; eof: boolean } {
+  const lib = needSockLib();
+  const buf = new Uint8Array(Math.max(1, max));
+  const n = lib.recv(fd, buf, buf.length, 0);
+  if (n > 0) return { data: buf.subarray(0, n), eof: false };
+  if (n === 0) return { data: new Uint8Array(0), eof: true };
+  throw new Error("recv failed");
+}
+export function sockClose(fd: any): void {
+  try { needSockLib().closeSock(fd); } catch { /* ignore */ }
+}
+export function sockUdpBind(port: number): any {
+  const lib = needSockLib();
+  const fd = sockCreate(lib, 2);
+  try {
+    if (lib.bind(fd, sockaddrV4("0.0.0.0", port), 16) !== 0) throw new Error(`udp bind failed on port ${port} (already in use?)`);
+  } catch (e) { try { lib.closeSock(fd); } catch { /* ignore */ } throw e; }
+  return fd;
+}
+export function sockUdpSend(fd: any, host: string, port: number, bytes: Uint8Array): void {
+  const lib = needSockLib();
+  const n = lib.sendto(fd, bytes, bytes.length, 0, sockaddrV4(host, port), 16);
+  if (n < 0) throw new Error(`udp send failed: ${host}:${port}`);
+}
+export function sockUdpRecvFrom(fd: any, max: number): { data: Uint8Array; host: string; port: number } {
+  const lib = needSockLib();
+  const buf = new Uint8Array(Math.max(1, max));
+  const addr = new Uint8Array(16);
+  const lenArr = new Int32Array([16]);
+  const n = lib.recvfrom(fd, buf, buf.length, 0, addr, lenArr);
+  if (n < 0) throw new Error("udp recv failed");
+  const dv = new DataView(addr.buffer);
+  return {
+    data: buf.subarray(0, n),
+    host: `${addr[4]}.${addr[5]}.${addr[6]}.${addr[7]}`,
+    port: dv.getUint16(2, false),
+  };
+}
+export class FdReader {
+  private buf: Uint8Array = new Uint8Array(0);
+  constructor(private fd: any) {}
+  readExact(n: number): Uint8Array {
+    while (this.buf.length < n) {
+      const chunk = sockRecv(this.fd, Math.max(4096, n - this.buf.length));
+      if (chunk.eof) throw new Error("unexpected EOF from server");
+      const nb = new Uint8Array(this.buf.length + chunk.data.length);
+      nb.set(this.buf, 0);
+      nb.set(chunk.data, this.buf.length);
+      this.buf = nb;
+    }
+    const out = this.buf.subarray(0, n);
+    this.buf = this.buf.subarray(n);
+    return new Uint8Array(out);
+  }
+}
+export function parseMultipart(body: string, boundary: string): Map<string, string>[] {
+  const delim = "--" + boundary;
+  const text = String(body ?? "");
+  const out: Map<string, string>[] = [];
+  const segments = text.split(delim);
+  for (let i = 1; i < segments.length; i++) {
+    let seg = segments[i];
+    if (seg.startsWith("--")) break;
+    if (seg.startsWith("\r\n")) seg = seg.slice(2);
+    else if (seg.startsWith("\n")) seg = seg.slice(1);
+    let headerBlock = "";
+    let data = seg;
+    const sepCRLF = seg.indexOf("\r\n\r\n");
+    const sepLF = seg.indexOf("\n\n");
+    if (sepCRLF >= 0) { headerBlock = seg.slice(0, sepCRLF); data = seg.slice(sepCRLF + 4); }
+    else if (sepLF >= 0) { headerBlock = seg.slice(0, sepLF); data = seg.slice(sepLF + 2); }
+    if (data.endsWith("\r\n")) data = data.slice(0, -2);
+    else if (data.endsWith("\n")) data = data.slice(0, -1);
+    let name = "";
+    let filename = "";
+    let contentType = "";
+    for (const line of headerBlock.split(/\r?\n/)) {
+      const colon = line.indexOf(":");
+      if (colon < 0) continue;
+      const hname = line.slice(0, colon).trim().toLowerCase();
+      const hval = line.slice(colon + 1).trim();
+      if (hname === "content-disposition") {
+        const nm = hval.match(/name="([^"]*)"/);
+        const fm = hval.match(/filename="([^"]*)"/);
+        if (nm) name = nm[1];
+        if (fm) filename = fm[1];
+      } else if (hname === "content-type") contentType = hval;
+    }
+    const m = new Map<string, string>();
+    m.set("name", name);
+    m.set("filename", filename);
+    m.set("content_type", contentType);
+    m.set("data", data);
+    out.push(m);
+  }
+  return out;
+}
+
+// ---- PostgreSQL wire protocol (simple query, trust/cleartext/MD5/SCRAM-SHA-256) ----
+export interface PgParams { host: string; port: number; user: string; password: string; database: string }
+export function pgConnParams(s: string): PgParams {
+  const p: PgParams = { host: "127.0.0.1", port: 5432, user: "postgres", password: "", database: "" };
+  for (const tok of String(s).split(/\s+/)) {
+    if (!tok) continue;
+    const eq = tok.indexOf("=");
+    if (eq <= 0) continue;
+    const k = tok.slice(0, eq);
+    const v = tok.slice(eq + 1);
+    if (k === "host" || k === "user" || k === "password" || k === "dbname" || k === "database") (p as any)[k === "dbname" || k === "database" ? "database" : k] = v;
+    else if (k === "port") p.port = parseInt(v, 10) || 5432;
+  }
+  if (!p.database) p.database = p.user;
+  return p;
+}
+export function pgMd5Auth(password: string, user: string, salt: Uint8Array): string {
+  const inner = createHash("md5").update(password + user).digest("hex");
+  const outer = createHash("md5").update(Buffer.from(inner, "utf8")).update(Buffer.from(salt)).digest("hex");
+  return "md5" + outer;
+}
+interface PgState { fd: any; reader: FdReader; user: string }
+function pgSendMsg(fd: any, type: string, payload: Uint8Array): void {
+  const head = new Uint8Array(5);
+  head[0] = type.charCodeAt(0);
+  new DataView(head.buffer).setUint32(1, payload.length + 4, false);
+  const all = new Uint8Array(5 + payload.length);
+  all.set(head, 0);
+  all.set(payload, 5);
+  sockSendAll(fd, all);
+}
+function pgReadMsg(reader: FdReader): { type: string; payload: Uint8Array } {
+  const head = reader.readExact(5);
+  const len = new DataView(head.buffer, head.byteOffset, 5).getUint32(1, false);
+  if (len < 4 || len > 64 * 1024 * 1024) throw new Error("invalid PostgreSQL message length");
+  return { type: String.fromCharCode(head[0]), payload: reader.readExact(len - 4) };
+}
+function pgErrText(payload: Uint8Array): string {
+  const fields: Record<string, string> = {};
+  let i = 0;
+  while (i < payload.length && payload[i] !== 0) {
+    const code = String.fromCharCode(payload[i]);
+    const end = payload.indexOf(0, i + 1);
+    fields[code] = Buffer.from(payload.subarray(i + 1, end)).toString("utf8");
+    i = end + 1;
+  }
+  return fields.M ?? fields.S ?? "PostgreSQL error";
+}
+function cstrBytes(s: string): Uint8Array { return Buffer.from(s + "\0", "utf8"); }
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+export function pgConnect(host: string, port: number, user: string, password: string, database: string): PgState {
+  const fd = sockConnect(host, port);
+  const reader = new FdReader(fd);
+  try {
+    const params = concatBytes([cstrBytes("user"), cstrBytes(user), cstrBytes("database"), cstrBytes(database), new Uint8Array([0])]);
+    const body = new Uint8Array(8 + params.length);
+    const dv = new DataView(body.buffer);
+    dv.setUint32(0, body.length, false);
+    dv.setUint32(4, 196608, false);
+    body.set(params, 8);
+    sockSendAll(fd, body);
+    let clientNonce = "";
+    let clientFirstBare = "";
+    let authMessage = "";
+    let salted: Buffer | null = null;
+    for (;;) {
+      const msg = pgReadMsg(reader);
+      if (msg.type === "R") {
+        const code = new DataView(msg.payload.buffer, msg.payload.byteOffset, 4).getInt32(0, false);
+        if (code === 0) continue;
+        if (code === 3) { pgSendMsg(fd, "p", cstrBytes(password)); continue; }
+        if (code === 5) { pgSendMsg(fd, "p", cstrBytes(pgMd5Auth(password, user, msg.payload.subarray(4, 8)))); continue; }
+        if (code === 10) {
+          clientNonce = randomBytes(18).toString("base64");
+          const escUser = user.replace(/=/g, "=3D").replace(/,/g, "=2C");
+          clientFirstBare = `n=${escUser},r=${clientNonce}`;
+          const gs2 = `n,,${clientFirstBare}`;
+          const mech = cstrBytes("SCRAM-SHA-256");
+          const lenHead = new Uint8Array(4);
+          new DataView(lenHead.buffer).setInt32(0, Buffer.byteLength(gs2), false);
+          pgSendMsg(fd, "p", concatBytes([mech, lenHead, Buffer.from(gs2, "utf8")]));
+          continue;
+        }
+        if (code === 11) {
+          const serverFirst = Buffer.from(msg.payload.subarray(4)).toString("utf8");
+          const parts: Record<string, string> = {};
+          for (const kv of serverFirst.split(",")) { const eq = kv.indexOf("="); if (eq > 0) parts[kv.slice(0, eq)] = kv.slice(eq + 1); }
+          const combined = parts.r ?? "";
+          if (!combined.startsWith(clientNonce)) throw new Error("SCRAM server nonce mismatch");
+          const iter = parseInt(parts.i ?? "4096", 10);
+          salted = pbkdf2Sync(password, Buffer.from(parts.s ?? "", "base64"), iter, 32, "sha256");
+          const hmac = (key: Buffer, data: string) => createHmac("sha256", key).update(data).digest();
+          const clientKey = hmac(salted, "Client Key");
+          const storedKey = createHash("sha256").update(clientKey).digest();
+          const clientFinalNoProof = `c=biws,r=${combined}`;
+          authMessage = `${clientFirstBare},${serverFirst},${clientFinalNoProof}`;
+          const clientSig = hmac(storedKey, authMessage);
+          const proof = Buffer.alloc(32);
+          for (let i = 0; i < 32; i++) proof[i] = clientKey[i] ^ clientSig[i];
+          pgSendMsg(fd, "p", Buffer.from(`${clientFinalNoProof},p=${proof.toString("base64")}`, "utf8"));
+          continue;
+        }
+        if (code === 12) {
+          if (!salted) throw new Error("SCRAM state error");
+          const serverFinal = Buffer.from(msg.payload.subarray(4)).toString("utf8");
+          const parts: Record<string, string> = {};
+          for (const kv of serverFinal.split(",")) { const eq = kv.indexOf("="); if (eq > 0) parts[kv.slice(0, eq)] = kv.slice(eq + 1); }
+          if (parts.e) throw new Error(`SCRAM authentication failed: ${parts.e}`);
+          const serverKey = createHmac("sha256", salted).update("Server Key").digest();
+          const expected = createHmac("sha256", serverKey).update(authMessage).digest("base64");
+          if (parts.v !== expected) throw new Error("SCRAM server signature mismatch");
+          continue;
+        }
+        throw new Error(`unsupported PostgreSQL authentication method ${code}`);
+      } else if (msg.type === "E") {
+        const text = pgErrText(msg.payload);
+        // drain until ReadyForQuery
+        for (;;) { const m2 = pgReadMsg(reader); if (m2.type === "Z") break; }
+        throw new Error(text);
+      } else if (msg.type === "Z") {
+        return { fd, reader, user };
+      }
+      // S, K, N and others: ignore
+    }
+  } catch (e) {
+    try { sockClose(fd); } catch { /* ignore */ }
+    throw e;
+  }
+}
+export function pgSimpleQuery(state: PgState, sql: string): { rows: Map<string, any>[]; affected: number } {
+  pgSendMsg(state.fd, "Q", cstrBytes(sql));
+  let fields: string[] = [];
+  const rows: Map<string, any>[] = [];
+  let affected = 0;
+  let errText = "";
+  for (;;) {
+    const msg = pgReadMsg(state.reader);
+    if (msg.type === "T") {
+      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
+      const n = dv.getInt16(0, false);
+      let off = 2;
+      fields = [];
+      for (let i = 0; i < n; i++) {
+        const end = msg.payload.indexOf(0, off);
+        fields.push(Buffer.from(msg.payload.subarray(off, end)).toString("utf8"));
+        off = end + 1 + 18;
+      }
+    } else if (msg.type === "D") {
+      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
+      const n = dv.getInt16(0, false);
+      let off = 2;
+      const row = new Map<string, any>();
+      for (let i = 0; i < n; i++) {
+        const len = dv.getInt32(off, false); off += 4;
+        if (len < 0) row.set(fields[i] ?? `col${i}`, makeVariant("Null", []));
+        else { row.set(fields[i] ?? `col${i}`, makeVariant("Str", [Buffer.from(msg.payload.subarray(off, off + len)).toString("utf8")])); off += len; }
+      }
+      rows.push(row);
+    } else if (msg.type === "C") {
+      const tag = Buffer.from(msg.payload).toString("utf8").replace(/\0.*$/, "");
+      const lastTok = tag.trim().split(/\s+/).pop() ?? "";
+      const n = parseInt(lastTok, 10);
+      affected = Number.isNaN(n) ? 0 : n;
+    } else if (msg.type === "E") {
+      errText = pgErrText(msg.payload);
+    } else if (msg.type === "Z") {
+      break;
+    }
+  }
+  if (errText) throw new Error(errText);
+  return { rows, affected };
+}
+
+// ---- MySQL text protocol (mysql_native_password + caching_sha2 fast path) ----
+export function myAuthToken(plugin: string, password: string, scramble: Uint8Array): Uint8Array {
+  if (!password) return new Uint8Array(0);
+  const xor = (a: Buffer, b: Buffer) => { const o = Buffer.alloc(a.length); for (let i = 0; i < a.length; i++) o[i] = a[i] ^ b[i % b.length]; return o; };
+  if (plugin === "caching_sha2_password") {
+    const s1 = createHash("sha256").update(password).digest();
+    const s2 = createHash("sha256").update(s1).digest();
+    const s3 = createHash("sha256").update(s2).update(Buffer.from(scramble)).digest();
+    return xor(s1, s3);
+  }
+  const s1 = createHash("sha1").update(password).digest();
+  const s2 = createHash("sha1").update(s1).digest();
+  const s3 = createHash("sha1").update(Buffer.from(scramble)).update(s2).digest();
+  return xor(s1, s3);
+}
+interface MyState { fd: any; reader: FdReader }
+function myReadPacket(reader: FdReader): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    const head = reader.readExact(4);
+    const len = head[0] | (head[1] << 8) | (head[2] << 16);
+    const payload = reader.readExact(len);
+    chunks.push(payload);
+    if (len < 0xffffff) break;
+  }
+  return concatBytes(chunks);
+}
+function mySendPacket(fd: any, seq: number, payload: Uint8Array): void {
+  const head = new Uint8Array(4);
+  head[0] = payload.length & 0xff;
+  head[1] = (payload.length >> 8) & 0xff;
+  head[2] = (payload.length >> 16) & 0xff;
+  head[3] = seq & 0xff;
+  sockSendAll(fd, concatBytes([head, payload]));
+}
+function myErr(payload: Uint8Array): Error {
+  const dv = new DataView(payload.buffer, payload.byteOffset, payload.length);
+  const code = dv.getUint16(1, true);
+  const msg = Buffer.from(payload.subarray(9)).toString("utf8");
+  return new Error(`MySQL error ${code}: ${msg}`);
+}
+function lenencRead(b: Uint8Array, off: number): { value: bigint | null; next: number } {
+  const first = b[off];
+  if (first < 0xfb) return { value: BigInt(first), next: off + 1 };
+  if (first === 0xfb) return { value: null, next: off + 1 };
+  if (first === 0xfc) return { value: BigInt(b[off + 1] | (b[off + 2] << 8)), next: off + 3 };
+  if (first === 0xfd) return { value: BigInt(b[off + 1] | (b[off + 2] << 8) | (b[off + 3] << 16)), next: off + 4 };
+  let v = 0n;
+  for (let i = 0; i < 8; i++) v |= BigInt(b[off + 1 + i]) << BigInt(8 * i);
+  return { value: v, next: off + 9 };
+}
+function lenencStr(b: Uint8Array, off: number): { value: string | null; next: number } {
+  const { value, next } = lenencRead(b, off);
+  if (value === null) return { value: null, next };
+  const len = Number(value);
+  return { value: Buffer.from(b.subarray(next, next + len)).toString("utf8"), next: next + len };
+}
+function lenencIntBytes(v: number): Uint8Array {
+  if (v < 251) return new Uint8Array([v]);
+  if (v < 65536) return new Uint8Array([0xfc, v & 0xff, (v >> 8) & 0xff]);
+  if (v < 16777216) return new Uint8Array([0xfd, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff]);
+  const b = new Uint8Array(9);
+  b[0] = 0xfe;
+  let x = BigInt(v);
+  for (let i = 0; i < 8; i++) { b[1 + i] = Number(x & 0xffn); x >>= 8n; }
+  return b;
+}
+export function myConnect(host: string, port: number, user: string, password: string, database: string): MyState {
+  const fd = sockConnect(host, port);
+  const reader = new FdReader(fd);
+  try {
+    const greeting = myReadPacket(reader);
+    if (greeting[0] === 0xff) throw myErr(greeting);
+    let off = 1;
+    const nul = greeting.indexOf(0, off);
+    off = nul + 1 + 4;
+    const part1 = greeting.subarray(off, off + 8);
+    off += 8 + 1;
+    const capLow = greeting[off] | (greeting[off + 1] << 8);
+    void capLow;
+    off += 2 + 1 + 2 + 2;
+    const authLen = greeting[off];
+    off += 1 + 10;
+    const part2len = Math.max(13, authLen - 8);
+    const part2raw = greeting.subarray(off, off + part2len);
+    off += part2len;
+    let plugin = "mysql_native_password";
+    if (off < greeting.length) {
+      const end = greeting.indexOf(0, off);
+      const p = Buffer.from(greeting.subarray(off, end < 0 ? greeting.length : end)).toString("utf8");
+      if (p) plugin = p;
+    }
+    void capLow;
+    const scrambleEnd = part2raw.indexOf(0);
+    const scramble = concatBytes([new Uint8Array(part1), new Uint8Array(scrambleEnd < 0 ? part2raw : part2raw.subarray(0, scrambleEnd))]);
+    const doLogin = (pluginName: string, scr: Uint8Array, seq: number): Uint8Array => {
+      const token = myAuthToken(pluginName, password, scr);
+      const flags = 0x0200 | 0x8000 | 0x00080000 | (database ? 0x0008 : 0);
+      const head = new Uint8Array(32);
+      const dv = new DataView(head.buffer);
+      dv.setUint32(0, flags, true);
+      dv.setUint32(4, 1024 * 1024, true);
+      head[8] = 33;
+      const parts: Uint8Array[] = [head, cstrBytes(user), lenencIntBytes(token.length), token];
+      if (database) parts.push(cstrBytes(database));
+      parts.push(cstrBytes(pluginName));
+      const payload = concatBytes(parts);
+      mySendPacket(fd, seq, payload);
+      return myReadPacket(reader);
+    };
+    let resp = doLogin(plugin, scramble, 1);
+    let seq = 2;
+    for (;;) {
+      if (resp[0] === 0x00) return { fd, reader };
+      if (resp[0] === 0xff) throw myErr(resp);
+      if (resp[0] === 0xfe) {
+        // auth switch request
+        const end = resp.indexOf(0, 1);
+        const newPlugin = Buffer.from(resp.subarray(1, end)).toString("utf8") || "mysql_native_password";
+        let data = resp.subarray(end + 1);
+        const dnul = data.indexOf(0);
+        if (dnul >= 0) data = data.subarray(0, dnul);
+        const token = myAuthToken(newPlugin, password, new Uint8Array(data));
+        mySendPacket(fd, seq, concatBytes([lenencIntBytes(token.length), token]));
+        seq++;
+        resp = myReadPacket(reader);
+        continue;
+      }
+      if (resp[0] === 0x01 && resp[1] === 3) {
+        // caching_sha2 fast-path success: next packet is OK
+        resp = myReadPacket(reader);
+        seq++;
+        continue;
+      }
+      if (resp[0] === 0x01 && resp[1] === 4) {
+        throw new Error("MySQL caching_sha2_password full authentication (RSA/TLS) is not supported on this backend; use mysql_native_password or a cached-credential login");
+      }
+      throw new Error("unexpected MySQL handshake response");
+    }
+  } catch (e) {
+    try { sockClose(fd); } catch { /* ignore */ }
+    throw e;
+  }
+}
+export function myTextQuery(state: MyState, sql: string): { rows: Map<string, any>[]; affected: number } {
+  mySendPacket(state.fd, 0, concatBytes([new Uint8Array([0x03]), Buffer.from(sql, "utf8")]));
+  let pkt = myReadPacket(state.reader);
+  if (pkt[0] === 0xff) throw myErr(pkt);
+  if (pkt[0] === 0x00) {
+    const { value } = lenencRead(pkt, 1);
+    return { rows: [], affected: value === null ? 0 : Number(value) };
+  }
+  const colCount = Number(lenencRead(pkt, 0).value ?? 0);
+  const fields: string[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const def = myReadPacket(state.reader);
+    let off = 0;
+    let name = "";
+    for (let f = 0; f < 6; f++) {
+      const { value, next } = lenencStr(def, off);
+      off = next;
+      if (f === 4) name = value ?? "";
+    }
+    fields.push(name);
+  }
+  // EOF after column definitions (unless deprecate-eof)
+  pkt = myReadPacket(state.reader);
+  if (pkt[0] === 0xff) throw myErr(pkt);
+  const rows: Map<string, any>[] = [];
+  for (;;) {
+    pkt = myReadPacket(state.reader);
+    if (pkt[0] === 0xff) throw myErr(pkt);
+    if (pkt[0] === 0xfe && pkt.length < 9) break;
+    if (pkt[0] === 0x00 && rows.length > 0 && pkt.length < 9 && colCount === 0) break;
+    // A terminating OK packet in deprecate-eof mode also starts 0x00 but follows rows;
+    // text rows never start with 0x00 as first lenenc length unless first column empty
+    // and second byte... servers without CLIENT_DEPRECATE_EOF send EOF (0xfe), handled above.
+    let off = 0;
+    const row = new Map<string, any>();
+    for (let c = 0; c < colCount; c++) {
+      const { value, next } = lenencStr(pkt, off);
+      off = next;
+      row.set(fields[c] ?? `col${c}`, value === null ? makeVariant("Null", []) : makeVariant("Str", [value]));
+    }
+    rows.push(row);
+  }
+  return { rows, affected: rows.length };
 }
 
 export class VM {
@@ -1088,6 +1662,11 @@ export class VM {
     return v;
   }
 
+  fdOf(v: any, want: string, fn: CompiledFn, ip: number): any {
+    if (!v || typeof v !== "object" || v.$t !== want) return this.trap(`expected a ${want} value`, fn, ip);
+    return v.fd;
+  }
+
   lenOf(obj: any, fn: CompiledFn, ip: number): number {
     if (Array.isArray(obj)) return obj.length;
     if (obj instanceof Map) return obj.size;
@@ -1197,7 +1776,7 @@ export class VM {
     if (this.opts.denyExec && name === "run_command") {
       return this.trap("capability denied: process execution blocked by --deny-exec", fn, ip);
     }
-    if (this.opts.denyNet && (name === "http_get" || name === "http_post")) {
+    if (this.opts.denyNet && ["http_get", "http_post", "tcp_connect", "tcp_listen", "tcp_accept", "tcp_send", "tcp_recv", "udp_bind", "udp_send", "udp_recv", "udp_recv_from", "pg_connect", "pg_query", "pg_exec", "my_connect", "my_query", "my_exec"].includes(name)) {
       return this.trap("capability denied: network access blocked by --deny-net", fn, ip);
     }
     switch (name) {
@@ -1392,6 +1971,117 @@ export class VM {
         return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
       }
       case "redirect": return { $t: "Response", status: 302, body: "", contentType: "text/plain; charset=utf-8", headers: { Location: String(args[0] ?? "") } };
+      case "tcp_connect": {
+        try { return makeVariant("Ok", [{ $t: "Tcp", fd: sockConnect(String(args[0] ?? "127.0.0.1"), Math.trunc(Number(args[1]) || 0)) }]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "tcp_listen": {
+        try { return makeVariant("Ok", [{ $t: "TcpListener", fd: sockListen(Math.trunc(Number(args[0]) || 0)) }]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "tcp_accept": {
+        const lfd = this.fdOf(args[0], "TcpListener", fn, ip);
+        try { return makeVariant("Ok", [{ $t: "Tcp", fd: sockAccept(lfd) }]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "tcp_send": {
+        const fd = this.fdOf(args[0], "Tcp", fn, ip);
+        const bytes = Buffer.from(String(args[1] ?? ""), "utf8");
+        try { sockSendAll(fd, bytes); return makeVariant("Ok", [bytes.length]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "tcp_recv": {
+        const fd = this.fdOf(args[0], "Tcp", fn, ip);
+        const max = Math.max(1, Math.trunc(Number(args[1]) || 4096));
+        try { const r = sockRecv(fd, max); return makeVariant("Ok", [Buffer.from(r.data).toString("utf8")]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "tcp_close": {
+        const v = args[0];
+        if (v && typeof v === "object" && (v.$t === "Tcp" || v.$t === "TcpListener" || v.$t === "Udp")) sockClose(v.fd);
+        return null;
+      }
+      case "udp_bind": {
+        try { return makeVariant("Ok", [{ $t: "Udp", fd: sockUdpBind(Math.trunc(Number(args[0]) || 0)) }]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "udp_send": {
+        const fd = this.fdOf(args[0], "Udp", fn, ip);
+        const bytes = Buffer.from(String(args[3] ?? ""), "utf8");
+        try { sockUdpSend(fd, String(args[1] ?? "127.0.0.1"), Math.trunc(Number(args[2]) || 0), bytes); return makeVariant("Ok", [bytes.length]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "udp_recv": {
+        const fd = this.fdOf(args[0], "Udp", fn, ip);
+        try { const r = sockUdpRecvFrom(fd, Math.max(1, Math.trunc(Number(args[1]) || 4096))); return makeVariant("Ok", [Buffer.from(r.data).toString("utf8")]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "udp_recv_from": {
+        const fd = this.fdOf(args[0], "Udp", fn, ip);
+        try {
+          const r = sockUdpRecvFrom(fd, Math.max(1, Math.trunc(Number(args[1]) || 4096)));
+          const m = new Map<string, any>();
+          m.set("data", makeVariant("Str", [Buffer.from(r.data).toString("utf8")]));
+          m.set("host", makeVariant("Str", [r.host]));
+          m.set("port", makeVariant("Num", [r.port]));
+          return makeVariant("Ok", [m]);
+        } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "multipart_parse": return parseMultipart(String(args[0] ?? ""), String(args[1] ?? ""));
+      case "pg_connect": {
+        try {
+          const p = pgConnParams(String(args[0] ?? ""));
+          return makeVariant("Ok", [{ $t: "Pg", state: pgConnect(p.host, p.port, p.user, p.password, p.database) }]);
+        } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "pg_query": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "Pg") return this.trap("pg_query() expects a Pg connection from pg_connect()", fn, ip);
+        try { return makeVariant("Ok", [pgSimpleQuery(v.state, String(args[1] ?? "")).rows]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "pg_exec": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "Pg") return this.trap("pg_exec() expects a Pg connection from pg_connect()", fn, ip);
+        try { return makeVariant("Ok", [pgSimpleQuery(v.state, String(args[1] ?? "")).affected]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "pg_close": {
+        const v = args[0];
+        if (v && typeof v === "object" && v.$t === "Pg") {
+          try { pgSendMsg(v.state.fd, "X", new Uint8Array(0)); } catch { /* ignore */ }
+          sockClose(v.state.fd);
+        }
+        return null;
+      }
+      case "my_connect": {
+        try {
+          const raw = String(args[0] ?? "");
+          const p = pgConnParams(raw);
+          const hasDb = /\b(?:dbname|database)=/.test(raw);
+          return makeVariant("Ok", [{ $t: "My", state: myConnect(p.host, p.port === 5432 ? 3306 : p.port, p.user, p.password, hasDb ? p.database : "") }]);
+        } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "my_query": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "My") return this.trap("my_query() expects a My connection from my_connect()", fn, ip);
+        try { return makeVariant("Ok", [myTextQuery(v.state, String(args[1] ?? "")).rows]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "my_exec": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "My") return this.trap("my_exec() expects a My connection from my_connect()", fn, ip);
+        try { return makeVariant("Ok", [myTextQuery(v.state, String(args[1] ?? "")).affected]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "my_close": {
+        const v = args[0];
+        if (v && typeof v === "object" && v.$t === "My") {
+          try { mySendPacket(v.state.fd, 0, new Uint8Array([0x01])); } catch { /* ignore */ }
+          sockClose(v.state.fd);
+        }
+        return null;
+      }
       case "env": return process.env[String(args[0] ?? "")] ?? "";
       case "env_or": { const v = process.env[String(args[0] ?? "")]; return v === undefined ? String(args[1] ?? "") : v; }
       case "time_ms": return Date.now();

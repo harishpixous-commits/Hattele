@@ -3,7 +3,7 @@
 //   hattele run <file.ht> [--release] [--no-verify] [--strict] [-- args...]
 //   hattele check <files...> [--json] [--strict]
 //   hattele verify <file.ht> [--json]
-//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module)
+//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; wasm: WASI binary)
 //   hattele fmt <file.ht | -> [--check]
 //   hattele repl
 //   hattele debug <file.ht>          interactive VM debugger (break/step/print)
@@ -307,7 +307,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -346,7 +346,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -377,6 +377,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "--cases") f.casesFile = argv[++i] ?? null;
     else if (a.startsWith("--cases=")) f.casesFile = a.slice("--cases=".length);
     else if (a === "--bench") f.harnessBench = true;
+    else if (a === "--coverage") f.coverage = true;
     else if (a === "--triple") f.triple = argv[++i] ?? null;
     else if (a.startsWith("--triple=")) f.triple = a.slice("--triple=".length);
     else if (a === "--runs") f.fuzzRuns = parseInt(argv[++i] ?? "", 10) || null;
@@ -606,6 +607,14 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
     writeFileSync(out, transpile(res.program, res.checker!, { sourceName: basename(file), library: flags.library }));
     console.log(`built ${out} (native JS backend, ${res.hash})`);
     return 0;
+  }
+  if (flags.target === "wasm") {
+    const { transpileRust } = await import("./rust-transpiler.ts");
+    const rs = transpileRust(res.program, res.checker!);
+    const out = flags.out ?? file.replace(/\.ht$/, ".wasm");
+    const code = await buildAotBinary(rs, out, res.hash, "wasm32-wasip1");
+    if (code === 0) console.log(`built ${out} (WebAssembly WASI binary, ${res.hash})`);
+    return code;
   }
   if (flags.target === "rust" || flags.aot) {
     const { transpileRust } = await import("./rust-transpiler.ts");
@@ -1116,6 +1125,8 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
     return 0;
   }
   const results: { name: string; ok: boolean; ms: number; error?: string }[] = [];
+  let covHits: Set<string> | null = null;
+  if (flags.coverage && flags.native) process.stderr.write("note: --coverage runs on the VM backend; ignoring --native for coverage accounting\n");
   if (flags.native) {
     const transpile = await loadTranspile();
     const dir = join(process.cwd(), ".hattele-test");
@@ -1142,7 +1153,12 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
       results.push({ name: node.name, ok, ms, error: firstErr });
     }
   } else {
-    const vm = new VM(res.bundle!, { args: [], ...vmOptsFromFlags(flags) });
+    covHits = new Set<string>();
+    const covSet = covHits;
+    const vm = new VM(res.bundle!, {
+      args: [], ...vmOptsFromFlags(flags),
+      ...(flags.coverage ? { onStep: (info: { fn: string; line: number }) => { if (info.line > 0) covSet.add(info.fn + ":" + info.line); } } : {}),
+    });
     for (const node of tests) {
       const t0 = performance.now();
       const idx = res.bundle!.functions.findIndex((fn) => fn.node === node);
@@ -1160,14 +1176,40 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
   }
   const passed = results.filter((r) => r.ok).length;
   const failed = results.length - passed;
+  let coverage: any = undefined;
+  if (flags.coverage && covHits) {
+    const exec = new Map<string, Set<number>>();
+    for (const fn of res.bundle?.functions ?? []) {
+      const s = exec.get(fn.name) ?? new Set<number>();
+      for (const ln of fn.lines ?? []) if (ln > 0) s.add(ln);
+      exec.set(fn.name, s);
+    }
+    let total = 0;
+    let covered = 0;
+    const uncovered: { fn: string; line: number }[] = [];
+    for (const [fname, lines] of exec) {
+      for (const ln of lines) {
+        total++;
+        if (covHits.has(fname + ":" + ln)) covered++;
+        else uncovered.push({ fn: fname, line: ln });
+      }
+    }
+    coverage = {
+      percent: total ? Math.round((covered / total) * 10000) / 100 : 100,
+      covered, total,
+      uncoveredCount: uncovered.length,
+      uncovered: uncovered.slice(0, 50),
+    };
+  }
   if (flags.json) {
-    console.log(JSON.stringify({ ok: failed === 0, passed, failed, tests: results }, null, 2));
+    console.log(JSON.stringify({ ok: failed === 0, passed, failed, tests: results, ...(coverage ? { coverage } : {}) }, null, 2));
   } else {
     for (const r of results) {
       if (r.ok) console.log(`ok ${r.name} (${r.ms.toFixed(1)} ms)`);
       else console.log(`FAILED ${r.name}: ${r.error ?? "failed"}`);
     }
     console.log(`${passed} passed, ${failed} failed`);
+    if (coverage) console.log(`coverage: ${coverage.percent}% (${coverage.covered}/${coverage.total} executable lines)`);
   }
   return failed === 0 ? 0 : 1;
 }
@@ -2256,11 +2298,11 @@ function cmdSchema(): number {
       { name: "remove", synopsis: "hattele remove <dep>  (remove a dependency path from hattele.toml deps)" },
       { name: "check", synopsis: "hattele check <files...> [--json] [--strict] [--parallel]" },
       { name: "verify", synopsis: "hattele verify <file.ht> [--json]" },
-      { name: "test", synopsis: "hattele test <files...> [--native] [--json]" },
+      { name: "test", synopsis: "hattele test <files...> [--native] [--json] [--coverage]" },
       { name: "fuzz", synopsis: "hattele fuzz <file> [--runs N] [--seed N] [--json]" },
       { name: "fmt", synopsis: "hattele fmt <file.ht|-> [--check]" },
       { name: "fix", synopsis: "hattele fix <file.ht>  (auto-fix unused variables + missing effects, then format)" },
-      { name: "build", synopsis: "hattele build <file.ht> [-o out] [--exe] [--aot] [--target js|rust|browser] [--library]" },
+      { name: "build", synopsis: "hattele build <file.ht> [-o out] [--exe] [--aot] [--target js|rust|browser|wasm] [--library] [--triple <rustc-target>]" },
       { name: "package", synopsis: "hattele package <file> [--platform docker|compose|systemd|windows|aws|ecs|fly|render|nginx|shared|static|kubernetes|all] [--aot] [-o dir]" },
       { name: "deploy", synopsis: "hattele deploy <file> [--platform docker|fly] [--image name:tag]" },
       { name: "service", synopsis: "hattele service install <app.exe> [name] | uninstall [app.exe] [name]  (Windows)" },
@@ -2613,7 +2655,7 @@ Usage:
   hattele run <file.ht> [--release] [--strict] [--no-verify] [--native] [--input file] [-- args...]   (--native: JIT backend)
   hattele check <files...> [--json] [--strict]
   hattele verify <file.ht> [--json]
-  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module)
+  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; wasm: WASI binary)
   hattele fmt <file.ht | -> [--check]
   hattele repl
   hattele debug <file.ht>  interactive VM debugger (break/step/print)

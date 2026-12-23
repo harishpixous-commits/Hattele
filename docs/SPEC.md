@@ -296,15 +296,57 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     stats), `build --aot --triple <rustc-target>` cross-compilation
     pass-through, and project deps that are package directories (entry
     resolved from the dependency's own `hattele.toml`).
+  - Networking, databases, WASM, coverage (limits round):
+  - Raw sockets: `tcp_connect(host, port)` / `tcp_listen(port)` /
+    `tcp_accept(listener)` / `tcp_send(conn, str)` / `tcp_recv(conn, maxBytes)`
+    (one blocking read; empty string means peer closed) / `tcp_close(v)`;
+    `udp_bind(port)` / `udp_send(u, host, port, data)` / `udp_recv(u, max)` /
+    `udp_recv_from(u, max)` → `Map<str, Json>` `{data, host, port}`.
+    VM/JS backends use real blocking syscalls via Bun FFI (winsock/libc) —
+    numeric IPv4 or `localhost` only there (no DNS resolver); the Rust AOT
+    backend uses `std::net` (DNS names supported). All are `net` effects.
+  - HTTP/WebSocket serving now works in the **AOT backend** too (`serve` via
+    std TCP, `serve_ws`/`ws_connect`/`ws_send`/`ws_recv_async`/`ws_close` via a
+    std-only RFC 6455 implementation with SHA-1 handshake — `wss://` TLS is
+    not supported in AOT). SQLite `db_*` remains JS-backend-only in AOT
+    (no std SQLite in Rust std); use the Postgres/MySQL drivers below or
+    `--native` for embedded SQLite.
+  - PostgreSQL: `pg_connect("host=.. port=.. user=.. password=.. dbname=..")`
+    → `Result<Pg, str>`, `pg_query(pg, sql)` → rows as `Vec<Map<str, Json>>`
+    (text values, SQL NULL → `Json::Null`), `pg_exec(pg, sql)` → affected
+    rows from the command tag, `pg_close(pg)`. Wire protocol implemented
+    directly (simple query): trust, cleartext, MD5, and SCRAM-SHA-256
+    authentication. MySQL: `my_connect` (same connection-string form; default
+    port 3306, database only when dbname given), `my_query`, `my_exec`,
+    `my_close` — text protocol with `mysql_native_password` and the
+    `caching_sha2_password` fast path (full RSA/TLS auth returns a clear
+    `Err`). SQL is sent as-is (simple-query protocol): escape/validate
+    values yourself or keep SQL static — there are no bound parameters yet.
+    Live-server integration tests are env-gated (`HATTELE_PG_CONN` /
+    `HATTELE_MY_CONN`); protocol units are tested unconditionally.
+  - `multipart_parse(body, boundary)` → `Vec<Map<str,str>>` parts with
+    `name`/`filename`/`content_type`/`data` (string-based; binary payloads
+    are lossy through the UTF-8 request body — text fields and ASCII-safe
+    uploads are exact). See `examples/multipart.ht`.
+  - `build --target wasm -o app.wasm`: compiles the Rust prelude for
+    `wasm32-wasip1` (requires `rustup target add wasm32-wasip1`); run it with
+    any WASI runtime (wasmtime, Node `node:wasi`). Pure-compute/CLI programs
+    run identically; socket/process/filesystem calls trap or fail at runtime
+    under WASI as the host allows. Browser JS library builds
+    (`--target browser`) remain the frontend path.
+  - `hattele test --coverage [--json]`: VM line coverage from executed
+    bytecode lines (percent + covered/total + uncovered `fn:line` list;
+    `--native` coverage is reported as unsupported and falls back to VM
+    accounting).
   - Known gaps / roadmap (honest): no central package registry or semver
     lockfile yet (path deps via `hattele.toml` today, `add`/`remove` manage
-    them); no WASM target (browser JS library builds today); SQLite is the
-    bundled database (no Postgres/MySQL drivers yet); no raw TCP/UDP sockets
-    or multipart/form-data parsing; no `macro_rules` user macros (built-in
-    macros only — `clone`/`==`/debug printing are structural, so `#[derive]`
-    would be a no-op and is not needed); no line-coverage report for
-    `hattele test` yet (use `profile`/`mem`/`harness`); HashSet equality is
-    not order-insensitive (use `union`/`intersection`/`difference`/`contains`).
+    them); no native GUI/mobile bindings and no GPU/ML runtime; no
+    `macro_rules` user macros (built-in macros only — `clone`/`==`/debug
+    printing are structural, so `#[derive]` would be a no-op and is not
+    needed); HashSet equality is not order-insensitive (use
+    `union`/`intersection`/`difference`/`contains`); TLS (`https`/`wss`)
+    clients are JS-backend (fetch/WebSocket) only. Verification remains
+    obligation-level (proved/failed/unknown), not machine-code proof.
 - `schema`: prints the machine-readable language schema (commands, builtins,
   types, effects, smart-memory APIs, harness, diagnostic codes) as JSON for agent tooling.
 - `fix <file>`: auto-fixes `unused-variable` (rename to `_name`) and

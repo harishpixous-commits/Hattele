@@ -4,12 +4,17 @@
 // convention). Build with: hattele build --target rust  (emits .rs)
 //                          hattele build --aot        (invokes rustc)
 // Closures dispatch through a generated __call_fn table; method calls use
-// a generated __dispatch_method table. serve/db_*/websocket/gzip/regex
-// are unavailable in AOT (clear runtime errors) - use --native there.
+// a generated __dispatch_method table. AOT supports serve/serve_ws/ws_*,
+// raw TCP/UDP, pg_*/my_* wire drivers, and multipart parsing (std only).
+// Still JS-backend-only in AOT: SQLite db_*/gzip/regex (clear runtime
+// errors) - use --native there. --target wasm compiles the same prelude
+// for wasm32-wasip1 (socket/process calls limited by the WASI host).
 
 const RUST_PRELUDE = String.raw`
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -117,6 +122,925 @@ fn __pool_put(p: &V, v: V, line: i64) -> V {
     }
 }
 fn __pool_size(p: &V, line: i64) -> V { __smart_check(p, "Pool", "pool_size", line); if let V::Obj(o) = p { V::Int(o.borrow().items.len() as i64) } else { V::Int(0) } }
+// ---- hash helpers (MD5 for PG auth, SHA1 for MySQL/WS) ----
+fn __md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+    let bitlen = (data.len() as u64).wrapping_mul(8);
+    let mut msg: Vec<u8> = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_le_bytes());
+    for chunk in msg.chunks(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 { m[i] = u32::from_le_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]); }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let k = (((i as f64 + 1.0).sin().abs()) * 4294967296.0) as u32;
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = f.wrapping_add(a).wrapping_add(k).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+fn __md5_hex(data: &[u8]) -> String { __hex(&__md5(data)) }
+fn __sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bitlen = (data.len() as u64).wrapping_mul(8);
+    let mut msg: Vec<u8> = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]); }
+        for i in 16..80 { w[i] = (w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]).rotate_left(1); }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let tmp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for i in 0..5 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+fn __pbkdf2_sha256(password: &[u8], salt: &[u8], iter: i64) -> [u8; 32] {
+    let mut first: Vec<u8> = salt.to_vec();
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = __hmac_sha256(password, &first);
+    let mut out = u;
+    let mut i = 1i64;
+    while i < iter {
+        u = __hmac_sha256(password, &u);
+        for j in 0..32 { out[j] ^= u[j]; }
+        i += 1;
+    }
+    out
+}
+// ---- raw TCP/UDP + database wire protocols (std-only, AOT) ----
+thread_local! {
+    static __TCP_STREAMS: RefCell<HashMap<usize, TcpStream>> = RefCell::new(HashMap::new());
+    static __TCP_LISTENERS: RefCell<HashMap<usize, TcpListener>> = RefCell::new(HashMap::new());
+    static __UDP_SOCKS: RefCell<HashMap<usize, UdpSocket>> = RefCell::new(HashMap::new());
+    static __PG_CONNS: RefCell<HashMap<usize, PgConn>> = RefCell::new(HashMap::new());
+    static __MY_CONNS: RefCell<HashMap<usize, TcpStream>> = RefCell::new(HashMap::new());
+    static __WS_CONNS: RefCell<HashMap<usize, WsConn>> = RefCell::new(HashMap::new());
+    static __NEXT_ID: RefCell<usize> = RefCell::new(1);
+}
+struct PgConn { stream: TcpStream }
+struct WsConn { stream: TcpStream, buf: Vec<u8> }
+fn __next_id() -> usize { __NEXT_ID.with(|n| { let mut n = n.borrow_mut(); let id = *n; *n += 1; id }) }
+fn __handle_id(v: &V) -> usize { match __get_field(v, "id", 0) { V::Int(i) => i as usize, _ => 0 } }
+fn __handle_obj(kind: &str, id: usize) -> V { __objv(kind, vec![("id".to_string(), V::Int(id as i64))]) }
+fn __tcp_connect_v(host: &str, port: i64) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    match TcpStream::connect((host, port as u16)) {
+        Ok(s) => { let id = __next_id(); __TCP_STREAMS.with(|m| { m.borrow_mut().insert(id, s); }); __result_ok(__handle_obj("Tcp", id)) }
+        Err(e) => __result_err(&format!("connect failed: {}:{} ({})", host, port, e)),
+    }
+}
+fn __tcp_listen_v(port: i64) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    match TcpListener::bind(("0.0.0.0", port as u16)) {
+        Ok(l) => { let id = __next_id(); __TCP_LISTENERS.with(|m| { m.borrow_mut().insert(id, l); }); __result_ok(__handle_obj("TcpListener", id)) }
+        Err(e) => __result_err(&format!("bind failed on port {} ({})", port, e)),
+    }
+}
+fn __tcp_take(v: &V) -> Option<(usize, TcpStream)> {
+    let id = __handle_id(v);
+    __TCP_STREAMS.with(|m| m.borrow_mut().remove(&id).map(|s| (id, s)))
+}
+fn __tcp_put(id: usize, s: TcpStream) { __TCP_STREAMS.with(|m| { m.borrow_mut().insert(id, s); }); }
+fn __tcp_accept_v(lv: &V) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let lid = __handle_id(lv);
+    let listener = __TCP_LISTENERS.with(|m| m.borrow_mut().remove(&lid));
+    let listener = match listener { Some(l) => l, None => return __result_err("accept on a closed TcpListener") };
+    let res = listener.accept();
+    __TCP_LISTENERS.with(|m| { m.borrow_mut().insert(lid, listener); });
+    match res {
+        Ok((s, _)) => { let id = __next_id(); __TCP_STREAMS.with(|m| { m.borrow_mut().insert(id, s); }); __result_ok(__handle_obj("Tcp", id)) }
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __tcp_send_v(v: &V, data: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let (id, mut s) = match __tcp_take(v) { Some(pair) => pair, None => return __result_err("tcp_send on a closed Tcp connection") };
+    let res = s.write_all(data.as_bytes()).and_then(|_| s.flush());
+    __tcp_put(id, s);
+    match res { Ok(()) => __result_ok(V::Int(data.len() as i64)), Err(e) => __result_err(&e.to_string()) }
+}
+fn __tcp_recv_v(v: &V, max: i64) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let (id, mut s) = match __tcp_take(v) { Some(pair) => pair, None => return __result_err("tcp_recv on a closed Tcp connection") };
+    let cap = if max < 1 { 4096usize } else { max as usize };
+    let mut buf = vec![0u8; cap];
+    let res = s.read(&mut buf);
+    __tcp_put(id, s);
+    match res {
+        Ok(n) => __result_ok(V::Str(String::from_utf8_lossy(&buf[..n]).to_string())),
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __net_close_v(v: &V) -> V {
+    let id = __handle_id(v);
+    let kind = __type_name(v);
+    match kind.as_str() {
+        "Tcp" => { __TCP_STREAMS.with(|m| { m.borrow_mut().remove(&id); }); }
+        "TcpListener" => { __TCP_LISTENERS.with(|m| { m.borrow_mut().remove(&id); }); }
+        "Udp" => { __UDP_SOCKS.with(|m| { m.borrow_mut().remove(&id); }); }
+        "Pg" => {
+            __PG_CONNS.with(|m| {
+                if let Some(mut c) = m.borrow_mut().remove(&id) {
+                    let _ = c.stream.write_all(&[b'X', 0, 0, 0, 4]);
+                    let _ = c.stream.flush();
+                }
+            });
+        }
+        "My" => {
+            __MY_CONNS.with(|m| {
+                if let Some(mut s) = m.borrow_mut().remove(&id) {
+                    let _ = s.write_all(&[1, 0, 0, 0, 1]);
+                    let _ = s.flush();
+                }
+            });
+        }
+        "Ws" => { __ws_close_id(id); }
+        _ => {}
+    }
+    V::Null
+}
+fn __udp_bind_v(port: i64) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    match UdpSocket::bind(("0.0.0.0", port as u16)) {
+        Ok(s) => { let id = __next_id(); __UDP_SOCKS.with(|m| { m.borrow_mut().insert(id, s); }); __result_ok(__handle_obj("Udp", id)) }
+        Err(e) => __result_err(&format!("udp bind failed on port {} ({})", port, e)),
+    }
+}
+fn __udp_send_v(v: &V, host: &str, port: i64, data: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let res = __UDP_SOCKS.with(|m| {
+        let map = m.borrow();
+        match map.get(&id) { Some(s) => s.send_to(data.as_bytes(), (host, port as u16)).map(|n| n as i64), None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "udp_send on a closed Udp socket")) }
+    });
+    match res { Ok(n) => __result_ok(V::Int(n)), Err(e) => __result_err(&e.to_string()) }
+}
+fn __udp_recv_from_v(v: &V, max: i64) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let cap = if max < 1 { 4096usize } else { max as usize };
+    let mut buf = vec![0u8; cap];
+    let res = __UDP_SOCKS.with(|m| {
+        let map = m.borrow();
+        match map.get(&id) { Some(s) => s.recv_from(&mut buf), None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "udp_recv on a closed Udp socket")) }
+    });
+    match res {
+        Ok((n, addr)) => {
+            let m = __map_new();
+            __map_insert(&m, V::Str("data".to_string()), __variant("Str", vec![V::Str(String::from_utf8_lossy(&buf[..n]).to_string())]));
+            __map_insert(&m, V::Str("host".to_string()), __variant("Str", vec![V::Str(addr.ip().to_string())]));
+            __map_insert(&m, V::Str("port".to_string()), __variant("Num", vec![V::Int(addr.port() as i64)]));
+            __result_ok(m)
+        }
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __udp_recv_v(v: &V, max: i64) -> V {
+    match __udp_recv_from_v(v, max) {
+        ok @ V::Obj(_) => {
+            // unwrap Ok(Map) -> Ok(data string); Err passes through
+            let inner = match &ok { V::Obj(o) if o.borrow().variant && o.borrow().name == "Ok" => o.borrow().items.get(0).cloned(), _ => None };
+            match inner {
+                Some(mapv) => match __map_get(&mapv, &V::Str("data".to_string())) {
+                    Some(jv) => {
+                        let s = match &jv { V::Obj(o) if o.borrow().variant => o.borrow().items.get(0).cloned().unwrap_or(V::Null), _ => V::Null };
+                        __result_ok(s)
+                    }
+                    None => __result_ok(V::Str(String::new())),
+                },
+                None => ok,
+            }
+        }
+        other => other,
+    }
+}
+struct DbParams { host: String, port: i64, user: String, password: String, database: String, has_port: bool, has_db: bool }
+fn __db_params(s: &str) -> DbParams {
+    let mut p = DbParams { host: "127.0.0.1".to_string(), port: 5432, user: "postgres".to_string(), password: String::new(), database: String::new(), has_port: false, has_db: false };
+    for tok in s.split_whitespace() {
+        if let Some(eq) = tok.find('=') {
+            if eq == 0 { continue; }
+            let (k, v) = (&tok[..eq], &tok[eq + 1..]);
+            match k {
+                "host" => p.host = v.to_string(),
+                "user" => p.user = v.to_string(),
+                "password" => p.password = v.to_string(),
+                "port" => { p.port = v.parse().unwrap_or(5432); p.has_port = true; }
+                "dbname" | "database" => { p.database = v.to_string(); p.has_db = true; }
+                _ => {}
+            }
+        }
+    }
+    if p.database.is_empty() { p.database = p.user.clone(); }
+    p
+}
+fn __pg_read_msg(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
+    let mut head = [0u8; 5];
+    stream.read_exact(&mut head).map_err(|e| e.to_string())?;
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if len < 4 || len > 64 * 1024 * 1024 { return Err("invalid PostgreSQL message length".to_string()); }
+    let mut payload = vec![0u8; len - 4];
+    stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+    Ok((head[0], payload))
+}
+fn __pg_send_msg(stream: &mut TcpStream, ty: u8, payload: &[u8]) -> Result<(), String> {
+    let mut out: Vec<u8> = Vec::with_capacity(payload.len() + 5);
+    out.push(ty);
+    out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    stream.write_all(&out).and_then(|_| stream.flush()).map_err(|e| e.to_string())
+}
+fn __pg_cstr(s: &str) -> Vec<u8> { let mut v = s.as_bytes().to_vec(); v.push(0); v }
+fn __pg_err_text(payload: &[u8]) -> String {
+    let mut msg = String::new();
+    let mut i = 0usize;
+    while i < payload.len() && payload[i] != 0 {
+        let code = payload[i];
+        let end = payload[i + 1..].iter().position(|b| *b == 0).map(|p| i + 1 + p).unwrap_or(payload.len());
+        if code == b'M' && msg.is_empty() { msg = String::from_utf8_lossy(&payload[i + 1..end]).to_string(); }
+        i = end + 1;
+    }
+    if msg.is_empty() { "PostgreSQL error".to_string() } else { msg }
+}
+fn __pg_connect_inner(p: &DbParams) -> Result<usize, String> {
+    let mut stream = TcpStream::connect((p.host.as_str(), p.port as u16)).map_err(|e| format!("connect failed: {}:{} ({})", p.host, p.port, e))?;
+    let mut params: Vec<u8> = Vec::new();
+    params.extend(__pg_cstr("user"));
+    params.extend(__pg_cstr(&p.user));
+    params.extend(__pg_cstr("database"));
+    params.extend(__pg_cstr(&p.database));
+    params.push(0);
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(&((params.len() + 8) as u32).to_be_bytes());
+    body.extend_from_slice(&196608u32.to_be_bytes());
+    body.extend_from_slice(&params);
+    stream.write_all(&body).map_err(|e| e.to_string())?;
+    let mut client_nonce = String::new();
+    let mut client_first_bare = String::new();
+    let mut auth_message = String::new();
+    let mut salted: Option<[u8; 32]> = None;
+    loop {
+        let (ty, payload) = __pg_read_msg(&mut stream)?;
+        if ty == b'R' {
+            let code = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            match code {
+                0 => {}
+                3 => { __pg_send_msg(&mut stream, b'p', &__pg_cstr(&p.password))?; }
+                5 => {
+                    let salt = &payload[4..8];
+                    let inner = __md5_hex(format!("{}{}", p.password, p.user).as_bytes());
+                    let mut outer_in = inner.as_bytes().to_vec();
+                    outer_in.extend_from_slice(salt);
+                    __pg_send_msg(&mut stream, b'p', &__pg_cstr(&format!("md5{}", __md5_hex(&outer_in))))?;
+                }
+                10 => {
+                    client_nonce = __b64_encode(&__random_bytes(18));
+                    let esc_user = p.user.replace('=', "=3D").replace(',', "=2C");
+                    client_first_bare = format!("n={},r={}", esc_user, client_nonce);
+                    let gs2 = format!("n,,{}", client_first_bare);
+                    let mut pl = __pg_cstr("SCRAM-SHA-256");
+                    pl.extend_from_slice(&(gs2.len() as i32).to_be_bytes());
+                    pl.extend_from_slice(gs2.as_bytes());
+                    __pg_send_msg(&mut stream, b'p', &pl)?;
+                }
+                11 => {
+                    let server_first = String::from_utf8_lossy(&payload[4..]).to_string();
+                    let mut combined = String::new();
+                    let mut salt_b64 = String::new();
+                    let mut iter: i64 = 4096;
+                    for kv in server_first.split(',') {
+                        if let Some(eq) = kv.find('=') {
+                            match &kv[..eq] {
+                                "r" => combined = kv[eq + 1..].to_string(),
+                                "s" => salt_b64 = kv[eq + 1..].to_string(),
+                                "i" => iter = kv[eq + 1..].parse().unwrap_or(4096),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !combined.starts_with(&client_nonce) { return Err("SCRAM server nonce mismatch".to_string()); }
+                    let salt = __b64_decode(&salt_b64).unwrap_or_default();
+                    let salted_pw = __pbkdf2_sha256(p.password.as_bytes(), &salt, iter);
+                    salted = Some(salted_pw);
+                    let client_key = __hmac_sha256(&salted_pw, b"Client Key");
+                    let stored_key = __sha256(&client_key);
+                    let client_final_no_proof = format!("c=biws,r={}", combined);
+                    auth_message = format!("{},{},{}", client_first_bare, server_first, client_final_no_proof);
+                    let client_sig = __hmac_sha256(&stored_key, auth_message.as_bytes());
+                    let mut proof = [0u8; 32];
+                    for i in 0..32 { proof[i] = client_key[i] ^ client_sig[i]; }
+                    __pg_send_msg(&mut stream, b'p', format!("{},p={}", client_final_no_proof, __b64_encode(&proof)).as_bytes())?;
+                }
+                12 => {
+                    let salted_pw = match salted { Some(s) => s, None => return Err("SCRAM state error".to_string()) };
+                    let server_final = String::from_utf8_lossy(&payload[4..]).to_string();
+                    let mut vsig = String::new();
+                    let mut ebind = String::new();
+                    for kv in server_final.split(',') {
+                        if let Some(eq) = kv.find('=') {
+                            if &kv[..eq] == "v" { vsig = kv[eq + 1..].to_string(); }
+                            if &kv[..eq] == "e" { ebind = kv[eq + 1..].to_string(); }
+                        }
+                    }
+                    if !ebind.is_empty() { return Err(format!("SCRAM authentication failed: {}", ebind)); }
+                    let server_key = __hmac_sha256(&salted_pw, b"Server Key");
+                    let expected = __b64_encode(&__hmac_sha256(&server_key, auth_message.as_bytes()));
+                    if vsig != expected { return Err("SCRAM server signature mismatch".to_string()); }
+                }
+                _ => return Err(format!("unsupported PostgreSQL authentication method {}", code)),
+            }
+        } else if ty == b'E' {
+            let text = __pg_err_text(&payload);
+            loop { let (t2, _) = __pg_read_msg(&mut stream)?; if t2 == b'Z' { break; } }
+            return Err(text);
+        } else if ty == b'Z' {
+            let id = __next_id();
+            __PG_CONNS.with(|m| { m.borrow_mut().insert(id, PgConn { stream }); });
+            return Ok(id);
+        }
+    }
+}
+fn __pg_connect_v(s: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let p = __db_params(s);
+    match __pg_connect_inner(&p) { Ok(id) => __result_ok(__handle_obj("Pg", id)), Err(e) => __result_err(&e) }
+}
+fn __pg_query_inner(stream: &mut TcpStream, sql: &str) -> Result<(Vec<V>, i64), String> {
+    __pg_send_msg(stream, b'Q', &__pg_cstr(sql))?;
+    let mut fields: Vec<String> = Vec::new();
+    let mut rows: Vec<V> = Vec::new();
+    let mut affected: i64 = 0;
+    let mut err_text = String::new();
+    loop {
+        let (ty, payload) = __pg_read_msg(stream)?;
+        match ty {
+            b'T' => {
+                let n = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+                let mut off = 2usize;
+                fields = Vec::new();
+                for _ in 0..n {
+                    let end = payload[off..].iter().position(|b| *b == 0).map(|p| off + p).unwrap_or(payload.len());
+                    fields.push(String::from_utf8_lossy(&payload[off..end]).to_string());
+                    off = end + 1 + 18;
+                }
+            }
+            b'D' => {
+                let n = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+                let mut off = 2usize;
+                let row = __map_new();
+                for i in 0..n {
+                    let len = i32::from_be_bytes([payload[off], payload[off + 1], payload[off + 2], payload[off + 3]]);
+                    off += 4;
+                    let fname = fields.get(i).cloned().unwrap_or_else(|| format!("col{}", i));
+                    if len < 0 {
+                        __map_insert(&row, V::Str(fname), __variant("Null", vec![]));
+                    } else {
+                        __map_insert(&row, V::Str(fname), __variant("Str", vec![V::Str(String::from_utf8_lossy(&payload[off..off + len as usize]).to_string())]));
+                        off += len as usize;
+                    }
+                }
+                rows.push(row);
+            }
+            b'C' => {
+                let tag = String::from_utf8_lossy(&payload).to_string();
+                let tag = tag.trim_matches('\0');
+                if let Some(last) = tag.split_whitespace().last() { affected = last.parse().unwrap_or(0); }
+            }
+            b'E' => { err_text = __pg_err_text(&payload); }
+            b'Z' => break,
+            _ => {}
+        }
+    }
+    if !err_text.is_empty() { return Err(err_text); }
+    Ok((rows, affected))
+}
+fn __pg_query_v(v: &V, sql: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match conn.as_mut() { Some(c) => __pg_query_inner(&mut c.stream, sql), None => return __result_err("pg_query on a closed Pg connection") };
+    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
+}
+fn __pg_exec_v(v: &V, sql: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match conn.as_mut() { Some(c) => __pg_query_inner(&mut c.stream, sql), None => return __result_err("pg_exec on a closed Pg connection") };
+    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
+}
+fn __my_read_packet(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).map_err(|e| e.to_string())?;
+        let len = (head[0] as usize) | ((head[1] as usize) << 8) | ((head[2] as usize) << 16);
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).map_err(|e| e.to_string())?;
+        out.extend_from_slice(&payload);
+        if len < 0xffffff { break; }
+    }
+    Ok(out)
+}
+fn __my_send_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) -> Result<(), String> {
+    let mut out: Vec<u8> = Vec::with_capacity(payload.len() + 4);
+    out.push((payload.len() & 0xff) as u8);
+    out.push(((payload.len() >> 8) & 0xff) as u8);
+    out.push(((payload.len() >> 16) & 0xff) as u8);
+    out.push(seq);
+    out.extend_from_slice(payload);
+    stream.write_all(&out).and_then(|_| stream.flush()).map_err(|e| e.to_string())
+}
+fn __my_err_text(payload: &[u8]) -> String {
+    if payload.len() >= 3 {
+        let code = (payload[1] as u16) | ((payload[2] as u16) << 8);
+        let msg = if payload.len() > 9 { String::from_utf8_lossy(&payload[9..]).to_string() } else { String::new() };
+        return format!("MySQL error {}: {}", code, msg);
+    }
+    "MySQL error".to_string()
+}
+fn __my_token(plugin: &str, password: &str, scramble: &[u8]) -> Vec<u8> {
+    if password.is_empty() { return Vec::new(); }
+    let xorv = |a: &[u8], b: &[u8]| -> Vec<u8> { a.iter().enumerate().map(|(i, x)| x ^ b[i % b.len()]).collect() };
+    if plugin == "caching_sha2_password" {
+        let s1 = __sha256(password.as_bytes());
+        let s2 = __sha256(&s1);
+        let mut s3in: Vec<u8> = s2.to_vec();
+        s3in.extend_from_slice(scramble);
+        let s3 = __sha256(&s3in);
+        return xorv(&s1, &s3);
+    }
+    let s1 = __sha1(password.as_bytes());
+    let s2 = __sha1(&s1);
+    let mut s3in: Vec<u8> = scramble.to_vec();
+    s3in.extend_from_slice(&s2);
+    let s3 = __sha1(&s3in);
+    xorv(&s1, &s3)
+}
+fn __lenenc_u64(b: &[u8], off: &mut usize) -> Option<u64> {
+    if *off >= b.len() { return None; }
+    let first = b[*off];
+    if first < 0xfb { *off += 1; return Some(first as u64); }
+    if first == 0xfb { *off += 1; return None; }
+    if first == 0xfc { let v = (b[*off + 1] as u64) | ((b[*off + 2] as u64) << 8); *off += 3; return Some(v); }
+    if first == 0xfd { let v = (b[*off + 1] as u64) | ((b[*off + 2] as u64) << 8) | ((b[*off + 3] as u64) << 16); *off += 4; return Some(v); }
+    let mut v: u64 = 0;
+    for i in 0..8 { v |= (b[*off + 1 + i] as u64) << (8 * i); }
+    *off += 9;
+    Some(v)
+}
+fn __lenenc_str(b: &[u8], off: &mut usize) -> Option<String> {
+    if *off >= b.len() { return None; }
+    if b[*off] == 0xfb { *off += 1; return None; }
+    let len = __lenenc_u64(b, off)? as usize;
+    if *off + len > b.len() { return None; }
+    let s = String::from_utf8_lossy(&b[*off..*off + len]).to_string();
+    *off += len;
+    Some(s)
+}
+fn __lenenc_count(b: &[u8]) -> usize {
+    let mut off = 0usize;
+    __lenenc_u64(b, &mut off).unwrap_or(0) as usize
+}
+fn __lenenc_bytes(v: usize) -> Vec<u8> {
+    if v < 251 { return vec![v as u8]; }
+    if v < 65536 { return vec![0xfc, (v & 0xff) as u8, ((v >> 8) & 0xff) as u8]; }
+    if v < 16777216 { return vec![0xfd, (v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8]; }
+    let mut out = vec![0xfe];
+    out.extend_from_slice(&(v as u64).to_le_bytes());
+    out
+}
+fn __my_connect_inner(p: &DbParams) -> Result<usize, String> {
+    let mut stream = TcpStream::connect((p.host.as_str(), p.port as u16)).map_err(|e| format!("connect failed: {}:{} ({})", p.host, p.port, e))?;
+    let greeting = __my_read_packet(&mut stream)?;
+    if !greeting.is_empty() && greeting[0] == 0xff { return Err(__my_err_text(&greeting)); }
+    let mut off = 1usize;
+    let nul = greeting[off..].iter().position(|b| *b == 0).map(|x| off + x).unwrap_or(greeting.len());
+    off = nul + 1 + 4;
+    if off + 8 > greeting.len() { return Err("malformed MySQL greeting".to_string()); }
+    let part1: Vec<u8> = greeting[off..off + 8].to_vec();
+    off += 8 + 1 + 2 + 1 + 2 + 2;
+    let auth_len = greeting[off] as usize;
+    off += 1 + 10;
+    let part2len = std::cmp::max(13, auth_len.saturating_sub(8));
+    let part2raw: Vec<u8> = greeting[off..off + part2len.min(greeting.len().saturating_sub(off))].to_vec();
+    off += part2len;
+    let mut plugin = "mysql_native_password".to_string();
+    if off < greeting.len() {
+        let end = greeting[off..].iter().position(|b| *b == 0).map(|x| off + x).unwrap_or(greeting.len());
+        let pn = String::from_utf8_lossy(&greeting[off..end]).to_string();
+        if !pn.is_empty() { plugin = pn; }
+    }
+    let part2trim: Vec<u8> = match part2raw.iter().position(|b| *b == 0) { Some(z) => part2raw[..z].to_vec(), None => part2raw };
+    let mut scramble: Vec<u8> = part1;
+    scramble.extend_from_slice(&part2trim);
+    let do_login = |stream: &mut TcpStream, plugin_name: &str, scr: &[u8], seq: u8| -> Result<Vec<u8>, String> {
+        let token = __my_token(plugin_name, &p.password, scr);
+        let flags: u32 = 0x0200 | 0x8000 | 0x00080000 | if p.has_db { 0x0008 } else { 0 };
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&flags.to_le_bytes());
+        payload.extend_from_slice(&(1024 * 1024u32).to_le_bytes());
+        payload.push(33);
+        payload.extend_from_slice(&[0u8; 23]);
+        payload.extend_from_slice(&__pg_cstr(&p.user));
+        payload.extend_from_slice(&__lenenc_bytes(token.len()));
+        payload.extend_from_slice(&token);
+        if p.has_db { payload.extend_from_slice(&__pg_cstr(&p.database)); }
+        payload.extend_from_slice(&__pg_cstr(plugin_name));
+        __my_send_packet(stream, seq, &payload)?;
+        __my_read_packet(stream)
+    };
+    let mut resp = do_login(&mut stream, &plugin.clone(), &scramble, 1)?;
+    let mut seq: u8 = 2;
+    loop {
+        if resp.is_empty() { return Err("empty MySQL handshake response".to_string()); }
+        match resp[0] {
+            0x00 => { let id = __next_id(); __MY_CONNS.with(|m| { m.borrow_mut().insert(id, stream); }); return Ok(id); }
+            0xff => return Err(__my_err_text(&resp)),
+            0xfe => {
+                let end = resp[1..].iter().position(|b| *b == 0).map(|x| x + 1).unwrap_or(resp.len());
+                let new_plugin = String::from_utf8_lossy(&resp[1..end]).to_string();
+                let pname = if new_plugin.is_empty() { "mysql_native_password".to_string() } else { new_plugin };
+                let mut data: Vec<u8> = resp[end + 1..].to_vec();
+                if let Some(z) = data.iter().position(|b| *b == 0) { data.truncate(z); }
+                let token = __my_token(&pname, &p.password, &data);
+                let mut payload = __lenenc_bytes(token.len());
+                payload.extend_from_slice(&token);
+                __my_send_packet(&mut stream, seq, &payload)?;
+                seq = seq.wrapping_add(1);
+                resp = __my_read_packet(&mut stream)?;
+            }
+            0x01 if resp.len() > 1 && resp[1] == 3 => {
+                resp = __my_read_packet(&mut stream)?;
+                seq = seq.wrapping_add(1);
+            }
+            0x01 if resp.len() > 1 && resp[1] == 4 => {
+                return Err("MySQL caching_sha2_password full authentication (RSA/TLS) is not supported on this backend; use mysql_native_password or a cached-credential login".to_string());
+            }
+            _ => return Err("unexpected MySQL handshake response".to_string()),
+        }
+    }
+}
+fn __my_connect_v(s: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let mut p = __db_params(s);
+    if !p.has_port { p.port = 3306; }
+    match __my_connect_inner(&p) { Ok(id) => __result_ok(__handle_obj("My", id)), Err(e) => __result_err(&e) }
+}
+fn __my_query_inner(stream: &mut TcpStream, sql: &str) -> Result<(Vec<V>, i64), String> {
+    let mut payload = vec![0x03u8];
+    payload.extend_from_slice(sql.as_bytes());
+    __my_send_packet(stream, 0, &payload)?;
+    let pkt = __my_read_packet(stream)?;
+    if pkt.is_empty() { return Err("empty MySQL response".to_string()); }
+    if pkt[0] == 0xff { return Err(__my_err_text(&pkt)); }
+    if pkt[0] == 0x00 {
+        let mut off = 1usize;
+        let affected = __lenenc_u64(&pkt, &mut off).unwrap_or(0) as i64;
+        return Ok((Vec::new(), affected));
+    }
+    let col_count = __lenenc_count(&pkt);
+    let mut fields: Vec<String> = Vec::new();
+    for _ in 0..col_count {
+        let def = __my_read_packet(stream)?;
+        let mut off = 0usize;
+        let mut name = String::new();
+        for f in 0..6 {
+            match __lenenc_str(&def, &mut off) {
+                Some(v) => { if f == 4 { name = v; } }
+                None => { off = def.len(); }
+            }
+        }
+        fields.push(name);
+    }
+    let term = __my_read_packet(stream)?;
+    if !term.is_empty() && term[0] == 0xff { return Err(__my_err_text(&term)); }
+    let mut rows: Vec<V> = Vec::new();
+    loop {
+        let pkt = __my_read_packet(stream)?;
+        if pkt.is_empty() { break; }
+        if pkt[0] == 0xff { return Err(__my_err_text(&pkt)); }
+        if pkt[0] == 0xfe && pkt.len() < 9 { break; }
+        let mut off = 0usize;
+        let row = __map_new();
+        for c in 0..col_count {
+            let fname = fields.get(c).cloned().unwrap_or_else(|| format!("col{}", c));
+            match __lenenc_str(&pkt, &mut off) {
+                Some(v) => { __map_insert(&row, V::Str(fname), __variant("Str", vec![V::Str(v)])); }
+                None => { __map_insert(&row, V::Str(fname), __variant("Null", vec![])); }
+            }
+        }
+        rows.push(row);
+    }
+    let n = rows.len() as i64;
+    Ok((rows, n))
+}
+fn __my_query_v(v: &V, sql: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match stream.as_mut() { Some(s) => __my_query_inner(s, sql), None => return __result_err("my_query on a closed My connection") };
+    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
+}
+fn __my_exec_v(v: &V, sql: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match stream.as_mut() { Some(s) => __my_query_inner(s, sql), None => return __result_err("my_exec on a closed My connection") };
+    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
+}
+fn __multipart_parse(body: &str, boundary: &str) -> V {
+    let delim = format!("--{}", boundary);
+    let text = body.to_string();
+    let mut out: Vec<V> = Vec::new();
+    let segments: Vec<&str> = text.split(&delim).collect();
+    for seg0 in segments.iter().skip(1) {
+        let mut seg: &str = seg0;
+        if seg.starts_with("--") { break; }
+        if let Some(r) = seg.strip_prefix("\r\n") { seg = r; } else if let Some(r) = seg.strip_prefix('\n') { seg = r; }
+        let (header_block, data0) = match seg.find("\r\n\r\n") {
+            Some(i) => (&seg[..i], &seg[i + 4..]),
+            None => match seg.find("\n\n") { Some(i) => (&seg[..i], &seg[i + 2..]), None => ("", seg) },
+        };
+        let mut data = data0;
+        if let Some(r) = data.strip_suffix("\r\n") { data = r; } else if let Some(r) = data.strip_suffix('\n') { data = r; }
+        let (mut name, mut filename, mut content_type) = (String::new(), String::new(), String::new());
+        for line in header_block.split('\n') {
+            let line = line.trim_end_matches('\r');
+            if let Some(colon) = line.find(':') {
+                let hname = line[..colon].trim().to_lowercase();
+                let hval = line[colon + 1..].trim();
+                if hname == "content-disposition" {
+                    if let Some(r) = __extract_quoted(hval, "name=\"") { name = r; }
+                    if let Some(r) = __extract_quoted(hval, "filename=\"") { filename = r; }
+                } else if hname == "content-type" { content_type = hval.to_string(); }
+            }
+        }
+        let m = __map_new();
+        __map_insert(&m, V::Str("name".to_string()), V::Str(name));
+        __map_insert(&m, V::Str("filename".to_string()), V::Str(filename));
+        __map_insert(&m, V::Str("content_type".to_string()), V::Str(content_type));
+        __map_insert(&m, V::Str("data".to_string()), V::Str(data.to_string()));
+        out.push(m);
+    }
+    __arrv(out)
+}
+fn __extract_quoted(hval: &str, marker: &str) -> Option<String> {
+    let start = hval.find(marker)? + marker.len();
+    let rest = &hval[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+fn __ws_read_exact(conn: &mut WsConn, n: usize) -> Result<Vec<u8>, String> {
+    while conn.buf.len() < n {
+        let mut tmp = [0u8; 8192];
+        let got = conn.stream.read(&mut tmp).map_err(|e| e.to_string())?;
+        if got == 0 { return Err("connection closed".to_string()); }
+        conn.buf.extend_from_slice(&tmp[..got]);
+    }
+    let out: Vec<u8> = conn.buf.drain(..n).collect();
+    Ok(out)
+}
+fn __ws_read_frame(conn: &mut WsConn) -> Result<Option<(u8, Vec<u8>)>, String> {
+    let head = match __ws_read_exact(conn, 2) { Ok(h) => h, Err(_) => return Ok(None) };
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let mut len = (head[1] & 0x7f) as usize;
+    if len == 126 {
+        let b = __ws_read_exact(conn, 2)?;
+        len = ((b[0] as usize) << 8) | b[1] as usize;
+    } else if len == 127 {
+        let b = __ws_read_exact(conn, 8)?;
+        let mut v: u64 = 0;
+        for x in &b { v = (v << 8) | *x as u64; }
+        len = v as usize;
+    }
+    let mask_key: Option<[u8; 4]> = if masked { let b = __ws_read_exact(conn, 4)?; Some([b[0], b[1], b[2], b[3]]) } else { None };
+    let mut payload = __ws_read_exact(conn, len)?;
+    if let Some(k) = mask_key {
+        for i in 0..payload.len() { payload[i] ^= k[i % 4]; }
+    }
+    Ok(Some((opcode, payload)))
+}
+fn __ws_write_frame(conn: &mut WsConn, opcode: u8, payload: &[u8], mask: bool) -> Result<(), String> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0x80 | opcode);
+    let mask_bit: u8 = if mask { 0x80 } else { 0 };
+    if payload.len() < 126 {
+        out.push(mask_bit | payload.len() as u8);
+    } else if payload.len() < 65536 {
+        out.push(mask_bit | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(mask_bit | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    if mask {
+        let k = __random_bytes(4);
+        out.extend_from_slice(&k);
+        let masked: Vec<u8> = payload.iter().enumerate().map(|(i, b)| b ^ k[i % 4]).collect();
+        out.extend_from_slice(&masked);
+    } else {
+        out.extend_from_slice(payload);
+    }
+    conn.stream.write_all(&out).and_then(|_| conn.stream.flush()).map_err(|e| e.to_string())
+}
+fn __ws_header_value(headers: &str, name: &str) -> String {
+    for line in headers.split("\r\n") {
+        if let Some(c) = line.find(':') {
+            if line[..c].trim().eq_ignore_ascii_case(name) { return line[c + 1..].trim().to_string(); }
+        }
+    }
+    String::new()
+}
+fn __serve_ws(port: i64, handler: V) -> V {
+    if __denied("NET") { __trap("capability denied: network access blocked", 0); }
+    let listener = match TcpListener::bind(("0.0.0.0", port as u16)) {
+        Ok(l) => l,
+        Err(e) => __trap(&format!("cannot bind port {}: {}", port, e), 0),
+    };
+    __out_write(&format!("hattele websocket listening on port {}\n", port));
+    for conn in listener.incoming() {
+        let mut stream = match conn { Ok(s) => s, Err(_) => continue };
+        let mut conn = WsConn { stream: stream.try_clone().unwrap_or_else(|_| return_std_tcp()), buf: Vec::new() };
+        let _ = &mut stream;
+        // read upgrade headers
+        let mut headers = String::new();
+        loop {
+            match __ws_read_exact(&mut conn, 1) {
+                Ok(b) => {
+                    headers.push(b[0] as char);
+                    if headers.ends_with("\r\n\r\n") || headers.ends_with("\n\n") { break; }
+                    if headers.len() > 65536 { break; }
+                }
+                Err(_) => break,
+            }
+        }
+        if headers.is_empty() { continue; }
+        let key = __ws_header_value(&headers, "sec-websocket-key");
+        if key.is_empty() {
+            let _ = conn.stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 22\r\nconnection: close\r\n\r\nwebsocket upgrade required");
+            continue;
+        }
+        let accept_src = format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+        let accept = __b64_encode(&__sha1(accept_src.as_bytes()));
+        let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept);
+        if conn.stream.write_all(resp.as_bytes()).is_err() { continue; }
+        let _ = conn.stream.flush();
+        loop {
+            let frame = match __ws_read_frame(&mut conn) { Ok(f) => f, Err(_) => None };
+            let (opcode, payload) = match frame { Some(fr) => fr, None => break };
+            match opcode {
+                8 => { let _ = __ws_write_frame(&mut conn, 8, &payload, false); break; }
+                9 => { if __ws_write_frame(&mut conn, 10, &payload, false).is_err() { break; } }
+                1 | 2 => {
+                    let msg = String::from_utf8_lossy(&payload).to_string();
+                    let r = __call_value(&handler, vec![V::Str(msg)]);
+                    let send_text: Option<String> = match &r {
+                        V::Null => None,
+                        V::Str(s) => Some(s.clone()),
+                        V::Obj(o) => {
+                            let (nm, is_variant) = { let o = o.borrow(); (o.name.clone(), o.variant) };
+                            if nm == "Response" && !is_variant {
+                                match __get_field(&r, "body", 0) { V::Str(s) => Some(s), other => Some(__disp(&other)) }
+                            } else if is_variant { Some(__json_stringify(&r)) } else { Some(__disp(&r)) }
+                        }
+                        _ => Some(__disp(&r)),
+                    };
+                    if let Some(text) = send_text {
+                        if __ws_write_frame(&mut conn, 1, text.as_bytes(), false).is_err() { break; }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    V::Null
+}
+fn return_std_tcp() -> TcpStream {
+    // fallback only when try_clone fails (not expected); connect to self is avoided by trap
+    __trap("serve_ws: cannot clone connection", 0)
+}
+fn __ws_connect_v(url: &str) -> V {
+    if __denied("NET") { return __future(__result_err("capability denied: network access blocked")); }
+    let rest = match url.strip_prefix("ws://") { Some(r) => r, None => return __future(__result_err("ws_connect requires a ws:// URL (wss:// needs TLS, not supported in AOT)")) };
+    let (hostport, path) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "/") };
+    let (host, port): (&str, u16) = match hostport.rfind(':') {
+        Some(i) => (&hostport[..i], hostport[i + 1..].parse().unwrap_or(80)),
+        None => (hostport, 80),
+    };
+    let mut stream = match TcpStream::connect((host, port)) { Ok(s) => s, Err(e) => return __future(__result_err(&e.to_string())) };
+    let key = __b64_encode(&__random_bytes(16));
+    let req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\r\n", path, hostport, key);
+    if stream.write_all(req.as_bytes()).is_err() { return __future(__result_err("websocket handshake write failed")); }
+    let _ = stream.flush();
+    let mut conn = WsConn { stream, buf: Vec::new() };
+    let mut headers = String::new();
+    loop {
+        match __ws_read_exact(&mut conn, 1) {
+            Ok(b) => {
+                headers.push(b[0] as char);
+                if headers.ends_with("\r\n\r\n") { break; }
+                if headers.len() > 65536 { break; }
+            }
+            Err(e) => return __future(__result_err(&e)),
+        }
+    }
+    if !headers.starts_with("HTTP/1.1 101") { return __future(__result_err("websocket upgrade rejected")); }
+    let id = __next_id();
+    __WS_CONNS.with(|m| { m.borrow_mut().insert(id, conn); });
+    __future(__result_ok(__handle_obj("Ws", id)))
+}
+fn __ws_close_id(id: usize) {
+    let mut conn = __WS_CONNS.with(|m| m.borrow_mut().remove(&id));
+    if let Some(c) = conn.as_mut() {
+        let _ = __ws_write_frame(c, 8, &[], true);
+    }
+}
+fn __ws_send_v(v: &V, msg: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let mut conn = __WS_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match conn.as_mut() { Some(c) => __ws_write_frame(c, 1, msg.as_bytes(), true), None => return __result_err("ws_send on a closed Ws") };
+    if let Some(c) = conn.take() { __WS_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    match res { Ok(()) => __result_ok(V::Null), Err(e) => __result_err(&e) }
+}
+fn __ws_recv_async_v(v: &V) -> V {
+    if __denied("NET") { return __future(__result_err("capability denied: network access blocked")); }
+    let id = __handle_id(v);
+    let mut conn = __WS_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let result: V = match conn.as_mut() {
+        None => __future(__result_err("ws_recv_async on a closed Ws")),
+        Some(c) => {
+            let mut out: Option<V> = None;
+            while out.is_none() {
+                out = match __ws_read_frame(c) {
+                    Ok(Some((1, payload))) => Some(__future(__result_ok(V::Str(String::from_utf8_lossy(&payload).to_string())))),
+                    Ok(Some((2, payload))) => Some(__future(__result_ok(V::Str(String::from_utf8_lossy(&payload).to_string())))),
+                    Ok(Some((9, payload))) => { let _ = __ws_write_frame(c, 10, &payload, true); None }
+                    Ok(Some((8, _))) => Some(__future(__result_err("connection closed"))),
+                    Ok(None) => Some(__future(__result_err("connection closed"))),
+                    Err(e) => Some(__future(__result_err(&e))),
+                    Ok(Some(_)) => None,
+                };
+            }
+            out.unwrap()
+        }
+    };
+    if let Some(c) = conn.take() { __WS_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    result
+}
 // ---- completeness-round helpers (mirrored in VM + JS backends) ----
 fn __days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y0 - 1 } else { y0 };
@@ -3411,7 +4335,30 @@ class RustTranspiler {
       case "json_parse": return `__json_parse(&${s(0)})`;
       case "json_stringify": return `V::Str(__json_stringify(&(${a[0] ?? "V::Null"})))`;
       case "serve": return `__serve(__as_i64(&(${a[0] ?? "V::Int(3000)"}), ${line}), ${a[1] ?? "V::Null"})`;
-      case "serve_ws": return `__trap("serve_ws unavailable in AOT backend - use --native (JS) backend", ${line})`;
+      case "serve_ws": return `__serve_ws(__as_i64(&(${a[0] ?? "V::Int(3000)"}), ${line}), ${a[1] ?? "V::Null"})`;
+      case "ws_connect": return `__ws_connect_v(&${s(0)})`;
+      case "ws_send": return `__ws_send_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "ws_recv_async": return `__ws_recv_async_v(&(${a[0] ?? "V::Null"}))`;
+      case "ws_close": return `__net_close_v(&(${a[0] ?? "V::Null"}))`;
+      case "tcp_connect": return `__tcp_connect_v(&${s(0)}, __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line}))`;
+      case "tcp_listen": return `__tcp_listen_v(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}))`;
+      case "tcp_accept": return `__tcp_accept_v(&(${a[0] ?? "V::Null"}))`;
+      case "tcp_send": return `__tcp_send_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "tcp_recv": return `__tcp_recv_v(&(${a[0] ?? "V::Null"}), __as_i64(&(${a[1] ?? "V::Int(4096)"}), ${line}))`;
+      case "tcp_close": return `__net_close_v(&(${a[0] ?? "V::Null"}))`;
+      case "udp_bind": return `__udp_bind_v(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}))`;
+      case "udp_send": return `__udp_send_v(&(${a[0] ?? "V::Null"}), &${s(1)}, __as_i64(&(${a[2] ?? "V::Int(0)"}), ${line}), &${s(3)})`;
+      case "udp_recv": return `__udp_recv_v(&(${a[0] ?? "V::Null"}), __as_i64(&(${a[1] ?? "V::Int(4096)"}), ${line}))`;
+      case "udp_recv_from": return `__udp_recv_from_v(&(${a[0] ?? "V::Null"}), __as_i64(&(${a[1] ?? "V::Int(4096)"}), ${line}))`;
+      case "pg_connect": return `__pg_connect_v(&${s(0)})`;
+      case "pg_query": return `__pg_query_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "pg_exec": return `__pg_exec_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "pg_close": return `__net_close_v(&(${a[0] ?? "V::Null"}))`;
+      case "my_connect": return `__my_connect_v(&${s(0)})`;
+      case "my_query": return `__my_query_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "my_exec": return `__my_exec_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "my_close": return `__net_close_v(&(${a[0] ?? "V::Null"}))`;
+      case "multipart_parse": return `__multipart_parse(&${s(0)}, &${s(1)})`;
       case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close":
         return `__trap(${rustStr(name + " unavailable in AOT backend - use --native (JS) backend (synchronous SQLite)")}, ${line})`;
       case "respond": return `__respond(__as_i64(&(${a[0] ?? "V::Int(200)"}), ${line}), &${s(1)})`;

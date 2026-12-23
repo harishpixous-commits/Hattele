@@ -38,6 +38,9 @@ bun run src/cli.ts clean                                # remove .hattele-build/
 bun run src/cli.ts completions bash [-o file]           # shell completions (bash|zsh|powershell|fish)
 bun run src/cli.ts remove <dep>                         # remove a dep from hattele.toml
 bun run src/cli.ts build <file> --aot --triple x86_64-unknown-linux-gnu  # cross-compile AOT (target must be installed)
+bun run src/cli.ts build <file> --target wasm -o app.wasm  # WebAssembly (WASI) binary; needs rustup target wasm32-wasip1
+bun run src/cli.ts test <files...> --coverage          # VM line coverage (JSON with --json)
+bun run src/cli.ts run examples/completeness.ht        # HashSet/URL/CSV/JWT/logging/dates/args demo (VM=native=AOT)
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 ```
 

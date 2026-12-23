@@ -76,7 +76,11 @@ where convenient; annotations are checked where present. Full reference:
 `json_parse`/`json_stringify`), an HTTP server (`serve(port, handler)` with
 `respond`/`html_response`/`json_response`/`file_response` helpers), and a
 **synchronous embedded SQLite database** (`db_open`/`db_exec`/`db_query`/
-`db_run` with bound parameters, WAL mode) — see `examples/backend.ht` and the
+`db_run` with bound parameters, WAL mode), **PostgreSQL/MySQL wire drivers**
+(`pg_connect`/`pg_query`/`pg_exec`, `my_connect`/`my_query`/`my_exec`),
+raw TCP/UDP sockets, WebSocket serving, multipart form parsing, HS256 JWT +
+cookies, structured logging, CSV/URL/money/date helpers, and a WASM (WASI)
+build target (`build --target wasm`) — see `examples/backend.ht` and the
 full-stack `examples/webapp.ht` (HTML page + JSON API + database), plus React/
 Angular/Vue SPAs served from the same binary with CORS (`examples/spa_backend.ht`,
 `docs/FRONTEND.md`). Hattele can serve as a backend/web-app language alongside

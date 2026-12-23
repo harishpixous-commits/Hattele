@@ -51,6 +51,11 @@ export const NATIVES = [
   "has_flag", "flag_value", "positionals",
   "money_parse", "money_format", "date_parse_ms", "date_format_ms",
   "map_get_or", "uuid_v4", "redirect", "set_new",
+  "tcp_connect", "tcp_listen", "tcp_accept", "tcp_send", "tcp_recv", "tcp_close",
+  "udp_bind", "udp_send", "udp_recv", "udp_recv_from",
+  "pg_connect", "pg_query", "pg_exec", "pg_close",
+  "my_connect", "my_query", "my_exec", "my_close",
+  "multipart_parse",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 

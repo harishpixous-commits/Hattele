@@ -55,7 +55,7 @@ export function typeArgsOf(t: string): string[] {
 export function isUnknown(t: string): boolean {
   return !t || t === "unknown" || /^[A-Z]$/.test(t) || /^[A-Z][A-Za-z0-9]*$/.test(t) && !KNOWN_TYPES.has(t);
 }
-const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool", "HashSet"]);
+const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool", "HashSet", "Tcp", "TcpListener", "Udp", "Pg", "My"]);
 export function family(t: string): "int" | "float" | "bool" | "str" | "char" | "unit" | "other" | "unknown" {
   const b = baseType(t);
   if (isUnknown(t) || t === "unknown") return "unknown";
@@ -1142,6 +1142,12 @@ export class Checker {
       money_parse: "Result<i64, str>", money_format: "str",
       date_parse_ms: "Result<i64, str>", date_format_ms: "str",
       uuid_v4: "str", redirect: "Response", set_new: "HashSet<unknown>",
+      tcp_connect: "Result<Tcp, str>", tcp_listen: "Result<TcpListener, str>", tcp_accept: "Result<Tcp, str>",
+      tcp_send: "Result<i64, str>", tcp_recv: "Result<str, str>", tcp_close: "()",
+      udp_bind: "Result<Udp, str>", udp_send: "Result<i64, str>", udp_recv: "Result<str, str>", udp_recv_from: "Result<Map<str, Json>, str>",
+      pg_connect: "Result<Pg, str>", pg_query: "Result<Vec<Map<str, Json>>, str>", pg_exec: "Result<i64, str>", pg_close: "()",
+      my_connect: "Result<My, str>", my_query: "Result<Vec<Map<str, Json>>, str>", my_exec: "Result<i64, str>", my_close: "()",
+      multipart_parse: "Vec<Map<str, str>>",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }
@@ -2383,6 +2389,9 @@ export const EFFECT_BUILTINS: Record<string, string> = {
   path_exists: "fs", is_dir: "fs", file_response: "fs", static_response: "fs",
   db_open: "fs", db_exec: "fs", db_run: "fs", db_query: "fs", db_query_p: "fs", db_close: "fs",
   http_get: "net", http_post: "net", http_get_async: "net", http_post_async: "net",
+  tcp_connect: "net", tcp_listen: "net", tcp_accept: "net", tcp_send: "net", tcp_recv: "net",
+  udp_bind: "net", udp_send: "net", udp_recv: "net", udp_recv_from: "net",
+  pg_connect: "net", pg_query: "net", pg_exec: "net", my_connect: "net", my_query: "net", my_exec: "net",
   serve: "net", serve_ws: "net", ws_connect: "net", ws_send: "net", ws_recv_async: "net",
   run_command: "exec",
 };

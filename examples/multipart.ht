@@ -1,0 +1,5 @@
+fn main() {
+    let body = "--B\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfiledata\r\n--B--\r\n";
+    let parts = multipart_parse(body, "B");
+    println!("parts={} name={} data={} file={} ct={}", len(parts), parts[0]["name"], parts[0]["data"], parts[1]["filename"], parts[1]["content_type"]);
+}
