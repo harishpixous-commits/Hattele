@@ -31,6 +31,7 @@ bun run src/cli.ts run examples/fib.ht
 bun run src/cli.ts verify examples/vec_contracts.ht
 bun run src/cli.ts check examples/*.ht --json
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
+bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html   # UI written in Hattele
 bun test
 bun run benchmarks/bench.ts
 ```
@@ -72,12 +73,24 @@ macros (`println!`, `vec!`, `assert!`, `assert_eq!`, `prove! {}`), module files 
 where convenient; annotations are checked where present. Full reference:
 [`docs/SPEC.md`](docs/SPEC.md).
 
+**Full-stack:** write the frontend UI in Hattele itself — `ui_el`, `ui_text`,
+`ui_attr`, `ui_fragment`, `ui_classes`, `ui_doc` render escaped HTML on every
+backend (server-side too), and browser DOM builtins (`dom_mount`, `dom_set`,
+`dom_text`, `dom_value`, `dom_attr`, `dom_on`, `dom_remove`, `dom_append`,
+`web_fetch`) power interactive apps built with `hattele build --target web`
+(self-contained `.html` or `index.html` + `app.mjs`). See `examples/ui_app.ht`
+and `docs/FRONTEND.md`. Integer math builtins (`gcd`, `lcm`, `is_prime`,
+`prime_factors`, `binom`, `mod_pow`) are exact on all backends.
+
 **Backend-ready:** file I/O (`read_file`/`write_file`), JSON (`Json` type,
 `json_parse`/`json_stringify`), an HTTP server (`serve(port, handler)` with
 `respond`/`html_response`/`json_response`/`file_response` helpers), and a
 **synchronous embedded SQLite database** (`db_open`/`db_exec`/`db_query`/
 `db_run` with bound parameters, WAL mode), **PostgreSQL/MySQL wire drivers**
-(`pg_connect`/`pg_query`/`pg_exec`, `my_connect`/`my_query`/`my_exec`),
+(`pg_connect`/`pg_query`/`pg_exec`, `my_connect`/`my_query`/`my_exec`, plus
+bound-parameter `pg_query_p`/`pg_exec_p` via the PostgreSQL extended query
+protocol and `my_query_p`/`my_exec_p` with strict escaping; MySQL
+`caching_sha2_password` RSA full auth),
 raw TCP/UDP sockets, WebSocket serving, multipart form parsing, HS256 JWT +
 cookies, structured logging, CSV/URL/money/date helpers, and a WASM (WASI)
 build target (`build --target wasm`) — see `examples/backend.ht` and the
@@ -144,7 +157,7 @@ directly; `hattele build --target js` emits the `.mjs`.
 | Path | Contents |
 |---|---|
 | `src/` | lexer, parser, checker+verifier, compiler, VM, formatter, CLI/daemon |
-| `examples/` | hello, fib, features, shapes (traits), vec_contracts, even_ghost, primes, word_frequency, closures, bench_loop, input |
+| `examples/` | hello, fib, features, shapes (traits), vec_contracts, even_ghost, primes, word_frequency, closures, bench_loop, input, backend, webapp, spa_backend, ui_app (frontend UI in Hattele), math |
 | `test/` | 133 tests (lexer, parser, execution, verification, formatter, CLI, daemon, MCP, LSP, native backend, ownership/stdlib/projects, backend HTTP/DB/SPA, security crypto/PQ/taint/sandbox, async/WebSocket, AOT Rust) |
 | `benchmarks/bench.ts` | measured numbers (see BENCHMARKS.md) |
 | `docs/SPEC.md` | full language specification |
@@ -155,6 +168,9 @@ directly; `hattele build --target js` emits the `.mjs`.
 Research-grade v1.0: single-file programs and simple `mod` files; generics are erased
 (no monomorphization); integers are exact within ±(2⁵³−1) (overflow traps in debug);
 strings are UTF-8-ish JS strings with codepoint indexing for `chars()`/indexing;
-no unsafe pointers, async, or FFI. Semantics are documented in `docs/SPEC.md`.
+async functions/blocks/`.await` work (eager futures on the VM, real Promises on
+the native backend); no unsafe pointers or general FFI. AOT (Rust) has a subset of
+runtime natives (SQLite, gzip, regex, AES trap with guidance there — use
+`--native`). Semantics are documented in `docs/SPEC.md`.
 
 Licensed under the Apache License 2.0.

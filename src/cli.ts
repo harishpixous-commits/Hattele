@@ -3,7 +3,7 @@
 //   hattele run <file.ht> [--release] [--no-verify] [--strict] [-- args...]
 //   hattele check <files...> [--json] [--strict]
 //   hattele verify <file.ht> [--json]
-//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; wasm: WASI binary)
+//   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; wasm: WASI binary)
 //   hattele fmt <file.ht | -> [--check]
 //   hattele repl
 //   hattele debug <file.ht>          interactive VM debugger (break/step/print)
@@ -436,7 +436,7 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     }
     return runJsFile(file2, flags.args);
   }
-  const inputText = flags.input ? readFileSync(flags.input, "utf8") : await readStdinText();
+  const inputText = flags.input ? readFileSync(flags.input, "utf8") : undefined;
   const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, ...vmOptsFromFlags(flags) });
   try {
     const r = vm.run();
@@ -594,6 +594,24 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   printDiagnostics(res, file);
   if (!gate(res, flags, file)) return 1;
   const bundle = res.bundle!;
+  if (flags.target === "web") {
+    const transpile = await loadTranspile();
+    const js = transpile(res.program, res.checker!, { sourceName: basename(file) });
+    const title = basename(file).replace(/\.ht$/, "");
+    const htmlShell = (scriptTag: string) => `<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>${title}</title>\n</head>\n<body>\n<div id="app"></div>\n${scriptTag}\n</body>\n</html>\n`;
+    const out = flags.out ?? file.replace(/\.ht$/, ".html");
+    if (/\.html?$/i.test(out)) {
+      const inlineScript = "<script type=\"module\">\n" + js.replace(/<\/script/gi, "<\\/script") + "\n</script>";
+      writeFileSync(out, htmlShell(inlineScript));
+      console.log(`built ${out} (web app, self-contained, ${res.hash})`);
+    } else {
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "app.mjs"), js);
+      writeFileSync(join(out, "index.html"), htmlShell('<script src="./app.mjs" type="module"></script>'));
+      console.log(`built ${out}/index.html + app.mjs (web app, ${res.hash})`);
+    }
+    return 0;
+  }
   if (flags.target === "browser") {
     const out = flags.out ?? file.replace(/\.ht$/, ".mjs");
     const transpile = await loadTranspile();
@@ -2302,7 +2320,7 @@ function cmdSchema(): number {
       { name: "fuzz", synopsis: "hattele fuzz <file> [--runs N] [--seed N] [--json]" },
       { name: "fmt", synopsis: "hattele fmt <file.ht|-> [--check]" },
       { name: "fix", synopsis: "hattele fix <file.ht>  (auto-fix unused variables + missing effects, then format)" },
-      { name: "build", synopsis: "hattele build <file.ht> [-o out] [--exe] [--aot] [--target js|rust|browser|wasm] [--library] [--triple <rustc-target>]" },
+      { name: "build", synopsis: "hattele build <file.ht> [-o out] [--exe] [--aot] [--target js|rust|browser|web|wasm] [--library] [--triple <rustc-target>]" },
       { name: "package", synopsis: "hattele package <file> [--platform docker|compose|systemd|windows|aws|ecs|fly|render|nginx|shared|static|kubernetes|all] [--aot] [-o dir]" },
       { name: "deploy", synopsis: "hattele deploy <file> [--platform docker|fly] [--image name:tag]" },
       { name: "service", synopsis: "hattele service install <app.exe> [name] | uninstall [app.exe] [name]  (Windows)" },
@@ -2319,7 +2337,7 @@ function cmdSchema(): number {
       { name: "disasm", synopsis: "hattele disasm <file.ht>" },
     ],
     builtins: [...NATIVES],
-    stdlibFunctions: ["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "set_env", "time_ms", "sleep_ms", "sleep_async", "now_iso", "random_i64", "read_file", "write_file", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "password_verify", "secure_compare", "crypto_random_hex", "keygen_hex", "aes_gcm_encrypt", "aes_gcm_decrypt", "pq_keygen", "pq_public", "pq_sign", "pq_verify", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "http_get", "http_post", "http_get_async", "http_post_async", "json_parse", "json_stringify", "serve", "serve_ws", "ws_connect", "ws_send", "ws_recv_async", "ws_close", "join_all", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "vec_with_capacity", "map_with_capacity", "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free", "pool_new", "pool_get", "pool_put", "pool_size", "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get", "csv_parse", "csv_build", "read_bytes", "write_bytes", "append_file", "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims", "parse_cookies", "make_cookie", "log_debug", "log_info", "log_warn", "log_error", "has_flag", "flag_value", "positionals", "money_parse", "money_format", "date_parse_ms", "date_format_ms", "map_get_or", "uuid_v4", "redirect"],
+    stdlibFunctions: ["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "set_env", "time_ms", "sleep_ms", "sleep_async", "now_iso", "random_i64", "read_file", "write_file", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "password_verify", "secure_compare", "crypto_random_hex", "keygen_hex", "aes_gcm_encrypt", "aes_gcm_decrypt", "pq_keygen", "pq_public", "pq_sign", "pq_verify", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "http_get", "http_post", "http_get_async", "http_post_async", "json_parse", "json_stringify", "serve", "serve_ws", "ws_connect", "ws_send", "ws_recv_async", "ws_close", "join_all", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "vec_with_capacity", "map_with_capacity", "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free", "pool_new", "pool_get", "pool_put", "pool_size", "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get", "csv_parse", "csv_build", "read_bytes", "write_bytes", "append_file", "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims", "parse_cookies", "make_cookie", "log_debug", "log_info", "log_warn", "log_error", "has_flag", "flag_value", "positionals", "money_parse", "money_format", "date_parse_ms", "date_format_ms", "map_get_or", "uuid_v4", "redirect", "ui_text", "ui_attr", "ui_el", "ui_doc", "ui_fragment", "ui_classes", "dom_mount", "dom_set", "dom_text", "dom_value", "dom_attr", "dom_on", "dom_remove", "dom_append", "web_fetch"],
     types: ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64", "bool", "char", "str", "Vec<T>", "Option<T>", "Result<T, E>", "Map<K, V>", "Json (Null|Bool|Num|Str|Arr|Obj)", "Future<T>", "Db (opaque)", "Ws (opaque)", "Response", "Arena (bulk allocator)", "Pool (buffer pool)", "HashSet<T>", "[T; N]", "[T]", "(A, B)", "&T", "&mut T"],
     smartMemory: {
       capacityHints: ["Vec::with_capacity(n)", "Map::with_capacity(n)", "vec_with_capacity(n)", "map_with_capacity(n)", "v.reserve(n)", "v.capacity()", "v.shrink_to_fit()", "v.clear()"],
@@ -2337,7 +2355,7 @@ function cmdSchema(): number {
     },
     effects: ["fs", "net", "exec"],
     effectDeclaration: '#[effects("fs", "net")] on a fn (or #[unconfined] to allow all)',
-    backends: ["vm (checked, reference)", "js (Bun/Node JIT via --native/--exe)", "rust-aot (native binary via --aot)", "browser (library module via --target browser)"],
+    backends: ["vm (checked, reference)", "js (Bun/Node JIT via --native/--exe)", "rust-aot (native binary via --aot)", "browser (library module via --target browser)", "web (browser UI app via --target web)"],
     diagnosticCodes: ["unknown-name", "unknown-function", "unknown-field", "unknown-method", "unknown-variant", "unknown-struct", "unknown-trait", "unknown-edition", "missing-field", "missing-trait-method", "missing-effect", "arity", "return-type", "branch-type", "cond-type", "operand-type", "assert-type", "prove-type", "contract-type", "ghost-type", "assign-immutable", "assign-const", "assign-ref-self", "assign-target", "break-outside", "continue-outside", "non-exhaustive", "empty-match", "use-after-move", "unreachable-arm", "unused-variable", "tainted-sink", "secret-print", "await-non-future"],
   };
   console.log(JSON.stringify(schema, null, 2));
@@ -2490,7 +2508,7 @@ async function cmdProfile(flags: Flags, files: string[]): Promise<number> {
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
   printDiagnostics(res, file);
   if (!gate(res, flags, file)) return 1;
-  const inputText = flags.input ? readFileSync(flags.input, "utf8") : await readStdinText();
+  const inputText = flags.input ? readFileSync(flags.input, "utf8") : undefined;
   const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, ...vmOptsFromFlags(flags), profile: true });
   let trap: string | null = null;
   let exitCode = 0;
@@ -2655,7 +2673,7 @@ Usage:
   hattele run <file.ht> [--release] [--strict] [--no-verify] [--native] [--input file] [-- args...]   (--native: JIT backend)
   hattele check <files...> [--json] [--strict]
   hattele verify <file.ht> [--json]
-  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; wasm: WASI binary)
+  hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; wasm: WASI binary)
   hattele fmt <file.ht | -> [--check]
   hattele repl
   hattele debug <file.ht>  interactive VM debugger (break/step/print)

@@ -120,8 +120,33 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   on the VM (pure values); `serve` itself traps on the VM with a clear error — run
   backend programs with `--native` or as `--exe` builds. See `examples/backend.ht`,
   `examples/webapp.ht`, `examples/spa_backend.ht`, and `docs/FRONTEND.md`.
-- HTTP client (native backend only): `http_get(url) -> Result<str, str>` and
-  `http_post(url, body, contentType) -> Result<str, str>` (via curl subprocess).
+- HTTP client (all backends): `http_get(url) -> Result<str, str>` and
+  `http_post(url, body, contentType) -> Result<str, str>` (via curl subprocess on
+  the VM and AOT backends; supported on the native backend too).
+- UI in Hattele (all backends for HTML rendering; DOM builtins need `--target web`):
+  `ui_text(s) -> str` (HTML-escapes text), `ui_attr(s) -> str` (escapes an attribute
+  value), `ui_el(tag, attrs: Map<str, str>, children: Vec<str>) -> str` (validates
+  tag/attribute names, self-closes void elements), `ui_fragment(children) -> str`,
+  `ui_classes(names: Vec<str>) -> str`, `ui_doc(title, body, css) -> str` (full
+  HTML5 document with viewport meta and optional inline style). Browser DOM
+  builtins: `dom_mount(selector, html)`, `dom_set(selector, html)`,
+  `dom_text(selector, text)`, `dom_value(selector) -> str`,
+  `dom_attr(selector, name, value)`, `dom_on(selector, event, closure)`,
+  `dom_remove(selector)`, `dom_append(selector, html)`, and
+  `web_fetch(method, url, body) -> Future<Result<str, str>>` (browser `fetch`).
+  These trap with guidance on non-browser targets. Build an app with
+  `hattele build app.ht --target web -o app.html` (self-contained file) or
+  `-o dist` (`dist/index.html` + `dist/app.mjs`), or serve it through
+  `static_response("dist", req.path)`.
+- Math stdlib (all backends, exact integers): `gcd(a, b)`, `lcm(a, b)`,
+  `is_prime(n) -> bool`, `prime_factors(n) -> Vec<i64>`, `binom(n, k)`,
+  `mod_pow(base, exp, modulus)`. Integer methods also include `gcd`/`lcm`.
+- Bound database parameters: `pg_query_p(pg, sql, params)` / `pg_exec_p(...)`
+  use the PostgreSQL extended query protocol (Parse/Bind/Describe/Execute/Sync;
+  `$1`, `$2`, ... placeholders, values sent separately from SQL), and
+  `my_query_p(my, sql, params)` / `my_exec_p(...)` use `?` placeholders with
+  strict escaping. MySQL `caching_sha2_password` full auth is supported via RSA
+  public-key exchange (PKCS#1 v1.5) on VM, JS and AOT backends.
 - Database (native backend only, synchronous SQLite via Bun): `db_open(path) -> Db`,
   `db_exec(db, sql) -> Result<(), str>` (DDL/multi-statement, incl.
   `PRAGMA journal_mode=WAL` for synced/WAL durability), `db_run(db, sql, params)`,

@@ -1148,6 +1148,12 @@ export class Checker {
       pg_connect: "Result<Pg, str>", pg_query: "Result<Vec<Map<str, Json>>, str>", pg_exec: "Result<i64, str>", pg_close: "()",
       my_connect: "Result<My, str>", my_query: "Result<Vec<Map<str, Json>>, str>", my_exec: "Result<i64, str>", my_close: "()",
       multipart_parse: "Vec<Map<str, str>>",
+      pg_query_p: "Result<Vec<Map<str, Json>>, str>", pg_exec_p: "Result<i64, str>",
+      my_query_p: "Result<Vec<Map<str, Json>>, str>", my_exec_p: "Result<i64, str>",
+      gcd: "i64", lcm: "i64", is_prime: "bool", prime_factors: "Vec<i64>", binom: "i64", mod_pow: "i64",
+      ui_text: "str", ui_attr: "str", ui_el: "str", ui_doc: "str", ui_fragment: "str", ui_classes: "str",
+      dom_mount: "()", dom_set: "()", dom_text: "()", dom_value: "str", dom_attr: "()", dom_on: "()", dom_remove: "()", dom_append: "()",
+      web_fetch: "Future<Result<str, str>>",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }
@@ -1166,6 +1172,13 @@ export class Checker {
       const a = e.args[0] ? this.infer(e.args[0], "unknown", scopes, ctx) : "unknown";
       e.args.slice(1).forEach((x: any) => this.infer(x, "unknown", scopes, ctx));
       return a;
+    }
+    if (name === "dom_on") {
+      if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "str", scopes, ctx);
+      if (e.args[2]) this.inferLambdaWith(e.args[2], ["Event"], scopes, ctx);
+      for (let i = 3; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
+      return "()";
     }
     if (builtinRet[name] !== undefined) {
       e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
@@ -2392,6 +2405,7 @@ export const EFFECT_BUILTINS: Record<string, string> = {
   tcp_connect: "net", tcp_listen: "net", tcp_accept: "net", tcp_send: "net", tcp_recv: "net",
   udp_bind: "net", udp_send: "net", udp_recv: "net", udp_recv_from: "net",
   pg_connect: "net", pg_query: "net", pg_exec: "net", my_connect: "net", my_query: "net", my_exec: "net",
+  pg_query_p: "net", pg_exec_p: "net", my_query_p: "net", my_exec_p: "net",
   serve: "net", serve_ws: "net", ws_connect: "net", ws_send: "net", ws_recv_async: "net",
   run_command: "exec",
 };

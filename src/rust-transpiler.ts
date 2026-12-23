@@ -513,8 +513,7 @@ fn __pg_connect_v(s: &str) -> V {
     let p = __db_params(s);
     match __pg_connect_inner(&p) { Ok(id) => __result_ok(__handle_obj("Pg", id)), Err(e) => __result_err(&e) }
 }
-fn __pg_query_inner(stream: &mut TcpStream, sql: &str) -> Result<(Vec<V>, i64), String> {
-    __pg_send_msg(stream, b'Q', &__pg_cstr(sql))?;
+fn __pg_collect_results(stream: &mut TcpStream) -> Result<(Vec<V>, i64), String> {
     let mut fields: Vec<String> = Vec::new();
     let mut rows: Vec<V> = Vec::new();
     let mut affected: i64 = 0;
@@ -562,6 +561,61 @@ fn __pg_query_inner(stream: &mut TcpStream, sql: &str) -> Result<(Vec<V>, i64), 
     if !err_text.is_empty() { return Err(err_text); }
     Ok((rows, affected))
 }
+fn __pg_query_inner(stream: &mut TcpStream, sql: &str) -> Result<(Vec<V>, i64), String> {
+    __pg_send_msg(stream, b'Q', &__pg_cstr(sql))?;
+    __pg_collect_results(stream)
+}
+fn __pg_param_text(v: &V) -> Option<String> {
+    match v {
+        V::Null => None,
+        V::Str(s) => Some(s.clone()),
+        V::Int(i) => Some(i.to_string()),
+        V::Float(f) => Some(format!("{}", f)),
+        V::Bool(b) => Some(if *b { "true".to_string() } else { "false".to_string() }),
+        V::Obj(o) if o.borrow().variant => {
+            let name = o.borrow().name.clone();
+            let arg = o.borrow().items.get(0).cloned().unwrap_or(V::Null);
+            match name.as_str() {
+                "Null" => None,
+                "Str" => Some(__as_str(&arg)),
+                "Num" => match arg { V::Int(i) => Some(i.to_string()), V::Float(f) => Some(format!("{}", f)), _ => Some(__as_str(&arg)) },
+                "Bool" => Some(match arg { V::Bool(b) => if b { "true".to_string() } else { "false".to_string() }, _ => __as_str(&arg) }),
+                _ => Some(__json_stringify(v)),
+            }
+        }
+        _ => Some(__json_stringify(v)),
+    }
+}
+fn __pg_extended_query(stream: &mut TcpStream, sql: &str, params: &V) -> Result<(Vec<V>, i64), String> {
+    let plist: Vec<V> = match params { V::Arr(a) => a.borrow().clone(), _ => vec![] };
+    let mut parse: Vec<u8> = Vec::new();
+    parse.extend_from_slice(&__pg_cstr(""));
+    parse.extend_from_slice(&__pg_cstr(sql));
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    __pg_send_msg(stream, b'P', &parse)?;
+    let mut bind: Vec<u8> = Vec::new();
+    bind.extend_from_slice(&__pg_cstr(""));
+    bind.extend_from_slice(&__pg_cstr(""));
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    bind.extend_from_slice(&(plist.len() as i16).to_be_bytes());
+    for pv in &plist {
+        match __pg_param_text(pv) {
+            None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(t) => { let bytes = t.as_bytes(); bind.extend_from_slice(&(bytes.len() as i32).to_be_bytes()); bind.extend_from_slice(bytes); }
+        }
+    }
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    __pg_send_msg(stream, b'B', &bind)?;
+    let mut desc: Vec<u8> = vec![b'P'];
+    desc.extend_from_slice(&__pg_cstr(""));
+    __pg_send_msg(stream, b'D', &desc)?;
+    let mut exec: Vec<u8> = Vec::new();
+    exec.extend_from_slice(&__pg_cstr(""));
+    exec.extend_from_slice(&0i32.to_be_bytes());
+    __pg_send_msg(stream, b'E', &exec)?;
+    __pg_send_msg(stream, b'S', &[])?;
+    __pg_collect_results(stream)
+}
 fn __pg_query_v(v: &V, sql: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
@@ -575,6 +629,22 @@ fn __pg_exec_v(v: &V, sql: &str) -> V {
     let id = __handle_id(v);
     let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
     let res = match conn.as_mut() { Some(c) => __pg_query_inner(&mut c.stream, sql), None => return __result_err("pg_exec on a closed Pg connection") };
+    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
+}
+fn __pg_query_p_v(v: &V, sql: &str, params: &V) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match conn.as_mut() { Some(c) => __pg_extended_query(&mut c.stream, sql, params), None => return __result_err("pg_query_p on a closed Pg connection") };
+    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
+}
+fn __pg_exec_p_v(v: &V, sql: &str, params: &V) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let id = __handle_id(v);
+    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match conn.as_mut() { Some(c) => __pg_extended_query(&mut c.stream, sql, params), None => return __result_err("pg_exec_p on a closed Pg connection") };
     if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
     match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
 }
@@ -712,6 +782,7 @@ fn __my_connect_inner(p: &DbParams) -> Result<usize, String> {
                 let pname = if new_plugin.is_empty() { "mysql_native_password".to_string() } else { new_plugin };
                 let mut data: Vec<u8> = resp[end + 1..].to_vec();
                 if let Some(z) = data.iter().position(|b| *b == 0) { data.truncate(z); }
+                scramble = data.clone();
                 let token = __my_token(&pname, &p.password, &data);
                 let mut payload = __lenenc_bytes(token.len());
                 payload.extend_from_slice(&token);
@@ -724,7 +795,15 @@ fn __my_connect_inner(p: &DbParams) -> Result<usize, String> {
                 seq = seq.wrapping_add(1);
             }
             0x01 if resp.len() > 1 && resp[1] == 4 => {
-                return Err("MySQL caching_sha2_password full authentication (RSA/TLS) is not supported on this backend; use mysql_native_password or a cached-credential login".to_string());
+                __my_send_packet(&mut stream, seq, &[0x02u8])?;
+                seq = seq.wrapping_add(1);
+                let key_pkt = __my_read_packet(&mut stream)?;
+                if key_pkt.is_empty() || key_pkt[0] == 0xff { return Err(__my_err_text(&key_pkt)); }
+                let pem = String::from_utf8_lossy(&key_pkt[1..]).to_string();
+                let encrypted = __my_rsa_token(&p.password, &scramble, &pem)?;
+                __my_send_packet(&mut stream, seq, &encrypted)?;
+                seq = seq.wrapping_add(1);
+                resp = __my_read_packet(&mut stream)?;
             }
             _ => return Err("unexpected MySQL handshake response".to_string()),
         }
@@ -784,6 +863,245 @@ fn __my_query_inner(stream: &mut TcpStream, sql: &str) -> Result<(Vec<V>, i64), 
     let n = rows.len() as i64;
     Ok((rows, n))
 }
+fn __my_escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\u{1a}' => out.push_str("\\Z"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+fn __my_param_literal(v: &V) -> String {
+    match v {
+        V::Null => "NULL".to_string(),
+        V::Bool(b) => if *b { "1".to_string() } else { "0".to_string() },
+        V::Int(i) => i.to_string(),
+        V::Float(f) => format!("{}", f),
+        V::Str(s) => format!("'{}'", __my_escape_string(s)),
+        V::Obj(o) if o.borrow().variant => {
+            let name = o.borrow().name.clone();
+            let arg = o.borrow().items.get(0).cloned().unwrap_or(V::Null);
+            match name.as_str() {
+                "Null" => "NULL".to_string(),
+                "Bool" => match arg { V::Bool(b) => if b { "1".to_string() } else { "0".to_string() }, _ => if __as_str(&arg) == "true" { "1".to_string() } else { "0".to_string() } },
+                "Num" => match arg { V::Int(i) => i.to_string(), V::Float(f) => format!("{}", f), _ => __as_str(&arg) },
+                "Str" => format!("'{}'", __my_escape_string(&__as_str(&arg))),
+                _ => format!("'{}'", __my_escape_string(&__json_stringify(v))),
+            }
+        }
+        _ => format!("'{}'", __my_escape_string(&__json_stringify(v))),
+    }
+}
+fn __my_interpolate(sql: &str, params: &V) -> Result<String, String> {
+    let plist: Vec<V> = match params { V::Arr(a) => a.borrow().clone(), _ => vec![] };
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut pi = 0usize;
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && q != '\u{60}' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if ch == q {
+                if q != '\u{60}' && i + 1 < chars.len() && chars[i + 1] == q {
+                    i += 1;
+                    out.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' || ch == '\u{60}' { quote = Some(ch); out.push(ch); i += 1; continue; }
+        if ch == '?' {
+            if pi >= plist.len() { return Err("my_query_p: not enough parameters for placeholders".to_string()); }
+            out.push_str(&__my_param_literal(&plist[pi]));
+            pi += 1;
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    if pi != plist.len() { return Err(format!("my_query_p: {} parameter(s) supplied but {} placeholder(s) used", plist.len(), pi)); }
+    Ok(out)
+}
+// ---- big unsigned integer arithmetic (base 256, big-endian) for RSA ----
+fn __bn_trim(v: &[u8]) -> Vec<u8> {
+    let mut i = 0usize;
+    while i + 1 < v.len() && v[i] == 0 { i += 1; }
+    v[i..].to_vec()
+}
+fn __bn_cmp(a: &[u8], b: &[u8]) -> i32 {
+    let a = __bn_trim(a); let b = __bn_trim(b);
+    if a.len() != b.len() { return if a.len() < b.len() { -1 } else { 1 }; }
+    for i in 0..a.len() { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 }; } }
+    0
+}
+fn __bn_add(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let n = std::cmp::max(a.len(), b.len());
+    let mut out = vec![0u8; n + 1];
+    let mut carry: u16 = 0;
+    for i in 0..n {
+        let av = if i < a.len() { a[a.len() - 1 - i] as u16 } else { 0 };
+        let bv = if i < b.len() { b[b.len() - 1 - i] as u16 } else { 0 };
+        let s = av + bv + carry;
+        out[n - i] = (s & 0xff) as u8;
+        carry = s >> 8;
+    }
+    out[0] = carry as u8;
+    __bn_trim(&out)
+}
+fn __bn_sub(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let n = a.len();
+    let mut out = vec![0u8; n];
+    let mut borrow: i16 = 0;
+    for i in 0..n {
+        let av = a[n - 1 - i] as i16;
+        let bv = if i < b.len() { b[b.len() - 1 - i] as i16 } else { 0 };
+        let mut d = av - bv - borrow;
+        if d < 0 { d += 256; borrow = 1; } else { borrow = 0; }
+        out[n - 1 - i] = d as u8;
+    }
+    __bn_trim(&out)
+}
+fn __bn_add_mod(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8> {
+    let mut r = __bn_add(a, b);
+    if __bn_cmp(&r, m) >= 0 { r = __bn_sub(&r, m); }
+    r
+}
+fn __bn_mod(a: &[u8], m: &[u8]) -> Vec<u8> {
+    let mut r: Vec<u8> = vec![0];
+    for &byte in a {
+        for bit in (0..8).rev() {
+            r = __bn_add(&r, &r);
+            if (byte >> bit) & 1 == 1 { r = __bn_add(&r, &[1]); }
+            if __bn_cmp(&r, m) >= 0 { r = __bn_sub(&r, m); }
+        }
+    }
+    __bn_trim(&r)
+}
+fn __bn_mul_mod(a: &[u8], b: &[u8], m: &[u8]) -> Vec<u8> {
+    let mut result: Vec<u8> = vec![0];
+    let mut cur = __bn_mod(a, m);
+    for &byte in b.iter().rev() {
+        for bit in 0..8 {
+            if (byte >> bit) & 1 == 1 { result = __bn_add_mod(&result, &cur, m); }
+            cur = __bn_add_mod(&cur, &cur, m);
+        }
+    }
+    result
+}
+fn __bn_pow_mod(base: &[u8], exp: &[u8], m: &[u8]) -> Vec<u8> {
+    let mut result: Vec<u8> = vec![1];
+    let mut cur = __bn_mod(base, m);
+    for &byte in exp.iter().rev() {
+        for bit in 0..8 {
+            if (byte >> bit) & 1 == 1 { result = __bn_mul_mod(&result, &cur, m); }
+            cur = __bn_mul_mod(&cur, &cur, m);
+        }
+    }
+    if __bn_cmp(&result, m) >= 0 { result = __bn_mod(&result, m); }
+    result
+}
+fn __der_tlv(buf: &[u8], off: usize) -> Result<(u8, usize, usize, usize), String> {
+    if off + 2 > buf.len() { return Err("truncated DER".to_string()); }
+    let tag = buf[off];
+    let mut pos = off + 1;
+    let mut len = buf[pos] as usize;
+    pos += 1;
+    if len & 0x80 != 0 {
+        let nb = len & 0x7f;
+        len = 0;
+        for _ in 0..nb { if pos >= buf.len() { return Err("truncated DER length".to_string()); } len = (len << 8) | buf[pos] as usize; pos += 1; }
+    }
+    if pos + len > buf.len() { return Err("truncated DER value".to_string()); }
+    Ok((tag, pos, pos + len, pos + len))
+}
+fn __parse_rsa_pem(pem: &str) -> Result<(Vec<u8>, Vec<u8>, usize), String> {
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("-----") { continue; }
+        b64.push_str(t);
+    }
+    let der = match __b64_decode(&b64) { Some(d) => d, None => return Err("invalid RSA public key PEM".to_string()) };
+    let (_t, start, _end, _n) = __der_tlv(&der, 0)?;
+    let (_tag_alg, _as, _ae, alg_next) = __der_tlv(&der, start)?;
+    let (_tag_bits, bs, be, _bn) = __der_tlv(&der, alg_next)?;
+    if bs >= be { return Err("invalid RSA public key".to_string()); }
+    let rsa = &der[bs + 1..be];
+    let (_ts, seq_start, _se, _sn) = __der_tlv(rsa, 0)?;
+    let (_tn, ns, ne, n_next) = __der_tlv(rsa, seq_start)?;
+    let (_te, es, ee, _en) = __der_tlv(rsa, n_next)?;
+    let n = __bn_trim(&rsa[ns..ne]);
+    let e = __bn_trim(&rsa[es..ee]);
+    let k = n.len();
+    Ok((n, e, k))
+}
+fn __my_rsa_token(password: &str, scramble: &[u8], pem: &str) -> Result<Vec<u8>, String> {
+    let (n, e, k) = __parse_rsa_pem(pem)?;
+    let mut pw: Vec<u8> = password.as_bytes().to_vec();
+    pw.push(0);
+    let msg: Vec<u8> = pw.iter().enumerate().map(|(i, &b)| {
+        let s = if scramble.is_empty() { 0 } else { scramble[i % scramble.len()] };
+        b ^ s
+    }).collect();
+    if k < msg.len() + 11 { return Err("password too long for RSA public key".to_string()); }
+    let ps_len = k - msg.len() - 3;
+    let mut padded = vec![0u8; k];
+    padded[1] = 0x02;
+    let mut filled = 0usize;
+    while filled < ps_len {
+        let rnd = __random_bytes(ps_len - filled + 8);
+        for &b in &rnd {
+            if b != 0 && filled < ps_len { padded[2 + filled] = b; filled += 1; }
+        }
+    }
+    padded[2 + ps_len] = 0;
+    padded[3 + ps_len..].copy_from_slice(&msg);
+    let encrypted = __bn_pow_mod(&padded, &e, &n);
+    let mut out = vec![0u8; k];
+    let src = if encrypted.len() < k { &encrypted[..] } else { &encrypted[encrypted.len() - k..] };
+    let start = k - src.len();
+    out[start..].copy_from_slice(src);
+    Ok(out)
+}
+fn __my_query_p_v(v: &V, sql: &str, params: &V) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let query = match __my_interpolate(sql, params) { Ok(q) => q, Err(e) => return __result_err(&e) };
+    let id = __handle_id(v);
+    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match stream.as_mut() { Some(s) => __my_query_inner(s, &query), None => return __result_err("my_query_p on a closed My connection") };
+    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
+}
+fn __my_exec_p_v(v: &V, sql: &str, params: &V) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let query = match __my_interpolate(sql, params) { Ok(q) => q, Err(e) => return __result_err(&e) };
+    let id = __handle_id(v);
+    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let res = match stream.as_mut() { Some(s) => __my_query_inner(s, &query), None => return __result_err("my_exec_p on a closed My connection") };
+    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
+}
 fn __my_query_v(v: &V, sql: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
@@ -800,6 +1118,83 @@ fn __my_exec_v(v: &V, sql: &str) -> V {
     if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
     match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
 }
+// ---- math stdlib ----
+fn __math_gcd(a: i64, b: i64) -> i64 { let mut x = a.abs(); let mut y = b.abs(); while y != 0 { let t = x % y; x = y; y = t; } x }
+fn __math_lcm(a: i64, b: i64) -> i64 { let g = __math_gcd(a, b); if g == 0 { 0 } else { (((a / g) as i128) * (b.abs() as i128)) as i64 } }
+fn __math_is_prime(n: i64) -> bool { if n < 2 { return false; } if n < 4 { return true; } if n % 2 == 0 || n % 3 == 0 { return false; } let mut p = 5i64; while (p as i128) * (p as i128) <= n as i128 { if n % p == 0 || n % (p + 2) == 0 { return false; } p += 6; } true }
+fn __math_prime_factors(n: i64) -> V { let mut x = n.abs(); let mut out: Vec<V> = vec![]; if x >= 2 { while x % 2 == 0 { out.push(V::Int(2)); x /= 2; } let mut p = 3i64; while (p as i128) * (p as i128) <= x as i128 { while x % p == 0 { out.push(V::Int(p)); x /= p; } p += 2; } if x > 1 { out.push(V::Int(x)); } } __arrv(out) }
+fn __math_binom(n: i64, k: i64) -> V { if n < 0 || k < 0 || k > n { return V::Int(0); } let kk = if k > n - k { n - k } else { k }; let mut r: i128 = 1; for i in 1..=kk { r = r * ((n - kk + i) as i128) / (i as i128); if r > 9_007_199_254_740_991i128 { __trap("binom overflow", 0); } } V::Int(r as i64) }
+fn __math_mod_pow(b: i64, e: i64, m: i64) -> V { if m <= 0 { __trap("mod_pow: modulus must be positive", 0); } if e < 0 { __trap("mod_pow: negative exponent is not supported", 0); } let mm = m as i128; let mut base = (((b as i128) % mm) + mm) % mm; let mut exp = e as u64; let mut r: i128 = 1 % mm; while exp > 0 { if exp & 1 == 1 { r = (r * base) % mm; } base = (base * base) % mm; exp >>= 1; } V::Int(r as i64) }
+// ---- UI rendering (HTML) + browser-only DOM builtins ----
+fn __ui_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+fn __ui_valid_tag(t: &str) -> bool {
+    if t.is_empty() { return false; }
+    let mut chars = t.chars();
+    let first = chars.next().unwrap();
+    if !first.is_ascii_alphabetic() { return false; }
+    t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+fn __ui_el(tag: &str, attrs: &V, children: &V) -> V {
+    if !__ui_valid_tag(tag) { __trap(&format!("ui_el: invalid tag name {}", tag), 0); }
+    let mut out = format!("<{}", tag);
+    if let V::Map(entries) = attrs {
+        for (k, v) in entries.borrow().iter() {
+            let key = __as_str(k);
+            match v { V::Null => continue, V::Bool(false) => continue, _ => {} }
+            out.push(' ');
+            out.push_str(&key);
+            out.push_str("=\"");
+            out.push_str(&__ui_escape(&__as_str(v)));
+            out.push('"');
+        }
+    }
+    out.push('>');
+    let lower = tag.to_ascii_lowercase();
+    let voids = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+    if voids.contains(&lower.as_str()) { return V::Str(out); }
+    if let V::Arr(kids) = children {
+        for c in kids.borrow().iter() { out.push_str(&__as_str(c)); }
+    }
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+    V::Str(out)
+}
+fn __ui_doc(title: &str, body: &str, css: &str) -> V {
+    let style = if css.is_empty() { String::new() } else {
+        format!("\n  <style>{}</style>", css.replace("</style", "<\\/style"))
+    };
+    V::Str(format!("<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{}</title>{}\n</head>\n<body>\n{}\n</body>\n</html>", __ui_escape(title), style, body))
+}
+fn __ui_fragment(children: &V) -> V {
+    let mut out = String::new();
+    if let V::Arr(kids) = children { for c in kids.borrow().iter() { out.push_str(&__as_str(c)); } }
+    V::Str(out)
+}
+fn __ui_classes(names: &V) -> V {
+    let mut parts: Vec<String> = vec![];
+    if let V::Arr(items) = names {
+        for n in items.borrow().iter() {
+            let s = __as_str(n).trim().to_string();
+            if !s.is_empty() { parts.push(s); }
+        }
+    }
+    V::Str(parts.join(" "))
+}
+fn __web_only(name: &str) -> ! { __trap(&format!("{}() requires the web/browser target (build with --target web)", name), 0) }
 fn __multipart_parse(body: &str, boundary: &str) -> V {
     let delim = format!("--{}", boundary);
     let text = body.to_string();
@@ -3691,7 +4086,9 @@ class RustTranspiler {
       if (Number.isNaN(v)) return `V::Float(f64::NAN)`;
       if (v === Infinity) return `V::Float(f64::INFINITY)`;
       if (v === -Infinity) return `V::Float(f64::NEG_INFINITY)`;
-      return `V::Float(${String(v)})`;
+      let txt = String(v);
+      if (!/[.eE]/.test(txt)) txt += ".0";
+      return `V::Float(${txt})`;
     }
     return `V::Int(${String(v)})`;
   }
@@ -3810,7 +4207,7 @@ class RustTranspiler {
       case "if": return this.genIfExpr(e);
       case "match": {
         const lines = this.genMatchValueLines(e);
-        return lines.join("\n");
+        return `{\n${lines.join("\n")}\n}`;
       }
       case "while": case "for": {
         const lines = this.genLoop(e, "stmt");
@@ -4357,6 +4754,31 @@ class RustTranspiler {
       case "my_connect": return `__my_connect_v(&${s(0)})`;
       case "my_query": return `__my_query_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
       case "my_exec": return `__my_exec_v(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "pg_query_p": return `__pg_query_p_v(&(${a[0] ?? "V::Null"}), &${s(1)}, &(${a[2] ?? "V::Null"}))`;
+      case "pg_exec_p": return `__pg_exec_p_v(&(${a[0] ?? "V::Null"}), &${s(1)}, &(${a[2] ?? "V::Null"}))`;
+      case "my_query_p": return `__my_query_p_v(&(${a[0] ?? "V::Null"}), &${s(1)}, &(${a[2] ?? "V::Null"}))`;
+      case "my_exec_p": return `__my_exec_p_v(&(${a[0] ?? "V::Null"}), &${s(1)}, &(${a[2] ?? "V::Null"}))`;
+      case "gcd": return `V::Int(__math_gcd(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line})))`;
+      case "lcm": return `V::Int(__math_lcm(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line})))`;
+      case "is_prime": return `V::Bool(__math_is_prime(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line})))`;
+      case "prime_factors": return `__math_prime_factors(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}))`;
+      case "binom": return `__math_binom(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line}))`;
+      case "mod_pow": return `__math_mod_pow(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[2] ?? "V::Int(1)"}), ${line}))`;
+      case "ui_text": return `V::Str(__ui_escape(&${s(0)}))`;
+      case "ui_attr": return `V::Str(__ui_escape(&${s(0)}))`;
+      case "ui_el": return `__ui_el(&${s(0)}, &(${a[1] ?? "V::Null"}), &(${a[2] ?? "V::Null"}))`;
+      case "ui_doc": return `__ui_doc(&${s(0)}, &${s(1)}, &${s(2)})`;
+      case "ui_fragment": return `__ui_fragment(&(${a[0] ?? "V::Null"}))`;
+      case "ui_classes": return `__ui_classes(&(${a[0] ?? "V::Null"}))`;
+      case "dom_mount": return `__web_only("dom_mount")`;
+      case "dom_set": return `__web_only("dom_set")`;
+      case "dom_text": return `__web_only("dom_text")`;
+      case "dom_value": return `__web_only("dom_value")`;
+      case "dom_attr": return `__web_only("dom_attr")`;
+      case "dom_on": return `__web_only("dom_on")`;
+      case "dom_remove": return `__web_only("dom_remove")`;
+      case "dom_append": return `__web_only("dom_append")`;
+      case "web_fetch": return `__web_only("web_fetch")`;
       case "my_close": return `__net_close_v(&(${a[0] ?? "V::Null"}))`;
       case "multipart_parse": return `__multipart_parse(&${s(0)}, &${s(1)})`;
       case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close":

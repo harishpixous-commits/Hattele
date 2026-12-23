@@ -1,0 +1,16 @@
+// Integer math stdlib demo: exact on the VM, JS and AOT backends.
+fn main() {
+    println!("gcd(48, 18)   = {}", gcd(48, 18));
+    println!("lcm(21, 6)    = {}", lcm(21, 6));
+    println!("is_prime(97)  = {}", is_prime(97));
+    println!("is_prime(91)  = {}", is_prime(91));
+    println!("prime_factors(360) = {:?}", prime_factors(360));
+    println!("binom(10, 3)  = {}", binom(10, 3));
+    println!("mod_pow(3, 200, 50) = {}", mod_pow(3, 200, 50));
+
+    let mut n = 0;
+    for p in 2..50 {
+        if is_prime(p) { n = n + 1; }
+    }
+    println!("primes below 50: {}", n);
+}

@@ -148,9 +148,41 @@ describe("http client (native backend)", () => {
     }
   }, 30000);
 
-  test("http_get on VM traps with native-backend guidance", () => {
-    expect(() => runSource(`fn main() { println!("{}", http_get("http://127.0.0.1:1/").unwrap()); }`)).toThrow(/native backend/);
-  });
+  test("http_get/http_post work on the VM backend too (via curl)", async () => {
+    const port = 19900 + (process.pid % 800);
+    const srvFile = join(import.meta.dir, `_tmp_vm_http_srv_${process.pid}_${port}.mjs`);
+    writeFileSync(srvFile, [
+      `Bun.serve({ port: ${port}, hostname: "127.0.0.1",`, 
+      `  fetch(req) { const u = new URL(req.url);`, 
+      `    if (u.pathname === "/echo") return new Response(req.method === "POST" ? "posted-vm" : "hello-post");`, 
+      `    return new Response("hello-vm"); } });`,
+      `await new Promise(() => {});`,
+    ].join("\n"));
+    const proc = Bun.spawn([process.execPath, "run", srvFile], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    try {
+      const deadline = Date.now() + 15000;
+      let up = false;
+      while (Date.now() < deadline) {
+        try { const r = await fetch(`http://127.0.0.1:${port}/`); if (r.status === 200) { up = true; break; } } catch { /* not up */ }
+        await Bun.sleep(100);
+      }
+      expect(up).toBe(true);
+      const src = `
+        fn main() {
+          println!("GET {}", http_get("http://127.0.0.1:${port}/").unwrap());
+          println!("POST {}", http_post("http://127.0.0.1:${port}/echo", "ping-vm", "text/plain").unwrap());
+          println!("ERR {}", http_get("http://127.0.0.1:1/").is_err());
+        }`;
+      const out = runSource(src).stdout;
+      expect(out).toContain("GET hello-vm");
+      expect(out).toContain("POST posted-vm");
+      expect(out).toContain("ERR true");
+    } finally {
+      proc.kill();
+      await proc.exited.catch(() => {});
+      if (existsSync(srvFile)) { try { unlinkSync(srvFile); } catch { /* best effort */ } }
+    }
+  }, 30000);
 });
 
 describe("namespaces (mod files)", () => {

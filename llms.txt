@@ -6,12 +6,13 @@ Hattele source files use `.ht`. Programs are checked, verified, and run with:
 
 - `hattele run <file.ht>` / `hattele run --native <file.ht>` (outputs identical)
 - `hattele check <files...> --json` and `hattele verify <file> --json` (structured diagnostics + obligations)
-- `hattele fmt <file>`, `hattele build <file> [--target js|rust|browser|wasm] [--exe] [--aot]`, `hattele repl`, `hattele disasm`
+- `hattele fmt <file>`, `hattele build <file> [--target js|rust|browser|web|wasm] [--exe] [--aot]`, `hattele repl`, `hattele disasm`
+- Full-stack UI in Hattele: write frontend code in `.ht` with HTML builtins `ui_text ui_attr ui_el ui_fragment ui_classes ui_doc` and browser DOM builtins `dom_mount dom_set dom_append dom_text dom_value dom_attr dom_on dom_remove web_fetch`; build with `hattele build app.ht --target web -o app.html` (or `-o dist` for index.html + app.mjs) and serve it from a Hattele backend; see examples/ui_app.ht and docs/FRONTEND.md
 - `hattele harness <file> [--cases cases.json] [--native] [--bench] [--json]` — the single evaluation loop (compile+verify+mem+sandboxed cases, one verdict); `hattele test --coverage`, `hattele profile`, `hattele mem`, `hattele fix`, `hattele schema`, `hattele completions <shell>`, `hattele clean`
 - `hattele serve` (newline JSON-RPC daemon, content-hash cached) and `hattele mcp` (Model Context Protocol server: tools `hattele_check`, `hattele_run`, `hattele_verify`, `hattele_format`, `hattele_disasm`, `hattele_symbols`, `hattele_repl`, `hattele_harness`), with client configs in `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`
 - Run with Bun: `bun run src/cli.ts <cmd>` (Windows: `bun.cmd` if the ps1 shim is blocked)
 
-Language essentials: Rust-shaped `fn/struct/enum/impl/trait/match`, closures, ranges, `as` casts, `?`, generics (erased), `Vec/Option/Result/Map/HashSet`, macros (`println! vec! assert! assert_eq! prove!{}`), contracts, effects (`#[effects("fs","net","exec")]`), raw TCP/UDP, PostgreSQL/MySQL wire drivers, multipart parsing, HS256 JWT, structured logging, and WASM (WASI) builds:
+Language essentials: Rust-shaped `fn/struct/enum/impl/trait/match`, closures, ranges, `as` casts, `?`, generics (erased), `Vec/Option/Result/Map/HashSet`, macros (`println! vec! assert! assert_eq! prove!{}`), contracts, effects (`#[effects("fs","net","exec")]`), raw TCP/UDP, PostgreSQL/MySQL wire drivers (bound-parameter `pg_query_p`/`pg_exec_p` via extended protocol, `my_query_p`/`my_exec_p`, MySQL caching_sha2 RSA full auth), multipart parsing, HS256 JWT, structured logging, math stdlib (`gcd lcm is_prime prime_factors binom mod_pow`), and WASM (WASI) builds:
 
 ```hattele
 #[total]
@@ -50,6 +51,8 @@ Non-Copy values move (use-after-move is a compile error); integers are exact wit
 - [completeness tour (HashSet/URL/CSV/JWT/dates/args)](examples/completeness.ht)
 - [multipart form parsing](examples/multipart.ht)
 - [harness demo + cases](examples/harness_demo.ht)
+- [frontend UI in Hattele](examples/ui_app.ht)
+- [integer math stdlib](examples/math.ht)
 
 ## Skill
 

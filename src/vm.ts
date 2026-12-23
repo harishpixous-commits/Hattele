@@ -3,12 +3,12 @@
 // closure cells, and runtime contract checks in debug builds.
 
 import { OP, NATIVES, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join as pathJoin } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 
 export class VmTrap extends Error {
   line?: number;
@@ -795,14 +795,47 @@ export function pgConnect(host: string, port: number, user: string, password: st
     throw e;
   }
 }
+export function pgParamText(v: any): string | null {
+  if (v && typeof v === "object" && "$v" in v) {
+    if (v.$v === "Null") return null;
+    if (v.$v === "Str") return String(v.a?.[0] ?? "");
+    if (v.$v === "Num") { const n = Number(v.a?.[0]); return Number.isInteger(n) ? String(Math.trunc(n)) : String(n); }
+    if (v.$v === "Bool") return v.a?.[0] ? "true" : "false";
+    return JSON.stringify(fromJsonValue(v));
+  }
+  if (v === null || v === undefined) return null;
+  if (typeof v === "number") return Number.isInteger(v) ? String(Math.trunc(v)) : String(v);
+  if (typeof v === "boolean") return v ? "true" : "false";
+  return String(v);
+}
+export function pgExtendedQuery(state: PgState, sql: string, params: any[]): { rows: Map<string, any>[]; affected: number } {
+  const i16 = (n: number) => { const b = new Uint8Array(2); new DataView(b.buffer).setInt16(0, n, false); return b; };
+  const i32 = (n: number) => { const b = new Uint8Array(4); new DataView(b.buffer).setInt32(0, n, false); return b; };
+  pgSendMsg(state.fd, "P", concatBytes([cstrBytes(""), cstrBytes(sql), i16(0)]));
+  const bindParts: Uint8Array[] = [cstrBytes(""), cstrBytes(""), i16(0), i16(params.length)];
+  for (const p of params) {
+    const t = pgParamText(p);
+    if (t === null) bindParts.push(i32(-1));
+    else { const bytes = Buffer.from(t, "utf8"); bindParts.push(i32(bytes.length), bytes); }
+  }
+  bindParts.push(i16(0));
+  pgSendMsg(state.fd, "B", concatBytes(bindParts));
+  pgSendMsg(state.fd, "D", concatBytes([new Uint8Array([0x50]), cstrBytes("")]));
+  pgSendMsg(state.fd, "E", concatBytes([cstrBytes(""), i32(0)]));
+  pgSendMsg(state.fd, "S", new Uint8Array(0));
+  return pgCollectResults(state.reader);
+}
 export function pgSimpleQuery(state: PgState, sql: string): { rows: Map<string, any>[]; affected: number } {
   pgSendMsg(state.fd, "Q", cstrBytes(sql));
+  return pgCollectResults(state.reader);
+}
+function pgCollectResults(reader: FdReader): { rows: Map<string, any>[]; affected: number } {
   let fields: string[] = [];
   const rows: Map<string, any>[] = [];
   let affected = 0;
   let errText = "";
   for (;;) {
-    const msg = pgReadMsg(state.reader);
+    const msg = pgReadMsg(reader);
     if (msg.type === "T") {
       const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
       const n = dv.getInt16(0, false);
@@ -853,6 +886,132 @@ export function myAuthToken(plugin: string, password: string, scramble: Uint8Arr
   const s2 = createHash("sha1").update(s1).digest();
   const s3 = createHash("sha1").update(Buffer.from(scramble)).update(s2).digest();
   return xor(s1, s3);
+}
+export function myEscapeString(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    if (ch === "\0") out += "\\0";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "'") out += "\\'";
+    else if (ch === '"') out += '\\"';
+    else if (ch === "\x1a") out += "\\Z";
+    else out += ch;
+  }
+  return out;
+}
+export function myParamLiteral(v: any): string {
+  if (v && typeof v === "object" && "$v" in v) {
+    if (v.$v === "Null") return "NULL";
+    if (v.$v === "Bool") return v.a?.[0] ? "1" : "0";
+    if (v.$v === "Num") { const n = Number(v.a?.[0]); return Number.isInteger(n) ? String(Math.trunc(n)) : String(n); }
+    if (v.$v === "Str") return "'" + myEscapeString(String(v.a?.[0] ?? "")) + "'";
+    return "'" + myEscapeString(JSON.stringify(fromJsonValue(v))) + "'";
+  }
+  if (v === null || v === undefined) return "NULL";
+  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "number") return Number.isInteger(v) ? String(Math.trunc(v)) : String(v);
+  return "'" + myEscapeString(String(v)) + "'";
+}
+export function myInterpolate(sql: string, params: any[]): string {
+  const text = String(sql);
+  let out = "";
+  let pi = 0;
+  let state: "" | "'" | '"' | "`" = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (state) {
+      out += ch;
+      if (ch === "\\" && state !== "`" && i + 1 < text.length) { out += text[++i]; continue; }
+      if (ch === state) {
+        if (text[i + 1] === state && state !== "`") { out += text[++i]; continue; }
+        state = "";
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") { state = ch as any; out += ch; continue; }
+    if (ch === "?") {
+      if (pi >= params.length) throw new Error("my_query_p: not enough parameters for placeholders");
+      out += myParamLiteral(params[pi++]);
+      continue;
+    }
+    out += ch;
+  }
+  if (pi !== params.length) throw new Error(`my_query_p: ${params.length} parameter(s) supplied but ${pi} placeholder(s) used`);
+  return out;
+}
+function derReadTlv(buf: Uint8Array, off: number): { tag: number; start: number; end: number; next: number } {
+  const tag = buf[off];
+  let pos = off + 1;
+  let len = buf[pos++];
+  if (len & 0x80) {
+    const nbytes = len & 0x7f;
+    len = 0;
+    for (let i = 0; i < nbytes; i++) len = (len << 8) | buf[pos++];
+  }
+  return { tag, start: pos, end: pos + len, next: pos + len };
+}
+export function parseRsaPublicKeyPem(pem: string): { n: bigint; e: bigint; k: number } {
+  const b64 = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const der = Buffer.from(b64, "base64");
+  const bigintOf = (bytes: Uint8Array): bigint => {
+    let b = bytes;
+    while (b.length > 1 && b[0] === 0) b = b.subarray(1);
+    let v = 0n;
+    for (const x of b) v = (v << 8n) | BigInt(x);
+    return v;
+  };
+  const outer = derReadTlv(der, 0);
+  let off = outer.start;
+  const algId = derReadTlv(der, off);
+  off = algId.next;
+  const bitStr = derReadTlv(der, off);
+  const rsaDer = der.subarray(bitStr.start + 1, bitStr.end);
+  const seq = derReadTlv(rsaDer, 0);
+  let p = seq.start;
+  const nTlv = derReadTlv(rsaDer, p);
+  const n = bigintOf(rsaDer.subarray(nTlv.start, nTlv.end));
+  p = nTlv.next;
+  const eTlv = derReadTlv(rsaDer, p);
+  const e = bigintOf(rsaDer.subarray(eTlv.start, eTlv.end));
+  let k = 0;
+  { let t = n; while (t > 0n) { k++; t >>= 8n; } }
+  return { n, e, k: Math.max(1, k) };
+}
+export function rsaPkcs1v15Encrypt(msg: Uint8Array, n: bigint, e: bigint, k: number): Uint8Array {
+  const psLen = k - msg.length - 3;
+  if (psLen < 8) throw new Error("password too long for RSA public key");
+  const padded = new Uint8Array(k);
+  padded[1] = 0x02;
+  for (let i = 0; i < psLen; i++) {
+    let b = 0;
+    while (b === 0) b = randomBytes(1)[0];
+    padded[2 + i] = b;
+  }
+  padded[2 + psLen] = 0x00;
+  padded.set(msg, 3 + psLen);
+  let m = 0n;
+  for (const x of padded) m = (m << 8n) | BigInt(x);
+  let base = m % n;
+  let exp = e;
+  let result = 1n;
+  while (exp > 0n) {
+    if (exp & 1n) result = (result * base) % n;
+    base = (base * base) % n;
+    exp >>= 1n;
+  }
+  const out = new Uint8Array(k);
+  let c = result;
+  for (let i = k - 1; i >= 0; i--) { out[i] = Number(c & 0xffn); c >>= 8n; }
+  return out;
+}
+export function myRsaToken(password: string, scramble: Uint8Array, pem: string): Uint8Array {
+  const { n, e, k } = parseRsaPublicKeyPem(pem);
+  const pw = Buffer.concat([Buffer.from(password, "utf8"), Buffer.from([0])]);
+  const xored = new Uint8Array(pw.length);
+  for (let i = 0; i < pw.length; i++) xored[i] = pw[i] ^ (scramble.length ? scramble[i % scramble.length] : 0);
+  return rsaPkcs1v15Encrypt(xored, n, e, k);
 }
 interface MyState { fd: any; reader: FdReader }
 function myReadPacket(reader: FdReader): Uint8Array {
@@ -951,6 +1110,8 @@ export function myConnect(host: string, port: number, user: string, password: st
     };
     let resp = doLogin(plugin, scramble, 1);
     let seq = 2;
+    let curScramble: Uint8Array = new Uint8Array(scramble);
+    let rsaKeyRequested = false;
     for (;;) {
       if (resp[0] === 0x00) return { fd, reader };
       if (resp[0] === 0xff) throw myErr(resp);
@@ -961,6 +1122,7 @@ export function myConnect(host: string, port: number, user: string, password: st
         let data = resp.subarray(end + 1);
         const dnul = data.indexOf(0);
         if (dnul >= 0) data = data.subarray(0, dnul);
+        curScramble = new Uint8Array(data);
         const token = myAuthToken(newPlugin, password, new Uint8Array(data));
         mySendPacket(fd, seq, concatBytes([lenencIntBytes(token.length), token]));
         seq++;
@@ -974,7 +1136,18 @@ export function myConnect(host: string, port: number, user: string, password: st
         continue;
       }
       if (resp[0] === 0x01 && resp[1] === 4) {
-        throw new Error("MySQL caching_sha2_password full authentication (RSA/TLS) is not supported on this backend; use mysql_native_password or a cached-credential login");
+        // caching_sha2 full authentication: request the server RSA public key, then send the XORed password RSA-encrypted (PKCS#1 v1.5).
+        void rsaKeyRequested;
+        mySendPacket(fd, seq, new Uint8Array([0x02]));
+        seq++;
+        const keyPkt = myReadPacket(reader);
+        if (keyPkt[0] === 0xff) throw myErr(keyPkt);
+        const pem = Buffer.from(keyPkt.subarray(1)).toString("utf8");
+        const encrypted = myRsaToken(password, curScramble, pem);
+        mySendPacket(fd, seq, encrypted);
+        seq++;
+        resp = myReadPacket(reader);
+        continue;
       }
       throw new Error("unexpected MySQL handshake response");
     }
@@ -1028,12 +1201,58 @@ export function myTextQuery(state: MyState, sql: string): { rows: Map<string, an
   return { rows, affected: rows.length };
 }
 
+// ---- math stdlib ----
+export function mathGcd(a: any, b: any): number { let x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); while (y) { const t = x % y; x = y; y = t; } return x; }
+export function mathLcm(a: any, b: any): number { const x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); if (!x || !y) return 0; return (x / mathGcd(x, y)) * y; }
+export function mathIsPrime(n: any): boolean { const x = Math.trunc(Number(n)); if (!Number.isFinite(x) || x < 2) return false; if (x < 4) return true; if (x % 2 === 0 || x % 3 === 0) return false; for (let p = 5; p * p <= x; p += 6) if (x % p === 0 || x % (p + 2) === 0) return false; return true; }
+export function mathPrimeFactors(n: any): number[] { let x = Math.trunc(Number(n)); const out: number[] = []; if (!Number.isFinite(x)) return out; x = Math.abs(x); if (x < 2) return out; while (x % 2 === 0) { out.push(2); x /= 2; } for (let p = 3; p * p <= x; p += 2) while (x % p === 0) { out.push(p); x /= p; } if (x > 1) out.push(x); return out; }
+export function mathBinom(n: any, k: any): number { const N = Math.trunc(Number(n)); let K = Math.trunc(Number(k)); if (N < 0 || K < 0 || K > N) return 0; if (K > N - K) K = N - K; let r = 1; for (let i = 1; i <= K; i++) { r = Math.round((r * (N - K + i)) / i); if (r > Number.MAX_SAFE_INTEGER) throw new Error("binom overflow"); } return r; }
+export function mathModPow(b: any, e: any, m: any): number { const mod = BigInt(Math.trunc(Number(m))); if (mod <= 0n) throw new Error("mod_pow: modulus must be positive"); const exp = BigInt(Math.trunc(Number(e))); if (exp < 0n) throw new Error("mod_pow: negative exponent is not supported"); const base = ((BigInt(Math.trunc(Number(b))) % mod) + mod) % mod; let r = 1n % mod; let pw = base; let x = exp; while (x > 0n) { if (x & 1n) r = (r * pw) % mod; pw = (pw * pw) % mod; x >>= 1n; } return Number(r); }
+
+// ---- UI rendering (HTML) + browser DOM builtins ----
+function htmlEscape(s: string): string {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+export function uiText(s: any): string { return htmlEscape(String(s ?? "")); }
+export function uiEl(tag: any, attrs: any, children: any): string {
+  const t = String(tag ?? "");
+  if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(t)) throw new Error("ui_el: invalid tag name " + JSON.stringify(t));
+  let out = "<" + t;
+  if (attrs instanceof Map) {
+    for (const [k, v] of attrs) {
+      const key = String(k);
+      if (!/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(key)) throw new Error("ui_el: invalid attribute name " + JSON.stringify(key));
+      if (v === null || v === undefined || v === false) continue;
+      out += " " + key + "=\"" + htmlEscape(String(v)) + "\"";
+    }
+  }
+  out += ">";
+  if (VOID_TAGS.has(t.toLowerCase())) return out;
+  if (Array.isArray(children)) for (const c of children) out += String(c ?? "");
+  return out + "</" + t + ">";
+}
+export function uiDoc(title: any, body: any, css: any): string {
+  const style = css && String(css).length ? "\n  <style>" + String(css).replace(/<\/style/gi, "<\\/style") + "</style>" : "";
+  return "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>" + htmlEscape(String(title ?? "")) + "</title>" + style + "\n</head>\n<body>\n" + String(body ?? "") + "\n</body>\n</html>";
+}
+export function uiFragment(children: any): string { return (Array.isArray(children) ? children : []).map((c: any) => String(c ?? "")).join(""); }
+export function uiClasses(names: any): string { return (Array.isArray(names) ? names : []).map((n: any) => String(n ?? "").trim()).filter(Boolean).join(" "); }
+
+const __browserOnlyMsgs: Record<string, string> = {
+  dom_mount: "dom_mount()", dom_set: "dom_set()", dom_text: "dom_text()", dom_value: "dom_value()",
+  dom_attr: "dom_attr()", dom_on: "dom_on()", dom_remove: "dom_remove()", dom_append: "dom_append()", web_fetch: "web_fetch()",
+};
+
 export class VM {
   byName = new Map<string, CompiledFn>();
   stdout = "";
   stderr = "";
   private inputLines: string[];
   private inputPos = 0;
+  private inputProvided = false;
+  private stdinBuf: Buffer = Buffer.alloc(0);
+  private stdinEof = false;
   private steps = 0;
   private depth = 0;
   private _dbgLine = 0;
@@ -1056,9 +1275,35 @@ export class VM {
     this.maxSteps = opts.maxSteps ?? Infinity;
     this._profile = !!opts.profile;
     this._deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : 0;
+    this.inputProvided = opts.input !== undefined;
     this.inputLines = (opts.input ?? "").split(/\r?\n/);
     // drop trailing empty from final newline handling: keep as-is except exact-end
     if (this.inputLines.length && this.inputLines[this.inputLines.length - 1] === "") this.inputLines.pop();
+  }
+
+  private readLineLazy(): string {
+    for (;;) {
+      const nl = this.stdinBuf.indexOf(10);
+      if (nl >= 0) {
+        const line = this.stdinBuf.subarray(0, nl).toString("utf8").replace(/\r$/, "");
+        this.stdinBuf = this.stdinBuf.subarray(nl + 1);
+        return line;
+      }
+      if (this.stdinEof) {
+        if (this.stdinBuf.length > 0) {
+          const rest = this.stdinBuf.toString("utf8").replace(/\r$/, "");
+          this.stdinBuf = Buffer.alloc(0);
+          return rest;
+        }
+        return "";
+      }
+      const chunk = Buffer.alloc(4096);
+      let n = 0;
+      try { n = readSync(0, chunk, 0, chunk.length, null); }
+      catch { n = 0; }
+      if (n <= 0) { this.stdinEof = true; continue; }
+      this.stdinBuf = Buffer.concat([this.stdinBuf, chunk.subarray(0, n)]);
+    }
   }
 
   writeOut(s: string) { this.stdout += s; this.opts.onOut?.(s); }
@@ -1776,7 +2021,7 @@ export class VM {
     if (this.opts.denyExec && name === "run_command") {
       return this.trap("capability denied: process execution blocked by --deny-exec", fn, ip);
     }
-    if (this.opts.denyNet && ["http_get", "http_post", "tcp_connect", "tcp_listen", "tcp_accept", "tcp_send", "tcp_recv", "udp_bind", "udp_send", "udp_recv", "udp_recv_from", "pg_connect", "pg_query", "pg_exec", "my_connect", "my_query", "my_exec"].includes(name)) {
+    if (this.opts.denyNet && ["http_get", "http_post", "tcp_connect", "tcp_listen", "tcp_accept", "tcp_send", "tcp_recv", "udp_bind", "udp_send", "udp_recv", "udp_recv_from", "pg_connect", "pg_query", "pg_exec", "pg_query_p", "pg_exec_p", "my_connect", "my_query", "my_exec", "my_query_p", "my_exec_p"].includes(name)) {
       return this.trap("capability denied: network access blocked by --deny-net", fn, ip);
     }
     switch (name) {
@@ -1805,8 +2050,11 @@ export class VM {
       case "sqrt": return typeof args[0] === "number" ? Math.sqrt(args[0]) : this.trap("sqrt() expects a number", fn, ip);
       case "pow": return Math.pow(Number(args[0]), Number(args[1]));
       case "input": case "read_line": {
-        if (this.inputPos < this.inputLines.length) return this.inputLines[this.inputPos++];
-        return "";
+        if (this.inputProvided) {
+          if (this.inputPos < this.inputLines.length) return this.inputLines[this.inputPos++];
+          return "";
+        }
+        return this.readLineLazy();
       }
       case "args": return [...(this.opts.args ?? [])];
       case "exit": throw new ExitSignal(typeof args[0] === "number" ? Math.trunc(args[0]) : 0);
@@ -2082,6 +2330,64 @@ export class VM {
         }
         return null;
       }
+      case "pg_query_p": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "Pg") return this.trap("pg_query_p() expects a Pg connection from pg_connect()", fn, ip);
+        try { return makeVariant("Ok", [pgExtendedQuery(v.state, String(args[1] ?? ""), Array.isArray(args[2]) ? args[2] : []).rows]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "pg_exec_p": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "Pg") return this.trap("pg_exec_p() expects a Pg connection from pg_connect()", fn, ip);
+        try { return makeVariant("Ok", [pgExtendedQuery(v.state, String(args[1] ?? ""), Array.isArray(args[2]) ? args[2] : []).affected]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "my_query_p": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "My") return this.trap("my_query_p() expects a My connection from my_connect()", fn, ip);
+        try { return makeVariant("Ok", [myTextQuery(v.state, myInterpolate(String(args[1] ?? ""), Array.isArray(args[2]) ? args[2] : [])).rows]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "my_exec_p": {
+        const v = args[0];
+        if (!v || typeof v !== "object" || v.$t !== "My") return this.trap("my_exec_p() expects a My connection from my_connect()", fn, ip);
+        try { return makeVariant("Ok", [myTextQuery(v.state, myInterpolate(String(args[1] ?? ""), Array.isArray(args[2]) ? args[2] : [])).affected]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "gcd": return mathGcd(args[0], args[1]);
+      case "lcm": return mathLcm(args[0], args[1]);
+      case "is_prime": return mathIsPrime(args[0]);
+      case "prime_factors": return mathPrimeFactors(args[0]);
+      case "binom": return mathBinom(args[0], args[1]);
+      case "mod_pow": return mathModPow(args[0], args[1], args[2]);
+      case "ui_text": return uiText(args[0]);
+      case "ui_attr": return uiText(args[0]);
+      case "ui_el": return uiEl(args[0], args[1], args[2]);
+      case "ui_doc": return uiDoc(args[0], args[1], args[2]);
+      case "ui_fragment": return uiFragment(args[0]);
+      case "ui_classes": return uiClasses(args[0]);
+      case "dom_mount": case "dom_set": case "dom_text": case "dom_value": case "dom_attr": case "dom_on": case "dom_remove": case "dom_append": case "web_fetch":
+        return this.trap(__browserOnlyMsgs[name] + " requires the web/browser target (build with --target web)", fn, ip);
+      case "http_get": {
+        try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        catch (e: any) { return makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
+      }
+      case "http_post": {
+        try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(args[2] ?? "text/plain"), "--data-binary", String(args[1] ?? ""), String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        catch (e: any) { return makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
+      }
+      case "http_get_async": {
+        let r: any;
+        try { r = makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        catch (e: any) { r = makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
+        return { $t: "Future", value: r };
+      }
+      case "http_post_async": {
+        let r: any;
+        try { r = makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(args[2] ?? "text/plain"), "--data-binary", String(args[1] ?? ""), String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        catch (e: any) { r = makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
+        return { $t: "Future", value: r };
+      }
       case "env": return process.env[String(args[0] ?? "")] ?? "";
       case "env_or": { const v = process.env[String(args[0] ?? "")]; return v === undefined ? String(args[1] ?? "") : v; }
       case "time_ms": return Date.now();
@@ -2136,7 +2442,7 @@ export class VM {
         const vals = arr.map((f: any) => (f && typeof f === "object" && f.$t === "Future" ? f.value ?? null : f ?? null));
         return { $t: "Future", value: vals };
       }
-      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": case "http_get": case "http_post": case "http_get_async": case "http_post_async": case "serve_ws": case "ws_connect": case "ws_send": case "ws_recv_async": case "ws_close": {
+      case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close": case "serve_ws": case "ws_connect": case "ws_send": case "ws_recv_async": case "ws_close": {
         return this.trap(`${name}() requires the native backend (synchronous SQLite via Bun) — run with --native or build with --exe`, fn, ip);
       }
       case "path_exists": return existsSync(String(args[0] ?? ""));

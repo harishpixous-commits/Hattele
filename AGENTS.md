@@ -30,6 +30,7 @@ bun run src/cli.ts run <file> --sandbox --timeout-ms 5000 --max-memory 64MB
 bun run src/cli.ts schema                       # machine-readable language schema (JSON)
 bun run src/cli.ts fix <file>                   # auto-fix unused vars + missing effects
 bun run src/cli.ts build <file> --target browser -o lib.mjs  # browser/frontend library module
+bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html  # full browser UI app written in Hattele (index.html+app.mjs with -o dir)
 bun run src/cli.ts mem <file> [--json]                # smart memory allocation report (arena/pool/capacity tips)
 bun run src/cli.ts run <file> --mem-stats             # VM allocator stats to stderr
 bun run src/cli.ts harness <file> --cases cases.json --native --bench --json  # THE Harness: compile+verify+mem+sandboxed cases+parity, one verdict (also daemon method `harness`, MCP tool `hattele_harness`)
@@ -94,7 +95,11 @@ Agent programmatic access (prefer these over scraping stderr):
   `read_file/write_file`, `json_parse/json_stringify` (built-in `Json` enum),
   `serve(port, handler)` HTTP server + `respond/html_response/json_response/
   file_response/with_header/with_cors/static_response` (native backend for
-  serve/DB; helpers also VM; SPA hosting per docs/FRONTEND.md), synchronous
+  serve/DB; helpers also VM; SPA hosting per docs/FRONTEND.md), frontend UI
+  builtins `ui_text/ui_attr/ui_el/ui_fragment/ui_classes/ui_doc` (all backends)
+  and browser-only `dom_mount/dom_set/dom_text/dom_value/dom_attr/dom_on/
+  dom_remove/dom_append/web_fetch` (built with `--target web`), math builtins
+  `gcd/lcm/is_prime/prime_factors/binom/mod_pow`, synchronous
   SQLite `db_open/db_exec/db_run/db_query/db_query_p/db_close` (native only). Macros:
   `println! print! eprintln! format! assert! assert_eq! assert_ne!
   panic! vec![...] dbg! prove!{}`. `println!` format: `{}`, `{name}`,

@@ -1,0 +1,63 @@
+// Hattele frontend app — the UI is written in Hattele itself.
+// Build: hattele build examples/ui_app.ht --target web -o ui_app.html
+// Or into a served directory: hattele build examples/ui_app.ht --target web -o frontend/dist
+
+fn card(title: str, body: str) -> str {
+    let mut attrs: Map<str, str> = Map::new();
+    attrs.insert("class", ui_classes(vec!["card", "shadow"]));
+    ui_el("section", attrs, vec![
+        ui_el("h2", Map::new(), vec![ui_text(title)]),
+        ui_el("p", Map::new(), vec![ui_text(body)]),
+    ])
+}
+
+fn render(n: i64) -> str {
+    let mut countAttrs: Map<str, str> = Map::new();
+    countAttrs.insert("id", "count");
+    countAttrs.insert("class", "count");
+    let mut nameAttrs: Map<str, str> = Map::new();
+    nameAttrs.insert("id", "name");
+    nameAttrs.insert("placeholder", "Your name");
+    let mut greetAttrs: Map<str, str> = Map::new();
+    greetAttrs.insert("id", "greeting");
+    ui_fragment(vec![
+        ui_el("h1", Map::new(), vec![ui_text("Hattele UI")]),
+        card("Frontend in Hattele", "This DOM was built by Hattele code, not JavaScript."),
+        ui_el("p", Map::new(), vec![ui_text("Count: ")]),
+        ui_el("span", countAttrs, vec![ui_text(str(n))]),
+        ui_el("div", Map::new(), vec![
+            ui_el("button", buttonAttrs("inc"), vec![ui_text("+1")]),
+            ui_el("button", buttonAttrs("dec"), vec![ui_text("-1")]),
+        ]),
+        ui_el("input", nameAttrs, vec![]),
+        ui_el("button", buttonAttrs("hello"), vec![ui_text("Greet")]),
+        ui_el("strong", greetAttrs, vec![ui_text("")]),
+    ])
+}
+
+fn buttonAttrs(id: str) -> Map<str, str> {
+    let mut attrs: Map<str, str> = Map::new();
+    attrs.insert("id", id);
+    attrs.insert("type", "button");
+    attrs
+}
+
+fn main() {
+    let mut n = 0;
+    dom_mount("#app", render(n));
+    dom_on("#inc", "click", |e| {
+        n = n + 1;
+        dom_text("#count", str(n));
+        dom_attr("#count", "data-count", str(n));
+    });
+    dom_on("#dec", "click", |e| {
+        if n > 0 { n = n - 1; }
+        dom_text("#count", str(n));
+        dom_attr("#count", "data-count", str(n));
+    });
+    dom_on("#hello", "click", |e| {
+        let who = dom_value("#name");
+        if len(who) == 0 { dom_text("#greeting", "Hello, stranger!"); }
+        else { dom_text("#greeting", "Hello, " + who + "!"); }
+    });
+}

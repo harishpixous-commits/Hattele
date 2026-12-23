@@ -56,6 +56,11 @@ export const NATIVES = [
   "pg_connect", "pg_query", "pg_exec", "pg_close",
   "my_connect", "my_query", "my_exec", "my_close",
   "multipart_parse",
+  "pg_query_p", "pg_exec_p", "my_query_p", "my_exec_p",
+  "ui_text", "ui_attr", "ui_el", "ui_doc", "ui_fragment", "ui_classes",
+  "dom_mount", "dom_set", "dom_text", "dom_value", "dom_attr", "dom_on", "dom_remove", "dom_append",
+  "web_fetch",
+  "gcd", "lcm", "is_prime", "prime_factors", "binom", "mod_pow",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 

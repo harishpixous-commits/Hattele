@@ -1189,6 +1189,7 @@ function __myConnect(host, port, user, password, database) {
     };
     let resp = doLogin(plugin, scramble, 1);
     let seq = 2;
+    let curScramble = new Uint8Array(scramble);
     for (;;) {
       if (resp[0] === 0x00) return { $t: "My", fd: fd, reader: reader };
       if (resp[0] === 0xff) throw __myErr(resp);
@@ -1198,6 +1199,7 @@ function __myConnect(host, port, user, password, database) {
         let data = resp.subarray(end + 1);
         const dnul = data.indexOf(0);
         if (dnul >= 0) data = data.subarray(0, dnul);
+        curScramble = new Uint8Array(data);
         const token = __myAuthToken(newPlugin, password, new Uint8Array(data));
         __mySendPacket(fd, seq, __concatBytes([__lenencIntBytes(token.length), token]));
         seq++;
@@ -1205,7 +1207,18 @@ function __myConnect(host, port, user, password, database) {
         continue;
       }
       if (resp[0] === 0x01 && resp[1] === 3) { resp = __myReadPacket(reader); seq++; continue; }
-      if (resp[0] === 0x01 && resp[1] === 4) throw new Error("MySQL caching_sha2_password full authentication (RSA/TLS) is not supported on this backend; use mysql_native_password or a cached-credential login");
+      if (resp[0] === 0x01 && resp[1] === 4) {
+        __mySendPacket(fd, seq, new Uint8Array([0x02]));
+        seq++;
+        const keyPkt = __myReadPacket(reader);
+        if (keyPkt[0] === 0xff) throw __myErr(keyPkt);
+        const pem = Buffer.from(keyPkt.subarray(1)).toString("utf8");
+        const encrypted = __myRsaToken(password, curScramble, pem);
+        __mySendPacket(fd, seq, encrypted);
+        seq++;
+        resp = __myReadPacket(reader);
+        continue;
+      }
       throw new Error("unexpected MySQL handshake response");
     }
   } catch (e) { try { __sockClose(fd); } catch (_e) {} throw e; }
@@ -1269,6 +1282,275 @@ function __myExecSafe(my, sql) {
   catch (e) { return __variant("Err", String((e && e.message) || e)); }
 }
 function __myClose(my) { try { __mySendPacket(my.fd, 0, new Uint8Array([0x01])); } catch (e) {} __sockClose(my.fd); return null; }
+// ---- bound parameters + MySQL RSA full auth (JS mirrors of the VM code) ----
+function __pgParamText(v) {
+  if (v && typeof v === "object" && "$v" in v) {
+    if (v.$v === "Null") return null;
+    if (v.$v === "Str") return String((v.a && v.a[0]) ?? "");
+    if (v.$v === "Num") { const n = Number(v.a && v.a[0]); return Number.isInteger(n) ? String(Math.trunc(n)) : String(n); }
+    if (v.$v === "Bool") return v.a && v.a[0] ? "true" : "false";
+    return __jsonStringify(v);
+  }
+  if (v === null || v === undefined) return null;
+  if (typeof v === "number") return Number.isInteger(v) ? String(Math.trunc(v)) : String(v);
+  if (typeof v === "boolean") return v ? "true" : "false";
+  return String(v);
+}
+function __pgExtendedQuery(pg, sql, params) {
+  const i16 = function (n) { const b = new Uint8Array(2); new DataView(b.buffer).setInt16(0, n, false); return b; };
+  const i32 = function (n) { const b = new Uint8Array(4); new DataView(b.buffer).setInt32(0, n, false); return b; };
+  __pgSendMsg(pg.fd, "P", __concatBytes([__cstr(""), __cstr(String(sql ?? "")), i16(0)]));
+  const bindParts = [__cstr(""), __cstr(""), i16(0), i16(params.length)];
+  for (const p of params) {
+    const t = __pgParamText(p);
+    if (t === null) bindParts.push(i32(-1));
+    else { const bytes = Buffer.from(t, "utf8"); bindParts.push(i32(bytes.length), bytes); }
+  }
+  bindParts.push(i16(0));
+  __pgSendMsg(pg.fd, "B", __concatBytes(bindParts));
+  __pgSendMsg(pg.fd, "D", __concatBytes([new Uint8Array([0x50]), __cstr("")]));
+  __pgSendMsg(pg.fd, "E", __concatBytes([__cstr(""), i32(0)]));
+  __pgSendMsg(pg.fd, "S", new Uint8Array(0));
+  let fields = [];
+  const rows = [];
+  let affected = 0;
+  let errText = "";
+  for (;;) {
+    const msg = __pgReadMsg(pg.reader);
+    if (msg.type === "T") {
+      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
+      const n = dv.getInt16(0, false);
+      let off = 2;
+      fields = [];
+      for (let i = 0; i < n; i++) {
+        const end = msg.payload.indexOf(0, off);
+        fields.push(Buffer.from(msg.payload.subarray(off, end)).toString("utf8"));
+        off = end + 1 + 18;
+      }
+    } else if (msg.type === "D") {
+      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
+      const n = dv.getInt16(0, false);
+      let off = 2;
+      const row = new Map();
+      for (let i = 0; i < n; i++) {
+        const len = dv.getInt32(off, false); off += 4;
+        if (len < 0) row.set(fields[i] || ("col" + i), __variant("Null"));
+        else { row.set(fields[i] || ("col" + i), __variant("Str", Buffer.from(msg.payload.subarray(off, off + len)).toString("utf8"))); off += len; }
+      }
+      rows.push(row);
+    } else if (msg.type === "C") {
+      const tag = Buffer.from(msg.payload).toString("utf8").replace(/\0.*$/, "");
+      const lastTok = tag.trim().split(/\s+/).pop() || "";
+      const n = parseInt(lastTok, 10);
+      affected = Number.isNaN(n) ? 0 : n;
+    } else if (msg.type === "E") {
+      errText = __pgErrText(msg.payload);
+    } else if (msg.type === "Z") break;
+  }
+  if (errText) throw new Error(errText);
+  return { rows: rows, affected: affected };
+}
+function __pgQueryPSafe(pg, sql, params) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  try { return __variant("Ok", __pgExtendedQuery(pg, String(sql ?? ""), Array.isArray(params) ? params : []).rows); }
+  catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __pgExecPSafe(pg, sql, params) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  try { return __variant("Ok", __pgExtendedQuery(pg, String(sql ?? ""), Array.isArray(params) ? params : []).affected); }
+  catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __myEscapeString(s) {
+  let out = "";
+  for (const ch of String(s)) {
+    if (ch === "\0") out += "\\0";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\\") out += "\\\\";
+    else if (ch === "'") out += "\\'";
+    else if (ch === '"') out += '\\"';
+    else if (ch === "\x1a") out += "\\Z";
+    else out += ch;
+  }
+  return out;
+}
+function __myParamLiteral(v) {
+  if (v && typeof v === "object" && "$v" in v) {
+    if (v.$v === "Null") return "NULL";
+    if (v.$v === "Bool") return v.a && v.a[0] ? "1" : "0";
+    if (v.$v === "Num") { const n = Number(v.a && v.a[0]); return Number.isInteger(n) ? String(Math.trunc(n)) : String(n); }
+    if (v.$v === "Str") return "'" + __myEscapeString(String((v.a && v.a[0]) ?? "")) + "'";
+    return "'" + __myEscapeString(__jsonStringify(v)) + "'";
+  }
+  if (v === null || v === undefined) return "NULL";
+  if (typeof v === "boolean") return v ? "1" : "0";
+  if (typeof v === "number") return Number.isInteger(v) ? String(Math.trunc(v)) : String(v);
+  return "'" + __myEscapeString(String(v)) + "'";
+}
+function __myInterpolate(sql, params) {
+  const text = String(sql);
+  let out = "";
+  let pi = 0;
+  let state = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (state) {
+      out += ch;
+      if (ch === "\\" && state !== "\x60" && i + 1 < text.length) { out += text[++i]; continue; }
+      if (ch === state) {
+        if (text[i + 1] === state && state !== "\x60") { out += text[++i]; continue; }
+        state = "";
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "\x60") { state = ch; out += ch; continue; }
+    if (ch === "?") {
+      if (pi >= params.length) throw new Error("my_query_p: not enough parameters for placeholders");
+      out += __myParamLiteral(params[pi++]);
+      continue;
+    }
+    out += ch;
+  }
+  if (pi !== params.length) throw new Error("my_query_p: " + params.length + " parameter(s) supplied but " + pi + " placeholder(s) used");
+  return out;
+}
+function __myQueryPSafe(my, sql, params) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  try { return __variant("Ok", __myTextQuery(my, __myInterpolate(String(sql ?? ""), Array.isArray(params) ? params : [])).rows); }
+  catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __myExecPSafe(my, sql, params) {
+  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
+  try { return __variant("Ok", __myTextQuery(my, __myInterpolate(String(sql ?? ""), Array.isArray(params) ? params : [])).affected); }
+  catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __derReadTlv(buf, off) {
+  const tag = buf[off];
+  let pos = off + 1;
+  let len = buf[pos++];
+  if (len & 0x80) { const nb = len & 0x7f; len = 0; for (let i = 0; i < nb; i++) len = (len << 8) | buf[pos++]; }
+  return { tag: tag, start: pos, end: pos + len, next: pos + len };
+}
+function __parseRsaPem(pem) {
+  const b64 = String(pem).replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const der = Buffer.from(b64, "base64");
+  const bigintOf = function (bytes) {
+    let b = bytes;
+    while (b.length > 1 && b[0] === 0) b = b.subarray(1);
+    let v = 0n;
+    for (const x of b) v = (v << 8n) | BigInt(x);
+    return v;
+  };
+  const outer = __derReadTlv(der, 0);
+  let off = outer.start;
+  const algId = __derReadTlv(der, off);
+  off = algId.next;
+  const bitStr = __derReadTlv(der, off);
+  const rsaDer = der.subarray(bitStr.start + 1, bitStr.end);
+  const seq = __derReadTlv(rsaDer, 0);
+  let p = seq.start;
+  const nTlv = __derReadTlv(rsaDer, p);
+  const n = bigintOf(rsaDer.subarray(nTlv.start, nTlv.end));
+  p = nTlv.next;
+  const eTlv = __derReadTlv(rsaDer, p);
+  const e = bigintOf(rsaDer.subarray(eTlv.start, eTlv.end));
+  let k = 0;
+  { let t = n; while (t > 0n) { k++; t >>= 8n; } }
+  return { n: n, e: e, k: Math.max(1, k) };
+}
+function __rsaEncrypt(msg, n, e, k) {
+  const psLen = k - msg.length - 3;
+  if (psLen < 8) throw new Error("password too long for RSA public key");
+  const padded = new Uint8Array(k);
+  padded[1] = 0x02;
+  for (let i = 0; i < psLen; i++) {
+    let b = 0;
+    while (b === 0) b = __crypto.randomBytes(1)[0];
+    padded[2 + i] = b;
+  }
+  padded[2 + psLen] = 0x00;
+  padded.set(msg, 3 + psLen);
+  let m = 0n;
+  for (const x of padded) m = (m << 8n) | BigInt(x);
+  let base = m % n;
+  let exp = e;
+  let result = 1n;
+  while (exp > 0n) { if (exp & 1n) result = (result * base) % n; base = (base * base) % n; exp >>= 1n; }
+  const out = new Uint8Array(k);
+  let c = result;
+  for (let i = k - 1; i >= 0; i--) { out[i] = Number(c & 0xffn); c >>= 8n; }
+  return out;
+}
+function __myRsaToken(password, scramble, pem) {
+  const parsed = __parseRsaPem(pem);
+  const pw = Buffer.concat([Buffer.from(String(password), "utf8"), Buffer.from([0])]);
+  const xored = new Uint8Array(pw.length);
+  for (let i = 0; i < pw.length; i++) xored[i] = pw[i] ^ (scramble.length ? scramble[i % scramble.length] : 0);
+  return __rsaEncrypt(xored, parsed.n, parsed.e, parsed.k);
+}
+// ---- math stdlib ----
+function __mathGcd(a, b) { var x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); while (y) { var t = x % y; x = y; y = t; } return x; }
+function __mathLcm(a, b) { var x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); if (!x || !y) return 0; return (x / __mathGcd(x, y)) * y; }
+function __mathIsPrime(n) { var x = Math.trunc(Number(n)); if (!Number.isFinite(x) || x < 2) return false; if (x < 4) return true; if (x % 2 === 0 || x % 3 === 0) return false; for (var p = 5; p * p <= x; p += 6) if (x % p === 0 || x % (p + 2) === 0) return false; return true; }
+function __mathPrimeFactors(n) { var x = Math.abs(Math.trunc(Number(n))); var out = []; if (!Number.isFinite(x) || x < 2) return out; while (x % 2 === 0) { out.push(2); x /= 2; } for (var p = 3; p * p <= x; p += 2) while (x % p === 0) { out.push(p); x /= p; } if (x > 1) out.push(x); return out; }
+function __mathBinom(n, k) { var N = Math.trunc(Number(n)), K = Math.trunc(Number(k)); if (N < 0 || K < 0 || K > N) return 0; if (K > N - K) K = N - K; var r = 1; for (var i = 1; i <= K; i++) { r = Math.round((r * (N - K + i)) / i); if (r > Number.MAX_SAFE_INTEGER) throw new Error("binom overflow"); } return r; }
+function __mathModPow(b, e, m) { var mod = BigInt(Math.trunc(Number(m))); if (mod <= 0n) throw new Error("mod_pow: modulus must be positive"); var exp = BigInt(Math.trunc(Number(e))); if (exp < 0n) throw new Error("mod_pow: negative exponent is not supported"); var base = ((BigInt(Math.trunc(Number(b))) % mod) + mod) % mod; var r = 1n % mod, pw = base, x = exp; while (x > 0n) { if (x & 1n) r = (r * pw) % mod; pw = (pw * pw) % mod; x >>= 1n; } return Number(r); }
+// ---- UI rendering (HTML) + browser DOM builtins ----
+function __uiEscape(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+var __VOID_TAGS = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+function __uiEl(tag, attrs, children) {
+  var t = String(tag ?? "");
+  if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(t)) throw new Error("ui_el: invalid tag name " + JSON.stringify(t));
+  var out = "<" + t;
+  if (attrs instanceof Map) {
+    for (var pair of attrs) {
+      var key = String(pair[0]);
+      if (!/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(key)) throw new Error("ui_el: invalid attribute name " + JSON.stringify(key));
+      var v = pair[1];
+      if (v === null || v === undefined || v === false) continue;
+      out += " " + key + "=\"" + __uiEscape(String(v)) + "\"";
+    }
+  }
+  out += ">";
+  if (__VOID_TAGS.indexOf(t.toLowerCase()) !== -1) return out;
+  if (Array.isArray(children)) for (var c of children) out += String(c ?? "");
+  return out + "</" + t + ">";
+}
+function __uiDoc(title, body, css) {
+  var style = css && String(css).length ? "\n  <style>" + String(css).replace(/<\/style/gi, "<\\/style") + "</style>" : "";
+  return "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>" + __uiEscape(String(title ?? "")) + "</title>" + style + "\n</head>\n<body>\n" + String(body ?? "") + "\n</body>\n</html>";
+}
+function __uiFragment(children) { return (Array.isArray(children) ? children : []).map(function (c) { return String(c ?? ""); }).join(""); }
+function __uiClasses(names) { return (Array.isArray(names) ? names : []).map(function (n) { return String(n ?? "").trim(); }).filter(Boolean).join(" "); }
+function __domQuery(sel) {
+  if (typeof document === "undefined") throw new Error("DOM is unavailable outside the browser — build with --target web");
+  var els = document.querySelectorAll(String(sel));
+  if (!els.length) throw new Error("dom: no element matches selector " + JSON.stringify(String(sel)));
+  return els;
+}
+function __domMount(sel, html) { __domQuery(sel)[0].innerHTML = String(html ?? ""); return null; }
+function __domSet(sel, html) { for (var el of __domQuery(sel)) el.innerHTML = String(html ?? ""); return null; }
+function __domText(sel, text) { for (var el of __domQuery(sel)) el.textContent = String(text ?? ""); return null; }
+function __domValue(sel) { var el = __domQuery(sel)[0]; return el && "value" in el ? String(el.value ?? "") : String(el.textContent ?? ""); }
+function __domAttr(sel, name, value) { for (var el of __domQuery(sel)) { if (value === null || value === undefined) el.removeAttribute(String(name)); else el.setAttribute(String(name), String(value)); } return null; }
+function __domOn(sel, ev, handler) {
+  if (typeof handler !== "function") throw new Error("dom_on: handler must be a closure/fn");
+  for (var el of __domQuery(sel)) el.addEventListener(String(ev), function (e) { handler(e); });
+  return null;
+}
+function __domRemove(sel) { for (var el of __domQuery(sel)) el.remove(); return null; }
+function __domAppend(sel, html) { for (var el of __domQuery(sel)) el.insertAdjacentHTML("beforeend", String(html ?? "")); return null; }
+async function __webFetch(method, url, body) {
+  try {
+    var m = String(method ?? "GET").toUpperCase();
+    var opts = { method: m };
+    if (m !== "GET" && m !== "HEAD") opts.body = String(body ?? "");
+    var r = await fetch(String(url ?? ""), opts);
+    return __variant("Ok", await r.text());
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
 function __idx(o, i) {
   if (o instanceof Map) { if (!o.has(i)) throw new Error("no entry found for key " + __disp(i)); return o.get(i); }
   if (Array.isArray(o)) { if (typeof i !== "number" || i < 0 || i >= o.length) throw new Error("index out of bounds: the len is " + o.length + " but the index is " + i); return o[i]; }
@@ -2481,6 +2763,31 @@ class Transpiler {
       case "my_exec": return `__myExecSafe(${args[0] ?? "null"}, ${args[1] ?? '""'})`;
       case "my_close": return `__myClose(${args[0] ?? "null"})`;
       case "multipart_parse": return `__multipartParse(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "pg_query_p": return `__pgQueryPSafe(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "pg_exec_p": return `__pgExecPSafe(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "my_query_p": return `__myQueryPSafe(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "my_exec_p": return `__myExecPSafe(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "gcd": return `__mathGcd(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
+      case "lcm": return `__mathLcm(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
+      case "is_prime": return `__mathIsPrime(${args[0] ?? "0"})`;
+      case "prime_factors": return `__mathPrimeFactors(${args[0] ?? "0"})`;
+      case "binom": return `__mathBinom(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
+      case "mod_pow": return `__mathModPow(${args[0] ?? "0"}, ${args[1] ?? "0"}, ${args[2] ?? "1"})`;
+      case "ui_text": return `__uiEscape(${args[0] ?? '""'})`;
+      case "ui_attr": return `__uiEscape(${args[0] ?? '""'})`;
+      case "ui_el": return `__uiEl(${args[0] ?? '""'}, ${args[1] ?? "new Map()"}, ${args[2] ?? "[]"})`;
+      case "ui_doc": return `__uiDoc(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
+      case "ui_fragment": return `__uiFragment(${args[0] ?? "[]"})`;
+      case "ui_classes": return `__uiClasses(${args[0] ?? "[]"})`;
+      case "dom_mount": return `__domMount(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "dom_set": return `__domSet(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "dom_text": return `__domText(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "dom_value": return `__domValue(${args[0] ?? '""'})`;
+      case "dom_attr": return `__domAttr(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? "null"})`;
+      case "dom_on": return `__domOn(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? "null"})`;
+      case "dom_remove": return `__domRemove(${args[0] ?? '""'})`;
+      case "dom_append": return `__domAppend(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "web_fetch": return `__webFetch(${args[0] ?? '"GET"'}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
       default: return null;
     }
   }
