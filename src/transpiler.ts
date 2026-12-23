@@ -66,6 +66,7 @@ function __disp(v) {
   if (typeof v === "boolean") return v ? "true" : "false";
   if (typeof v === "number") return String(v);
   if (v instanceof Map) return "{" + [...v.entries()].map(function (e) { return __dbgVal(e[0]) + ": " + __dbgVal(e[1]); }).join(", ") + "}";
+  if (v instanceof Set) return "{" + [...v].map(__dbgVal).join(", ") + "}";
   if (Array.isArray(v)) return "[" + v.map(__dbgVal).join(", ") + "]";
   if (typeof v === "object") {
     if (typeof v === "function") return "<closure>";
@@ -496,6 +497,7 @@ function __fileResponse(p) {
 function __len(o) {
   if (Array.isArray(o)) return o.length;
   if (o instanceof Map) return o.size;
+  if (o instanceof Set) return o.size;
   if (typeof o === "string") return [...o].length;
   throw new Error("len() of a value with no length (" + __disp(o) + ")");
 }
@@ -534,6 +536,198 @@ function __poolCheck(p, who) { if (!p || typeof p !== "object" || p.$t !== "Pool
 function __poolGet(p) { __poolCheck(p, "pool_get"); const v = p.items.pop(); if (Array.isArray(v)) { v.length = 0; return v; } const a = []; __setCap(a, 0); return a; }
 function __poolPut(p, v) { __poolCheck(p, "pool_put"); if (!Array.isArray(v)) throw new Error("pool_put() expects a Vec buffer to recycle"); v.length = 0; if (p.items.length < 64) p.items.push(v); return null; }
 function __poolSize(p) { return __poolCheck(p, "pool_size").items.length; }
+function __floorDiv(a, b) { return Math.floor(a / b); }
+function __daysFromCivil(y0, m, d) { const y = m <= 2 ? y0 - 1 : y0; const era = __floorDiv(y, 400); const yoe = y - era * 400; const doy = __floorDiv(153 * (m > 2 ? m - 3 : m + 9) + 2, 5) + d - 1; const doe = yoe * 365 + __floorDiv(yoe, 4) - __floorDiv(yoe, 100) + doy; return era * 146097 + doe - 719468; }
+function __civilFromDays(z0) { const z = z0 + 719468; const era = __floorDiv(z, 146097); const doe = z - era * 146097; const yoe = __floorDiv(doe - __floorDiv(doe, 1460) + __floorDiv(doe, 36524) - __floorDiv(doe, 146096), 365); const y = yoe + era * 400; const doy = doe - (365 * yoe + __floorDiv(yoe, 4) - __floorDiv(yoe, 100)); const mp = __floorDiv(5 * doy + 2, 153); const d = doy - __floorDiv(153 * mp + 2, 5) + 1; const m = mp < 10 ? mp + 3 : mp - 9; return [m <= 2 ? y + 1 : y, m, d]; }
+function __parseDateMs(s) {
+  const m = String(s).trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/);
+  if (!m) throw new Error("invalid ISO date: " + s);
+  const y = +m[1], mo = +m[2], d = +m[3];
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const dim = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  if (mo < 1 || mo > 12 || d < 1 || d > dim) throw new Error("invalid calendar date: " + s);
+  const hh = m[4] ? +m[4] : 0, mi = m[5] ? +m[5] : 0, ss = m[6] ? +m[6] : 0;
+  const frac = m[7] ? +m[7].padEnd(3, "0") : 0;
+  if (hh > 23 || mi > 59 || ss > 59) throw new Error("invalid time of day: " + s);
+  let offsetMin = 0;
+  const tz = m[8];
+  if (tz && tz !== "Z") { const sign = tz[0] === "-" ? -1 : 1; const digits = tz.slice(1).replace(":", ""); offsetMin = sign * (+digits.slice(0, 2) * 60 + +digits.slice(2, 4)); }
+  return __daysFromCivil(y, mo, d) * 86400000 + ((hh * 60 + mi) * 60 + ss) * 1000 + frac - offsetMin * 60000;
+}
+function __formatDateMs(ms) {
+  const days = __floorDiv(ms, 86400000);
+  let rem = ms - days * 86400000;
+  const c = __civilFromDays(days);
+  const hh = __floorDiv(rem, 3600000); rem -= hh * 3600000;
+  const mi = __floorDiv(rem, 60000); rem -= mi * 60000;
+  const ss = __floorDiv(rem, 1000); rem -= ss * 1000;
+  const p2 = function (n) { return String(n).padStart(2, "0"); };
+  const base = String(c[0]).padStart(4, "0") + "-" + p2(c[1]) + "-" + p2(c[2]) + "T" + p2(hh) + ":" + p2(mi) + ":" + p2(ss);
+  return rem ? base + "." + String(rem).padStart(3, "0") + "Z" : base + "Z";
+}
+function __moneyParseCents(s) {
+  const t = String(s).trim().replace(/,/g, "");
+  const m = t.match(/^(-?)(\d+)(?:\.(\d{1,2}))?$/);
+  if (!m) throw new Error("invalid money amount: " + s);
+  const cents = parseInt(m[2], 10) * 100 + (m[3] ? parseInt(m[3].padEnd(2, "0"), 10) : 0);
+  return m[1] === "-" ? -cents : cents;
+}
+function __moneyFormatCents(cents) {
+  const neg = cents < 0;
+  const abs = Math.abs(Math.trunc(cents));
+  const dollars = String(__floorDiv(abs, 100)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return (neg ? "-" : "") + dollars + "." + String(abs % 100).padStart(2, "0");
+}
+function __utf8Bytes(s) { return typeof Buffer !== "undefined" ? [...Buffer.from(String(s), "utf8")] : [...new TextEncoder().encode(String(s))]; }
+function __utf8String(bytes) { return typeof Buffer !== "undefined" ? Buffer.from(bytes).toString("utf8") : new TextDecoder().decode(new Uint8Array(bytes)); }
+function __urlEncode(s) {
+  let out = "";
+  for (const b of __utf8Bytes(s)) {
+    const unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b === 45 || b === 95 || b === 46 || b === 126;
+    out += unreserved ? String.fromCharCode(b) : "%" + b.toString(16).toUpperCase().padStart(2, "0");
+  }
+  return out;
+}
+function __urlDecode(s) {
+  const str = String(s);
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "%" && /^[0-9A-Fa-f]{2}$/.test(str.slice(i + 1, i + 3))) { bytes.push(parseInt(str.slice(i + 1, i + 3), 16)); i += 2; }
+    else if (ch === "+") bytes.push(32);
+    else for (const b of __utf8Bytes(ch)) bytes.push(b);
+  }
+  return __utf8String(bytes);
+}
+function __queryParse(q) {
+  const m = new Map();
+  for (const pair of String(q).split("&")) {
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    if (eq < 0) m.set(__urlDecode(pair), "");
+    else m.set(__urlDecode(pair.slice(0, eq)), __urlDecode(pair.slice(eq + 1)));
+  }
+  return m;
+}
+function __queryBuild(m) {
+  if (!(m instanceof Map)) return "";
+  const keys = [...m.keys()].map(String).sort();
+  return keys.map(function (k) { return __urlEncode(k) + "=" + __urlEncode(String(m.get(k) ?? "")); }).join("&");
+}
+function __csvParse(text) {
+  const chars = [...String(text)];
+  const rows = [];
+  let row = [];
+  let field = "";
+  let inQ = false;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (inQ) {
+      if (ch === '"') { if (chars[i + 1] === '"') { field += '"'; i++; } else inQ = false; }
+      else field += ch;
+    } else if (ch === '"' && field === "") inQ = true;
+    else if (ch === ",") { row.push(field); field = ""; }
+    else if (ch === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+    else if (ch === "\r") { if (chars[i + 1] !== "\n") { row.push(field); rows.push(row); row = []; field = ""; } }
+    else field += ch;
+  }
+  if (inQ) throw new Error("unterminated quoted CSV field");
+  if (field !== "" || row.length > 0) { row.push(field); rows.push(row); }
+  return rows;
+}
+function __csvBuild(rows) {
+  const esc = function (f) { return /[",\n\r]/.test(f) ? '"' + f.replace(/"/g, '""') + '"' : f; };
+  return rows.map(function (r) { return r.map(esc).join(","); }).join("\n");
+}
+function __parseCookies(h) {
+  const m = new Map();
+  for (const part of String(h).split(";")) {
+    const seg = part.trim();
+    const eq = seg.indexOf("=");
+    if (eq <= 0) continue;
+    m.set(seg.slice(0, eq).trim(), seg.slice(eq + 1).trim());
+  }
+  return m;
+}
+function __flagHas(list, name) { return list.some(function (t) { return t === name || t.startsWith(name + "="); }); }
+function __flagValue(list, name, fallback) {
+  const exact = list.indexOf(name);
+  if (exact >= 0) return exact + 1 < list.length ? list[exact + 1] : fallback;
+  const pref = list.find(function (t) { return t.startsWith(name + "="); });
+  return pref !== undefined ? pref.slice(name.length + 1) : fallback;
+}
+function __positionals(list) {
+  const out = [];
+  let afterDD = false;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (afterDD) { out.push(t); continue; }
+    if (t === "--") { afterDD = true; continue; }
+    if (t.startsWith("-") && t !== "-") { if (!t.includes("=") && i + 1 < list.length && !list[i + 1].startsWith("-")) i++; continue; }
+    out.push(t);
+  }
+  return out;
+}
+const __LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+function __logThreshold() { const v = (__env("HATTELE_LOG_LEVEL") || "info").toLowerCase(); return __LOG_LEVELS[v] !== undefined ? __LOG_LEVELS[v] : 1; }
+function __logLine(level, msg) {
+  if ((__LOG_LEVELS[level] !== undefined ? __LOG_LEVELS[level] : 1) < __logThreshold()) return null;
+  return JSON.stringify({ ts: __formatDateMs(Date.now()), level: level, msg: String(msg ?? "") }) + "\n";
+}
+function __readBytes(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", [...__fs.readFileSync(String(p ?? ""))]); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __writeBytes(p, bytes) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); const bs = (Array.isArray(bytes) ? bytes : []).map(function (n) { return Number(n) & 0xff; }); __fs.writeFileSync(String(p ?? ""), typeof Buffer !== "undefined" ? Buffer.from(bs) : new Uint8Array(bs)); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __appendFile(p, c) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.appendFileSync(String(p ?? ""), String(c ?? ""), "utf8"); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __b64UrlEncode(s) { const bs = __utf8Bytes(s); const b64 = (typeof Buffer !== "undefined" ? Buffer.from(bs).toString("base64") : __b64Encode(__utf8String(bs))); return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, ""); }
+function __b64UrlDecode(s) {
+  const str = String(s ?? "");
+  if (!/^[A-Za-z0-9_-]*={0,2}$/.test(str)) return __variant("Err", "invalid base64url");
+  try {
+    const std = str.replace(/-/g, "+").replace(/_/g, "/");
+    const bytes = typeof Buffer !== "undefined" ? [...Buffer.from(std, "base64")] : [...__b64DecBytes(std)];
+    return __variant("Ok", __utf8String(bytes));
+  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __jwtSign(secret, payload) {
+  if (!__crypto || !__crypto.createHmac) throw new Error("jwt_sign requires node:crypto");
+  const header = __b64UrlEncode('{"alg":"HS256","typ":"JWT"}');
+  const body = __b64UrlEncode(String(payload ?? ""));
+  const data = header + "." + body;
+  const sig = __crypto.createHmac("sha256", String(secret ?? "")).update(data).digest("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return data + "." + sig;
+}
+function __jwtVerify(secret, token) {
+  if (!__crypto || !__crypto.createHmac || !__crypto.timingSafeEqual) return false;
+  const parts = String(token ?? "").split(".");
+  if (parts.length !== 3) return false;
+  let alg = null;
+  try { alg = JSON.parse(__utf8String([...Buffer.from(parts[0].replace(/-/g, "+").replace(/_/g, "/"), "base64")])).alg; } catch (e) { return false; }
+  if (alg !== "HS256") return false;
+  const data = parts[0] + "." + parts[1];
+  const expected = __crypto.createHmac("sha256", String(secret ?? "")).update(data).digest();
+  const actual = Buffer.from(parts[2].replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  return actual.length === expected.length && __crypto.timingSafeEqual(actual, expected);
+}
+function __jwtClaims(token) {
+  const parts = String(token ?? "").split(".");
+  if (parts.length !== 3) return __variant("Err", "malformed JWT");
+  if (!/^[A-Za-z0-9_-]*={0,2}$/.test(parts[1])) return __variant("Err", "invalid base64url in JWT payload");
+  try { return __variant("Ok", __utf8String([...Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64")])); }
+  catch (e) { return __variant("Err", String((e && e.message) || e)); }
+}
+function __uuidV4() {
+  if (!__crypto || !__crypto.randomBytes) throw new Error("uuid_v4 requires node:crypto");
+  const b = __crypto.randomBytes(16);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.toString("hex");
+  return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+}
+function __redirect(loc) { return { $t: "Response", status: 302, body: "", contentType: "text/plain; charset=utf-8", headers: { Location: String(loc ?? "") } }; }
+function __mapGetOr(m, k, fb) { return m instanceof Map && m.has(k) ? m.get(k) : (fb === undefined ? null : fb); }
+function __csvParseSafe(s) { try { return __variant("Ok", __csvParse(String(s ?? ""))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __moneyParseSafe(s) { try { return __variant("Ok", __moneyParseCents(String(s ?? ""))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __dateParseSafe(s) { try { return __variant("Ok", __parseDateMs(String(s ?? ""))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
+function __logWrite(level, msg) { const line = __logLine(level, msg); if (line) __errWrite(line); return null; }
 function __idx(o, i) {
   if (o instanceof Map) { if (!o.has(i)) throw new Error("no entry found for key " + __disp(i)); return o.get(i); }
   if (Array.isArray(o)) { if (typeof i !== "number" || i < 0 || i >= o.length) throw new Error("index out of bounds: the len is " + o.length + " but the index is " + i); return o[i]; }
@@ -643,6 +837,22 @@ function __mapMethod(m, args) {
   }
 }
 function __callm(o, m, ...args) {
+  if (o instanceof Set) {
+    switch (m) {
+      case "insert": { const had = o.has(args[0]); o.add(args[0]); return !had; }
+      case "contains": return o.has(args[0]);
+      case "remove": return o.delete(args[0]);
+      case "len": case "count": return o.size;
+      case "is_empty": return o.size === 0;
+      case "clear": o.clear(); return null;
+      case "clone": return new Set(o);
+      case "iter": case "to_vec": return [...o];
+      case "union": { const out = new Set(o); if (args[0] instanceof Set) for (const x of args[0]) out.add(x); return out; }
+      case "intersection": { const out = new Set(); for (const x of o) if (args[0] instanceof Set && args[0].has(x)) out.add(x); return out; }
+      case "difference": { const out = new Set(); for (const x of o) if (!(args[0] instanceof Set && args[0].has(x))) out.add(x); return out; }
+      default: throw new Error("no method " + m + " found for HashSet");
+    }
+  }
   if (o instanceof Map) return __mapMethod.call(o, m, args);
   if (o && typeof o === "object" && "$t" in o) {
     const f = __METHODS[o.$t + "::" + m];
@@ -701,6 +911,8 @@ function __callm(o, m, ...args) {
     case "min": if (Array.isArray(o)) { if (!o.length) return __variant("None"); let mm = o[0]; for (const x of o) if (x < mm) mm = x; return mm; } return Math.min(Number(o), Number(args[0]));
     case "max": if (Array.isArray(o)) { if (!o.length) return __variant("None"); let mm = o[0]; for (const x of o) if (x > mm) mm = x; return mm; } return Math.max(Number(o), Number(args[0]));
     case "min_by": case "max_by": { if (!o.length) return __variant("None"); let best = o[0]; for (const x of o) { const c = args[0](x, best); if (m === "min_by" ? c < 0 : c > 0) best = x; } return best; }
+    case "dedup": { let w = 0; for (let i = 0; i < o.length; i++) { if (i === 0 || !__eq(o[i], o[w - 1])) o[w++] = o[i]; } o.length = w; return null; }
+    case "bytes": { if (typeof o === "string") return __utf8Bytes(o); if (Array.isArray(o)) return [...o]; throw new Error("bytes() on an unsupported value"); }
     case "sort": o.sort(__cmpVal); return null;
     case "sort_by": o.sort(function (a, b) { const c = args[0](a, b); return typeof c === "number" ? c : c ? -1 : 1; }); return null;
     case "sort_by_key": { const keyed = o.map(function (x) { return [args[0](x), x]; }); keyed.sort(function (a, b) { return __cmpVal(a[0], b[0]); }); o.length = 0; o.push(...keyed.map(function (k) { return k[1]; })); return null; }
@@ -1547,6 +1759,7 @@ class Transpiler {
         if (local) return `(${local})(${argStrs().join(", ")})`;
       }
       // Map::new / Vec::new / String::new
+      if (last === "new" && prefix === "HashSet") return `new Set()`;
       if (last === "new" && prefix === "Map") return `new Map()`;
       if (last === "new" && prefix === "Vec") return `[]`;
       if (last === "new" && prefix === "String") return `""`;
@@ -1676,6 +1889,38 @@ class Transpiler {
       case "pool_get": return `__poolGet(${args[0] ?? "null"})`;
       case "pool_put": return `__poolPut(${args[0] ?? "null"}, ${args[1] ?? "null"})`;
       case "pool_size": return `__poolSize(${args[0] ?? "null"})`;
+      case "set_new": return `new Set()`;
+      case "url_encode": return `__urlEncode(${args[0] ?? '""'})`;
+      case "url_decode": return `__urlDecode(${args[0] ?? '""'})`;
+      case "url_query_parse": return `__queryParse(${args[0] ?? '""'})`;
+      case "url_query_build": return `__queryBuild(${args[0] ?? "null"})`;
+      case "query_get": return `(__queryParse(${args[0] ?? '""'}).get(${args[1] ?? '""'}) ?? "")`;
+      case "csv_parse": return `__csvParseSafe(${args[0] ?? '""'})`;
+      case "csv_build": return `__csvBuild(${args[0] ?? "[]"})`;
+      case "read_bytes": return `__readBytes(${args[0] ?? '""'})`;
+      case "write_bytes": return `__writeBytes(${args[0] ?? '""'}, ${args[1] ?? "[]"})`;
+      case "append_file": return `__appendFile(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "base64url_encode": return `__b64UrlEncode(${args[0] ?? '""'})`;
+      case "base64url_decode": return `__b64UrlDecode(${args[0] ?? '""'})`;
+      case "jwt_sign": return `__jwtSign(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "jwt_verify": return `__jwtVerify(${args[0] ?? '""'}, ${args[1] ?? '""'})`;
+      case "jwt_claims": return `__jwtClaims(${args[0] ?? '""'})`;
+      case "parse_cookies": return `__parseCookies(${args[0] ?? '""'})`;
+      case "make_cookie": return `(${args[0] ?? '""'}) + "=" + (${args[1] ?? '""'}) + "; Path=/; HttpOnly; Max-Age=" + Math.trunc(Number(${args[2] ?? "0"}) || 0)`;
+      case "log_debug": return `__logWrite("debug", ${args[0] ?? '""'})`;
+      case "log_info": return `__logWrite("info", ${args[0] ?? '""'})`;
+      case "log_warn": return `__logWrite("warn", ${args[0] ?? '""'})`;
+      case "log_error": return `__logWrite("error", ${args[0] ?? '""'})`;
+      case "has_flag": return `__flagHas(${args[0] ?? "[]"}, ${args[1] ?? '""'})`;
+      case "flag_value": return `__flagValue(${args[0] ?? "[]"}, ${args[1] ?? '""'}, ${args[2] ?? '""'})`;
+      case "positionals": return `__positionals(${args[0] ?? "[]"})`;
+      case "money_parse": return `__moneyParseSafe(${args[0] ?? '""'})`;
+      case "money_format": return `__moneyFormatCents(Math.trunc(Number(${args[0] ?? "0"}) || 0))`;
+      case "date_parse_ms": return `__dateParseSafe(${args[0] ?? '""'})`;
+      case "date_format_ms": return `__formatDateMs(Math.trunc(Number(${args[0] ?? "0"}) || 0))`;
+      case "map_get_or": return `__mapGetOr(${args[0] ?? "null"}, ${args[1] ?? "null"}, ${args[2] ?? "null"})`;
+      case "uuid_v4": return `__uuidV4()`;
+      case "redirect": return `__redirect(${args[0] ?? '""'})`;
       default: return null;
     }
   }

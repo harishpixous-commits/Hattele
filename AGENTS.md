@@ -33,6 +33,11 @@ bun run src/cli.ts build <file> --target browser -o lib.mjs  # browser/frontend 
 bun run src/cli.ts mem <file> [--json]                # smart memory allocation report (arena/pool/capacity tips)
 bun run src/cli.ts run <file> --mem-stats             # VM allocator stats to stderr
 bun run src/cli.ts harness <file> --cases cases.json --native --bench --json  # THE Harness: compile+verify+mem+sandboxed cases+parity, one verdict (also daemon method `harness`, MCP tool `hattele_harness`)
+bun run src/cli.ts profile <file> [--json]              # VM per-function step profile (hot spots first)
+bun run src/cli.ts clean                                # remove .hattele-build/ + .hattele-native/ caches
+bun run src/cli.ts completions bash [-o file]           # shell completions (bash|zsh|powershell|fish)
+bun run src/cli.ts remove <dep>                         # remove a dep from hattele.toml
+bun run src/cli.ts build <file> --aot --triple x86_64-unknown-linux-gnu  # cross-compile AOT (target must be installed)
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 ```
 

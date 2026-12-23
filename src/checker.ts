@@ -55,7 +55,7 @@ export function typeArgsOf(t: string): string[] {
 export function isUnknown(t: string): boolean {
   return !t || t === "unknown" || /^[A-Z]$/.test(t) || /^[A-Z][A-Za-z0-9]*$/.test(t) && !KNOWN_TYPES.has(t);
 }
-const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool"]);
+const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool", "HashSet"]);
 export function family(t: string): "int" | "float" | "bool" | "str" | "char" | "unit" | "other" | "unknown" {
   const b = baseType(t);
   if (isUnknown(t) || t === "unknown") return "unknown";
@@ -1093,6 +1093,11 @@ export class Checker {
       for (let i = 2; i < e.args.length; i++) this.infer(e.args[i], "unknown", scopes, ctx);
       return "()";
     }
+    if (name === "map_get_or") {
+      if (e.args[0]) this.infer(e.args[0], "unknown", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "unknown", scopes, ctx);
+      return e.args[2] ? this.infer(e.args[2], "unknown", scopes, ctx) : "unknown";
+    }
     const builtinRet: Record<string, string> = {
       len: "usize", input: "str", read_line: "str", args: "Vec<str>",
       exit: "never", panic: "never",
@@ -1126,6 +1131,17 @@ export class Checker {
       arena_new: "Arena", arena_used: "usize", arena_count: "usize",
       arena_reset: "()", arena_free: "()",
       pool_new: "Pool", pool_size: "usize",
+      url_encode: "str", url_decode: "str", url_query_parse: "Map<str, str>", url_query_build: "str", query_get: "str",
+      csv_parse: "Result<Vec<Vec<str>>, str>", csv_build: "str",
+      read_bytes: "Result<Vec<i64>, str>", write_bytes: "Result<(), str>", append_file: "Result<(), str>",
+      base64url_encode: "str", base64url_decode: "Result<str, str>",
+      jwt_sign: "str", jwt_verify: "bool", jwt_claims: "Result<str, str>",
+      parse_cookies: "Map<str, str>", make_cookie: "str",
+      log_debug: "()", log_info: "()", log_warn: "()", log_error: "()",
+      has_flag: "bool", flag_value: "str", positionals: "Vec<str>",
+      money_parse: "Result<i64, str>", money_format: "str",
+      date_parse_ms: "Result<i64, str>", date_format_ms: "str",
+      uuid_v4: "str", redirect: "Response", set_new: "HashSet<unknown>",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }
@@ -1214,6 +1230,22 @@ export class Checker {
 
   nativeMethodType(ot: string, name: string, args: any[], scopes: Map<string, VarInfo>[], ctx: any, e: any): string | null {
     const b = baseType(ot);
+    if (b === "HashSet") {
+      const elem = typeArgsOf(ot)[0] ?? "unknown";
+      const inferArgsS = () => args.map((a: any) => this.infer(a, elem, scopes, ctx));
+      switch (name) {
+        case "insert": inferArgsS(); return "bool";
+        case "contains": inferArgsS(); return "bool";
+        case "remove": inferArgsS(); return "bool";
+        case "len": case "count": inferArgsS(); return "usize";
+        case "is_empty": inferArgsS(); return "bool";
+        case "clear": inferArgsS(); return "()";
+        case "clone": inferArgsS(); return ot;
+        case "iter": case "to_vec": inferArgsS(); return `Vec<${elem}>`;
+        case "union": case "intersection": case "difference": inferArgsS(); return ot;
+        default: return null;
+      }
+    }
     if (b === "Map") {
       const [mk, mv] = typeArgsOf(ot);
       const inferArgs2 = () => args.map((a: any, i: number) => this.infer(a, i === 0 ? (mk ?? "unknown") : i === 1 ? (mv ?? "unknown") : "unknown", scopes, ctx));
@@ -1250,6 +1282,8 @@ export class Checker {
       case "capacity": inferArgs(); return "usize";
       case "reserve": inferArgs("usize"); return "()";
       case "shrink_to_fit": case "clear": inferArgs(); return "()";
+      case "dedup": inferArgs(); return "()";
+      case "bytes": inferArgs(); return "Vec<i64>";
       case "pop": inferArgs(); return `Option<${elem}>`;
       case "insert": inferArgs(); return "()";
       case "get": case "first": case "last": inferArgs(); return `Option<${elem}>`;
@@ -2345,6 +2379,7 @@ export function patternNames(pat: any): string[] {
 }
 export const EFFECT_BUILTINS: Record<string, string> = {
   read_file: "fs", write_file: "fs", list_dir: "fs", mkdir: "fs", remove_file: "fs",
+  read_bytes: "fs", write_bytes: "fs", append_file: "fs",
   path_exists: "fs", is_dir: "fs", file_response: "fs", static_response: "fs",
   db_open: "fs", db_exec: "fs", db_run: "fs", db_query: "fs", db_query_p: "fs", db_close: "fs",
   http_get: "net", http_post: "net", http_get_async: "net", http_post_async: "net",

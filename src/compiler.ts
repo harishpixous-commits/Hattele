@@ -42,6 +42,15 @@ export const NATIVES = [
   "vec_with_capacity", "map_with_capacity",
   "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free",
   "pool_new", "pool_get", "pool_put", "pool_size",
+  "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get",
+  "csv_parse", "csv_build",
+  "read_bytes", "write_bytes", "append_file",
+  "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims",
+  "parse_cookies", "make_cookie",
+  "log_debug", "log_info", "log_warn", "log_error",
+  "has_flag", "flag_value", "positionals",
+  "money_parse", "money_format", "date_parse_ms", "date_format_ms",
+  "map_get_or", "uuid_v4", "redirect", "set_new",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 
@@ -988,6 +997,12 @@ export class Compiler {
     }
     if (f.k === "path" && f.parts.length === 2 && f.parts[0] === "String" && f.parts[1] === "new") {
       this.emitConst("", e.sp);
+      return;
+    }
+    // HashSet::new()
+    if (f.k === "path" && f.parts.length === 2 && f.parts[0] === "HashSet" && f.parts[1] === "new") {
+      this.emitU16(OP.CallNative, e.sp, nativeIdx("set_new"));
+      this.cur!.code.push(0); this.cur!.lines.push(e.sp.line);
       return;
     }
     // Map::new()

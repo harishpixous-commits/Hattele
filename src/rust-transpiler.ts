@@ -117,6 +117,395 @@ fn __pool_put(p: &V, v: V, line: i64) -> V {
     }
 }
 fn __pool_size(p: &V, line: i64) -> V { __smart_check(p, "Pool", "pool_size", line); if let V::Obj(o) = p { V::Int(o.borrow().items.len() as i64) } else { V::Int(0) } }
+// ---- completeness-round helpers (mirrored in VM + JS backends) ----
+fn __days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2).div_euclid(5) + d - 1;
+    let doe = yoe * 365 + yoe.div_euclid(4) - yoe.div_euclid(100) + doy;
+    era * 146097 + doe - 719468
+}
+fn __civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe.div_euclid(1460) + doe.div_euclid(36524) - doe.div_euclid(146096)).div_euclid(365);
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe.div_euclid(4) - yoe.div_euclid(100));
+    let mp = (5 * doy + 2).div_euclid(153);
+    let d = doy - (153 * mp + 2).div_euclid(5) + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+fn __parse_date_ms(s: &str) -> Result<i64, String> {
+    let t = s.trim();
+    let err = |w: &str| Err(format!("{}: {}", w, s));
+    let (datepart, timepart): (&str, Option<&str>) = match t.find(|c: char| c == 'T' || c == ' ') {
+        Some(i) => (&t[..i], Some(t[i + 1..].trim())),
+        None => (t, None),
+    };
+    let dp: Vec<&str> = datepart.split('-').collect();
+    if dp.len() != 3 { return err("invalid ISO date"); }
+    let y: i64 = dp[0].parse().map_err(|_| format!("invalid ISO date: {}", s))?;
+    let mo: i64 = dp[1].parse().map_err(|_| format!("invalid ISO date: {}", s))?;
+    let d: i64 = dp[2].parse().map_err(|_| format!("invalid ISO date: {}", s))?;
+    if !(1..=12).contains(&mo) { return err("invalid calendar date"); }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][(mo - 1) as usize];
+    if d < 1 || d > dim { return err("invalid calendar date"); }
+    let (mut hh, mut mi, mut ss, mut frac) = (0i64, 0i64, 0i64, 0i64);
+    let mut offset_min: i64 = 0;
+    if let Some(tp0) = timepart {
+        let mut tp = tp0;
+        if let Some(stripped) = tp.strip_suffix('Z') { tp = stripped; }
+        else if let Some(pos) = tp.rfind(|c: char| c == '+' || c == '-') {
+            if pos > 0 {
+                let sign: i64 = if tp.as_bytes()[pos] == b'-' { -1 } else { 1 };
+                let digits: String = tp[pos + 1..].chars().filter(|c| *c != ':').collect();
+                if digits.len() == 4 {
+                    let oh: i64 = digits[..2].parse().map_err(|_| format!("invalid ISO date: {}", s))?;
+                    let om: i64 = digits[2..].parse().map_err(|_| format!("invalid ISO date: {}", s))?;
+                    offset_min = sign * (oh * 60 + om);
+                    tp = &tp[..pos];
+                }
+            }
+        }
+        let core = tp.trim();
+        let (hms, fracpart) = match core.find('.') { Some(i) => (&core[..i], Some(&core[i + 1..])), None => (core, None) };
+        if let Some(fp) = fracpart {
+            let mut digits = String::new();
+            for c in fp.chars() { if c.is_ascii_digit() && digits.len() < 3 { digits.push(c); } }
+            while digits.len() < 3 { digits.push('0'); }
+            frac = digits.parse().unwrap_or(0);
+        }
+        let hp: Vec<&str> = hms.split(':').collect();
+        if hp.len() != 2 && hp.len() != 3 { return err("invalid ISO date"); }
+        hh = hp[0].parse().map_err(|_| format!("invalid ISO date: {}", s))?;
+        mi = hp[1].parse().map_err(|_| format!("invalid ISO date: {}", s))?;
+        if hp.len() == 3 { ss = hp[2].parse().map_err(|_| format!("invalid ISO date: {}", s))?; }
+        if hh > 23 || mi > 59 || ss > 59 { return err("invalid time of day"); }
+    }
+    Ok(__days_from_civil(y, mo, d) * 86400000 + ((hh * 60 + mi) * 60 + ss) * 1000 + frac - offset_min * 60000)
+}
+fn __date_parse_ms_v(s: &str) -> V { match __parse_date_ms(s) { Ok(n) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) } }
+fn __format_date_ms(ms: i64) -> String {
+    let days = ms.div_euclid(86400000);
+    let mut rem = ms.rem_euclid(86400000);
+    let (y, mo, d) = __civil_from_days(days);
+    let hh = rem.div_euclid(3600000); rem -= hh * 3600000;
+    let mi = rem.div_euclid(60000); rem -= mi * 60000;
+    let ss = rem.div_euclid(1000); rem -= ss * 1000;
+    let base = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", y, mo, d, hh, mi, ss);
+    if rem != 0 { format!("{}.{:03}Z", base, rem) } else { format!("{}Z", base) }
+}
+fn __money_parse_cents(s: &str) -> Result<i64, String> {
+    let t: String = s.trim().chars().filter(|c| *c != ',').collect();
+    let (neg, rest) = if let Some(r) = t.strip_prefix('-') { (true, r) } else { (false, t.as_str()) };
+    let (intpart, fracpart) = match rest.find('.') {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
+    };
+    if intpart.is_empty() || !intpart.bytes().all(|b| b.is_ascii_digit()) { return Err(format!("invalid money amount: {}", s)); }
+    let dollars: i64 = intpart.parse().map_err(|_| format!("invalid money amount: {}", s))?;
+    let mut cents: i64 = dollars * 100;
+    if let Some(fp) = fracpart {
+        if fp.is_empty() || fp.len() > 2 || !fp.bytes().all(|b| b.is_ascii_digit()) { return Err(format!("invalid money amount: {}", s)); }
+        let mut f = fp.to_string();
+        while f.len() < 2 { f.push('0'); }
+        cents += f.parse::<i64>().unwrap_or(0);
+    }
+    Ok(if neg { -cents } else { cents })
+}
+fn __money_parse_v(s: &str) -> V { match __money_parse_cents(s) { Ok(n) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) } }
+fn __money_format_cents(cents: i64) -> String {
+    let neg = cents < 0;
+    let a = cents.unsigned_abs();
+    let dollars = (a / 100).to_string();
+    let bytes = dollars.as_bytes();
+    let mut grouped = String::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 { grouped.push(','); }
+        grouped.push(*b as char);
+    }
+    format!("{}{}.{:02}", if neg { "-" } else { "" }, grouped, a % 100)
+}
+fn __url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'.' || *b == b'~';
+        if unreserved { out.push(*b as char); } else { out.push_str(&format!("%{:02X}", b)); }
+    }
+    out
+}
+fn __url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) { out.push(v); i += 3; continue; }
+            out.push(b); i += 1;
+        } else if b == b'+' { out.push(b' '); i += 1; }
+        else { out.push(b); i += 1; }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+fn __map_set_str(m: &V, k: &str, val: &str) {
+    if let V::Map(entries) = m {
+        let mut entries = entries.borrow_mut();
+        for e in entries.iter_mut() { if __as_str(&e.0) == k { e.1 = V::Str(val.to_string()); return; } }
+        entries.push((V::Str(k.to_string()), V::Str(val.to_string())));
+    }
+}
+fn __query_parse(q: &str) -> V {
+    let m = __map_new();
+    for pair in q.split('&') {
+        if pair.is_empty() { continue; }
+        match pair.find('=') {
+            Some(eq) => { let k = __url_decode(&pair[..eq]); let v = __url_decode(&pair[eq + 1..]); __map_set_str(&m, &k, &v); }
+            None => { let k = __url_decode(pair); __map_set_str(&m, &k, ""); }
+        }
+    }
+    m
+}
+fn __query_build(m: &V) -> String {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let V::Map(e) = m { for (k, v) in e.borrow().iter() { entries.push((__as_str(k), __as_str(v))); } }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.iter().map(|(k, v)| format!("{}={}", __url_encode(k), __url_encode(v))).collect::<Vec<String>>().join("&")
+}
+fn __query_get(q: &str, k: &str) -> V {
+    let m = __query_parse(q);
+    V::Str(__map_get(&m, &V::Str(k.to_string())).map(|v| __as_str(&v)).unwrap_or_default())
+}
+fn __csv_parse(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_q = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_q {
+            if ch == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' { field.push('"'); i += 1; } else { in_q = false; }
+            } else { field.push(ch); }
+        } else if ch == '"' && field.is_empty() { in_q = true; }
+        else if ch == ',' { row.push(std::mem::take(&mut field)); }
+        else if ch == '\n' { row.push(std::mem::take(&mut field)); rows.push(std::mem::take(&mut row)); }
+        else if ch == '\r' {
+            if i + 1 >= chars.len() || chars[i + 1] != '\n' { row.push(std::mem::take(&mut field)); rows.push(std::mem::take(&mut row)); }
+        } else { field.push(ch); }
+        i += 1;
+    }
+    if in_q { return Err("unterminated quoted CSV field".to_string()); }
+    if !field.is_empty() || !row.is_empty() { row.push(field); rows.push(row); }
+    Ok(rows)
+}
+fn __csv_parse_v(text: &str) -> V {
+    match __csv_parse(text) {
+        Ok(rows) => __result_ok(__arrv(rows.into_iter().map(|r| __arrv(r.into_iter().map(|f| V::Str(f)).collect())).collect())),
+        Err(e) => __result_err(&e),
+    }
+}
+fn __csv_build(rows: &V) -> String {
+    let esc = |f: &str| -> String {
+        if f.contains(',') || f.contains('"') || f.contains('\n') || f.contains('\r') { format!("\"{}\"", f.replace('"', "\"\"")) } else { f.to_string() }
+    };
+    match rows {
+        V::Arr(items) => {
+            let items = items.borrow();
+            items.iter().map(|r| match r {
+                V::Arr(cols) => cols.borrow().iter().map(|c| esc(&__as_str(c))).collect::<Vec<String>>().join(","),
+                _ => esc(&__as_str(r)),
+            }).collect::<Vec<String>>().join("\n")
+        }
+        _ => String::new(),
+    }
+}
+fn __valid_b64url(s: &str) -> bool {
+    let t = s.trim_end_matches('=');
+    (s.len() - t.len()) <= 2 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn __b64url_decode_bytes(s: &str) -> Option<Vec<u8>> {
+    if !__valid_b64url(s) { return None; }
+    let t = s.trim_end_matches('=');
+    if t.len() % 4 == 1 { return None; }
+    let mut std_s: String = t.chars().map(|c| match c { '-' => '+', '_' => '/', _ => c }).collect();
+    while std_s.len() % 4 != 0 { std_s.push('='); }
+    __b64_decode(&std_s)
+}
+fn __b64url_encode(s: &str) -> String {
+    __b64_encode(s.as_bytes()).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string()
+}
+fn __b64url_decode_v(s: &str) -> V {
+    match __b64url_decode_bytes(s) {
+        Some(b) => __result_ok(V::Str(String::from_utf8_lossy(&b).to_string())),
+        None => __result_err("invalid base64url"),
+    }
+}
+fn __jwt_sign(secret: &str, payload: &str) -> V {
+    let header = __b64url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+    let body = __b64url_encode(payload);
+    let data = format!("{}.{}", header, body);
+    let sig = __b64_encode(&__hmac_sha256(secret.as_bytes(), data.as_bytes())).replace('+', "-").replace('/', "_").trim_end_matches('=').to_string();
+    V::Str(format!("{}.{}", data, sig))
+}
+fn __jwt_verify(secret: &str, token: &str) -> V {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 { return V::Bool(false); }
+    let header_bytes = match __b64url_decode_bytes(parts[0]) { Some(b) => b, None => return V::Bool(false) };
+    let header = String::from_utf8_lossy(&header_bytes).to_string();
+    if !(header.contains("\"alg\"") && header.contains("HS256")) { return V::Bool(false); }
+    let data = format!("{}.{}", parts[0], parts[1]);
+    let expected = __hmac_sha256(secret.as_bytes(), data.as_bytes());
+    let actual = match __b64url_decode_bytes(parts[2]) { Some(b) => b, None => return V::Bool(false) };
+    if actual.len() != expected.len() { return V::Bool(false); }
+    let mut diff: u8 = 0;
+    for i in 0..expected.len() { diff |= expected[i] ^ actual[i]; }
+    V::Bool(diff == 0)
+}
+fn __jwt_claims(token: &str) -> V {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 { return __result_err("malformed JWT"); }
+    match __b64url_decode_bytes(parts[1]) {
+        Some(b) => __result_ok(V::Str(String::from_utf8_lossy(&b).to_string())),
+        None => __result_err("invalid base64url in JWT payload"),
+    }
+}
+fn __parse_cookies(h: &str) -> V {
+    let m = __map_new();
+    for part in h.split(';') {
+        let seg = part.trim();
+        match seg.find('=') {
+            Some(eq) if eq > 0 => { let k = seg[..eq].trim(); let v = seg[eq + 1..].trim(); __map_set_str(&m, k, v); }
+            _ => {}
+        }
+    }
+    m
+}
+fn __read_bytes(path: &str) -> V {
+    match std::fs::read(path) {
+        Ok(bytes) => __result_ok(__arrv(bytes.into_iter().map(|b| V::Int(b as i64)).collect())),
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __write_bytes(path: &str, bytes_v: &V) -> V {
+    let mut bytes: Vec<u8> = Vec::new();
+    if let V::Arr(a) = bytes_v { for x in a.borrow().iter() { bytes.push((__as_i64(x, 0) & 0xff) as u8); } }
+    match std::fs::write(path, &bytes) { Ok(()) => __result_ok(V::Null), Err(e) => __result_err(&e.to_string()) }
+}
+fn __append_file(path: &str, content: &str) -> V {
+    use std::io::Write as _;
+    let res = std::fs::OpenOptions::new().append(true).create(true).open(path).and_then(|mut f| f.write_all(content.as_bytes()));
+    match res { Ok(()) => __result_ok(V::Null), Err(e) => __result_err(&e.to_string()) }
+}
+fn __log_order(level: &str) -> i64 { match level { "debug" => 0, "warn" => 2, "error" => 3, _ => 1 } }
+fn __log_write(level: &str, msg: &str) -> V {
+    let threshold = match std::env::var("HATTELE_LOG_LEVEL") { Ok(v) => __log_order(&v.to_lowercase()), Err(_) => 1 };
+    if __log_order(level) >= threshold {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        eprint!("{{\"ts\":\"{}\",\"level\":\"{}\",\"msg\":{}}}\n", __format_date_ms(ms), level, __json_stringify(&V::Str(msg.to_string())));
+    }
+    V::Null
+}
+fn __str_list(v: &V) -> Vec<String> {
+    match v { V::Arr(a) => a.borrow().iter().map(|x| __as_str(x)).collect(), _ => Vec::new() }
+}
+fn __flag_has(list: &V, name: &str) -> V {
+    V::Bool(__str_list(list).iter().any(|t| t == name || t.starts_with(&format!("{}=", name))))
+}
+fn __flag_value(list: &V, name: &str, fallback: &str) -> V {
+    let items = __str_list(list);
+    if let Some(pos) = items.iter().position(|t| t == name) {
+        return V::Str(items.get(pos + 1).cloned().unwrap_or_else(|| fallback.to_string()));
+    }
+    for t in &items {
+        if let Some(rest) = t.strip_prefix(&format!("{}=", name)) { return V::Str(rest.to_string()); }
+    }
+    V::Str(fallback.to_string())
+}
+fn __positionals(list: &V) -> V {
+    let items = __str_list(list);
+    let mut out: Vec<V> = Vec::new();
+    let mut after_dd = false;
+    let mut i = 0usize;
+    while i < items.len() {
+        let t = &items[i];
+        if after_dd { out.push(V::Str(t.clone())); }
+        else if t == "--" { after_dd = true; }
+        else if t.starts_with('-') && t != "-" {
+            if !t.contains('=') && i + 1 < items.len() && !items[i + 1].starts_with('-') { i += 1; }
+        } else { out.push(V::Str(t.clone())); }
+        i += 1;
+    }
+    __arrv(out)
+}
+fn __uuid_v4() -> V {
+    let mut b = __random_bytes(16);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = __hex(&b);
+    V::Str(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+}
+fn __set_new() -> V { __objv("HashSet", vec![]) }
+fn __set_method(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
+    let arg = |i: usize| args.get(i).cloned().unwrap_or(V::Null);
+    let other_items = |v: &V| -> Vec<V> {
+        match v { V::Obj(o) if o.borrow().name == "HashSet" => o.borrow().items.clone(), _ => Vec::new() }
+    };
+    match name {
+        "insert" => {
+            let x = arg(0);
+            match recv { V::Obj(o) => { let mut b = o.borrow_mut(); if b.items.iter().any(|e| __eq(e, &x)) { V::Bool(false) } else { b.items.push(x); V::Bool(true) } }, _ => __trap("insert on a non-HashSet value", line) }
+        }
+        "contains" => match recv { V::Obj(o) => V::Bool(o.borrow().items.iter().any(|e| __eq(e, &arg(0)))), _ => V::Bool(false) },
+        "remove" => {
+            let x = arg(0);
+            match recv { V::Obj(o) => { let mut b = o.borrow_mut(); match b.items.iter().position(|e| __eq(e, &x)) { Some(p) => { b.items.remove(p); V::Bool(true) }, None => V::Bool(false) } }, _ => V::Bool(false) }
+        }
+        "len" | "count" => match recv { V::Obj(o) => V::Int(o.borrow().items.len() as i64), _ => V::Int(0) },
+        "is_empty" => match recv { V::Obj(o) => V::Bool(o.borrow().items.is_empty()), _ => V::Bool(true) },
+        "clear" => { if let V::Obj(o) = recv { o.borrow_mut().items.clear(); } V::Null }
+        "clone" => {
+            let items = other_items(recv);
+            let v = __set_new();
+            if let V::Obj(o) = &v { o.borrow_mut().items = items; }
+            v
+        }
+        "iter" | "to_vec" => match recv { V::Obj(o) => __arrv(o.borrow().items.clone()), _ => __arrv(vec![]) },
+        "union" => {
+            let v = __set_method(recv, "clone", vec![], line);
+            for x in other_items(&arg(0)) { __set_method(&v, "insert", vec![x], line); }
+            v
+        }
+        "intersection" => {
+            let others = other_items(&arg(0));
+            let v = __set_new();
+            if let V::Obj(o) = recv {
+                for x in o.borrow().items.clone() {
+                    if others.iter().any(|e| __eq(e, &x)) { __set_method(&v, "insert", vec![x], line); }
+                }
+            }
+            v
+        }
+        "difference" => {
+            let others = other_items(&arg(0));
+            let v = __set_new();
+            if let V::Obj(o) = recv {
+                for x in o.borrow().items.clone() {
+                    if !others.iter().any(|e| __eq(e, &x)) { __set_method(&v, "insert", vec![x], line); }
+                }
+            }
+            v
+        }
+        _ => __trap(&format!("no method named {} found for HashSet", name), line),
+    }
+}
 fn __type_name(v: &V) -> String {
     match v {
         V::Obj(o) => o.borrow().name.clone(),
@@ -359,6 +748,7 @@ fn __len(v: &V, line: i64) -> i64 {
     match v {
         V::Arr(a) => a.borrow().len() as i64,
         V::Map(m) => m.borrow().len() as i64,
+        V::Obj(o) if o.borrow().name == "HashSet" => o.borrow().items.len() as i64,
         V::Str(s) => s.chars().count() as i64,
         _ => __trap("len() of a value with no length", line),
     }
@@ -1523,6 +1913,7 @@ fn __mod_int(a: &V, b: &V, line: i64) -> V {
 fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
     if let Some(v) = __dispatch_method(recv, name, args.clone()) { return v; }
     if matches!(recv, V::Map(_)) { return __map_method(recv, name, args, line); }
+    if __type_name(recv) == "HashSet" { return __set_method(recv, name, args, line); }
     let arg = |i: usize| args.get(i).cloned().unwrap_or(V::Null);
     if name == "map" {
         let vn = __variant_name(recv);
@@ -1733,6 +2124,25 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
                 best
             }
         }
+        "dedup" => match recv {
+            V::Arr(a) => {
+                let mut items = a.borrow_mut();
+                let mut w = 0usize;
+                let mut i = 0usize;
+                while i < items.len() {
+                    if i == 0 || !__eq(&items[i].clone(), &items[w - 1].clone()) { items[w] = items[i].clone(); w += 1; }
+                    i += 1;
+                }
+                items.truncate(w);
+                V::Null
+            }
+            _ => __trap("dedup on a non-Vec value", line),
+        },
+        "bytes" => match recv {
+            V::Str(s) => __arrv(s.as_bytes().iter().map(|b| V::Int(*b as i64)).collect()),
+            V::Arr(_) => recv.clone(),
+            _ => __trap("bytes() on an unsupported value", line),
+        },
         "sort" => match recv {
             V::Arr(a) => { let mut items = a.borrow().clone(); items.sort_by(|x, y| __cmp_val(x, y).cmp(&0)); *a.borrow_mut() = items; V::Null }
             _ => __trap("sort on a non-Vec value", line),
@@ -2902,6 +3312,7 @@ class RustTranspiler {
         const loaded = this.loadName(f.name);
         if (loaded !== null) return `__call_value(&(${loaded}), vec![${argStrs().join(", ")}])`;
       }
+      if (last === "new" && prefix === "HashSet") return `__set_new()`;
       if (last === "new" && prefix === "Map") return `__map_new()`;
       if (last === "new" && prefix === "Vec") return `__arrv(vec![])`;
       if (last === "new" && prefix === "String") return `__strv("")`;
@@ -3023,6 +3434,38 @@ class RustTranspiler {
       case "pool_get": return `__pool_get(&(${a[0] ?? "V::Null"}), ${line})`;
       case "pool_put": return `__pool_put(&(${a[0] ?? "V::Null"}), ${a[1] ?? "V::Null"}, ${line})`;
       case "pool_size": return `__pool_size(&(${a[0] ?? "V::Null"}), ${line})`;
+      case "set_new": return `__set_new()`;
+      case "url_encode": return `V::Str(__url_encode(&${s(0)}))`;
+      case "url_decode": return `V::Str(__url_decode(&${s(0)}))`;
+      case "url_query_parse": return `__query_parse(&${s(0)})`;
+      case "url_query_build": return `V::Str(__query_build(&(${a[0] ?? "V::Null"})))`;
+      case "query_get": return `__query_get(&${s(0)}, &${s(1)})`;
+      case "csv_parse": return `__csv_parse_v(&${s(0)})`;
+      case "csv_build": return `V::Str(__csv_build(&(${a[0] ?? "V::Null"})))`;
+      case "read_bytes": return `__read_bytes(&${s(0)})`;
+      case "write_bytes": return `__write_bytes(&${s(0)}, &(${a[1] ?? "V::Null"}))`;
+      case "append_file": return `__append_file(&${s(0)}, &${s(1)})`;
+      case "base64url_encode": return `V::Str(__b64url_encode(&${s(0)}))`;
+      case "base64url_decode": return `__b64url_decode_v(&${s(0)})`;
+      case "jwt_sign": return `__jwt_sign(&${s(0)}, &${s(1)})`;
+      case "jwt_verify": return `__jwt_verify(&${s(0)}, &${s(1)})`;
+      case "jwt_claims": return `__jwt_claims(&${s(0)})`;
+      case "parse_cookies": return `__parse_cookies(&${s(0)})`;
+      case "make_cookie": return `V::Str(format!("{}={}; Path=/; HttpOnly; Max-Age={}", __as_str(&(${a[0] ?? "V::Null"})), __as_str(&(${a[1] ?? "V::Null"})), __as_i64(&(${a[2] ?? "V::Int(0)"}), ${line})))`;
+      case "log_debug": return `__log_write("debug", &${s(0)})`;
+      case "log_info": return `__log_write("info", &${s(0)})`;
+      case "log_warn": return `__log_write("warn", &${s(0)})`;
+      case "log_error": return `__log_write("error", &${s(0)})`;
+      case "has_flag": return `__flag_has(&(${a[0] ?? "V::Null"}), &${s(1)})`;
+      case "flag_value": return `__flag_value(&(${a[0] ?? "V::Null"}), &${s(1)}, &${s(2)})`;
+      case "positionals": return `__positionals(&(${a[0] ?? "V::Null"}))`;
+      case "money_parse": return `__money_parse_v(&${s(0)})`;
+      case "money_format": return `V::Str(__money_format_cents(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line})))`;
+      case "date_parse_ms": return `__date_parse_ms_v(&${s(0)})`;
+      case "date_format_ms": return `V::Str(__format_date_ms(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line})))`;
+      case "map_get_or": return `__map_get(&(${a[0] ?? "V::Null"}), &(${a[1] ?? "V::Null"})).unwrap_or(${a[2] ?? "V::Null"})`;
+      case "uuid_v4": return `__uuid_v4()`;
+      case "redirect": return `__with_header(&__respond(302, ""), "Location", &${s(0)})`;
       default: return null;
     }
   }

@@ -3,7 +3,7 @@
 // closure cells, and runtime contract checks in debug builds.
 
 import { OP, NATIVES, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join as pathJoin } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
@@ -29,6 +29,7 @@ export interface RunOptions {
   denyExec?: boolean;
   maxMemoryBytes?: number;
   timeoutMs?: number;
+  profile?: boolean;
 }
 
 interface Frame {
@@ -185,6 +186,7 @@ export function toDisplay(v: any): string {
   if (typeof v === "boolean") return v ? "true" : "false";
   if (typeof v === "number") return String(v);
   if (v instanceof Map) return `{${[...v.entries()].map(([k, val]) => `${toDisplayDebug(k)}: ${toDisplayDebug(val)}`).join(", ")}}`;
+  if (v instanceof Set) return `{${[...v].map(toDisplayDebug).join(", ")}}`;
   if (Array.isArray(v)) return `[${v.map(toDisplayDebug).join(", ")}]`;
   if (typeof v === "object") {
     if ("$fn" in v) return "<closure>";
@@ -280,6 +282,178 @@ export function getVecCap(v: any): number {
   return 0;
 }
 
+// ---- completeness-round pure helpers (mirrored in JS + Rust backends) ----
+export function floorDiv(a: number, b: number): number { return Math.floor(a / b); }
+export function daysFromCivil(y0: number, m: number, d: number): number {
+  const y = m <= 2 ? y0 - 1 : y0;
+  const era = floorDiv(y, 400);
+  const yoe = y - era * 400;
+  const doy = floorDiv(153 * (m > 2 ? m - 3 : m + 9) + 2, 5) + d - 1;
+  const doe = yoe * 365 + floorDiv(yoe, 4) - floorDiv(yoe, 100) + doy;
+  return era * 146097 + doe - 719468;
+}
+export function civilFromDays(z0: number): [number, number, number] {
+  const z = z0 + 719468;
+  const era = floorDiv(z, 146097);
+  const doe = z - era * 146097;
+  const yoe = floorDiv(doe - floorDiv(doe, 1460) + floorDiv(doe, 36524) - floorDiv(doe, 146096), 365);
+  const y = yoe + era * 400;
+  const doy = doe - (365 * yoe + floorDiv(yoe, 4) - floorDiv(yoe, 100));
+  const mp = floorDiv(5 * doy + 2, 153);
+  const d = doy - floorDiv(153 * mp + 2, 5) + 1;
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  return [m <= 2 ? y + 1 : y, m, d];
+}
+function isLeapY(y: number): boolean { return y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0); }
+export function parseDateMs(s: string): number {
+  const m = String(s).trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?\s*(Z|[+-]\d{2}:?\d{2})?)?$/);
+  if (!m) throw new Error(`invalid ISO date: ${s}`);
+  const y = +m[1], mo = +m[2], d = +m[3];
+  const dim = [31, isLeapY(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  if (mo < 1 || mo > 12 || d < 1 || d > dim) throw new Error(`invalid calendar date: ${s}`);
+  const hh = m[4] ? +m[4] : 0, mi = m[5] ? +m[5] : 0, ss = m[6] ? +m[6] : 0;
+  const frac = m[7] ? +m[7].padEnd(3, "0") : 0;
+  if (hh > 23 || mi > 59 || ss > 59) throw new Error(`invalid time of day: ${s}`);
+  let offsetMin = 0;
+  const tz = m[8];
+  if (tz && tz !== "Z") {
+    const sign = tz[0] === "-" ? -1 : 1;
+    const digits = tz.slice(1).replace(":", "");
+    offsetMin = sign * (+digits.slice(0, 2) * 60 + +digits.slice(2, 4));
+  }
+  return daysFromCivil(y, mo, d) * 86400000 + ((hh * 60 + mi) * 60 + ss) * 1000 + frac - offsetMin * 60000;
+}
+export function formatDateMs(ms: number): string {
+  const days = floorDiv(ms, 86400000);
+  let rem = ms - days * 86400000;
+  const [y, mo, d] = civilFromDays(days);
+  const hh = floorDiv(rem, 3600000); rem -= hh * 3600000;
+  const mi = floorDiv(rem, 60000); rem -= mi * 60000;
+  const ss = floorDiv(rem, 1000); rem -= ss * 1000;
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  const base = `${String(y).padStart(4, "0")}-${p2(mo)}-${p2(d)}T${p2(hh)}:${p2(mi)}:${p2(ss)}`;
+  return rem ? `${base}.${String(rem).padStart(3, "0")}Z` : `${base}Z`;
+}
+export function moneyParseCents(s: string): number {
+  const t = String(s).trim().replace(/,/g, "");
+  const m = t.match(/^(-?)(\d+)(?:\.(\d{1,2}))?$/);
+  if (!m) throw new Error(`invalid money amount: ${s}`);
+  const cents = parseInt(m[2], 10) * 100 + (m[3] ? parseInt(m[3].padEnd(2, "0"), 10) : 0);
+  return m[1] === "-" ? -cents : cents;
+}
+export function moneyFormatCents(cents: number): string {
+  const neg = cents < 0;
+  const abs = Math.abs(Math.trunc(cents));
+  const dollars = String(floorDiv(abs, 100)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${neg ? "-" : ""}${dollars}.${String(abs % 100).padStart(2, "0")}`;
+}
+export function urlEncodeStr(s: string): string {
+  let out = "";
+  for (const b of Buffer.from(String(s), "utf8")) {
+    const unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b === 45 || b === 95 || b === 46 || b === 126;
+    out += unreserved ? String.fromCharCode(b) : "%" + b.toString(16).toUpperCase().padStart(2, "0");
+  }
+  return out;
+}
+export function urlDecodeStr(s: string): string {
+  const bytes: number[] = [];
+  const str = String(s);
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === "%" && /^[0-9A-Fa-f]{2}$/.test(str.slice(i + 1, i + 3))) {
+      bytes.push(parseInt(str.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else if (ch === "+") bytes.push(32);
+    else for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+export function parseQueryStr(q: string): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const pair of String(q).split("&")) {
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    if (eq < 0) m.set(urlDecodeStr(pair), "");
+    else m.set(urlDecodeStr(pair.slice(0, eq)), urlDecodeStr(pair.slice(eq + 1)));
+  }
+  return m;
+}
+export function buildQueryStr(m: Map<any, any>): string {
+  const keys = [...m.keys()].map((k) => String(k)).sort();
+  return keys.map((k) => `${urlEncodeStr(k)}=${urlEncodeStr(String(m.get(k) ?? m.get(keys.find((x) => String(x) === k)) ?? ""))}`).join("&");
+}
+export function csvParseText(text: string): string[][] {
+  const chars = [...String(text)];
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQ = false;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (chars[i + 1] === '"') { field += '"'; i++; }
+        else inQ = false;
+      } else field += ch;
+    } else if (ch === '"' && field === "") inQ = true;
+    else if (ch === ",") { row.push(field); field = ""; }
+    else if (ch === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+    else if (ch === "\r") {
+      if (chars[i + 1] !== "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+    } else field += ch;
+  }
+  if (inQ) throw new Error("unterminated quoted CSV field");
+  if (field !== "" || row.length > 0) { row.push(field); rows.push(row); }
+  return rows;
+}
+export function csvBuildText(rows: string[][]): string {
+  const esc = (f: string) => /[",\n\r]/.test(f) ? '"' + f.replace(/"/g, '""') + '"' : f;
+  return rows.map((r) => r.map(esc).join(",")).join("\n");
+}
+export function parseCookiesStr(h: string): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const part of String(h).split(";")) {
+    const seg = part.trim();
+    const eq = seg.indexOf("=");
+    if (eq <= 0) continue;
+    m.set(seg.slice(0, eq).trim(), seg.slice(eq + 1).trim());
+  }
+  return m;
+}
+export function flagHas(list: string[], name: string): boolean {
+  return list.some((t) => t === name || t.startsWith(name + "="));
+}
+export function flagValueOf(list: string[], name: string, fallback: string): string {
+  const exact = list.indexOf(name);
+  if (exact >= 0) return exact + 1 < list.length ? list[exact + 1] : fallback;
+  const pref = list.find((t) => t.startsWith(name + "="));
+  return pref !== undefined ? pref.slice(name.length + 1) : fallback;
+}
+export function positionalArgs(list: string[]): string[] {
+  const out: string[] = [];
+  let afterDD = false;
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (afterDD) { out.push(t); continue; }
+    if (t === "--") { afterDD = true; continue; }
+    if (t.startsWith("-") && t !== "-") {
+      if (!t.includes("=") && i + 1 < list.length && !list[i + 1].startsWith("-")) i++;
+      continue;
+    }
+    out.push(t);
+  }
+  return out;
+}
+const LOG_LEVELS: Record<string, number> = { debug: 0, info: 1, warn: 2, error: 3 };
+export function logThreshold(): number {
+  const v = (process.env.HATTELE_LOG_LEVEL ?? "info").toLowerCase();
+  return LOG_LEVELS[v] ?? 1;
+}
+export function logLine(level: string, msg: any): string | null {
+  if ((LOG_LEVELS[level] ?? 1) < logThreshold()) return null;
+  return JSON.stringify({ ts: formatDateMs(Date.now()), level, msg: String(msg ?? "") }) + "\n";
+}
+
 export class VM {
   byName = new Map<string, CompiledFn>();
   stdout = "";
@@ -296,6 +470,8 @@ export class VM {
   private _arenaFreedBytes = 0;
   private _poolReuseCount = 0;
   private _poolPutCount = 0;
+  private _profile = false;
+  private _profileCounts = new Map<string, number>();
   private _deadline = 0;
   release: boolean;
   maxSteps: number;
@@ -304,6 +480,7 @@ export class VM {
     for (const fn of bundle.functions) this.byName.set(fn.name, fn);
     this.release = opts.release ?? !!bundle.release;
     this.maxSteps = opts.maxSteps ?? Infinity;
+    this._profile = !!opts.profile;
     this._deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : 0;
     this.inputLines = (opts.input ?? "").split(/\r?\n/);
     // drop trailing empty from final newline handling: keep as-is except exact-end
@@ -398,6 +575,12 @@ export class VM {
     };
   }
 
+  profileStats(): { fn: string; steps: number }[] {
+    return [...this._profileCounts.entries()]
+      .map(([fn, steps]) => ({ fn, steps }))
+      .sort((a, b) => b.steps - a.steps);
+  }
+
   trap(msg: string, fn: CompiledFn, ip: number): never {
     const line = fn.lines?.[ip];
     const where = line ? ` (in ${fn.name}, line ${line})` : ` (in ${fn.name})`;
@@ -417,6 +600,7 @@ export class VM {
         let ip = frame.ip;
         inner: while (true) {
           if (++this.steps > this.maxSteps) throw new VmTrap("step limit exceeded");
+          if (this._profile) { const pn = fn.name; this._profileCounts.set(pn, (this._profileCounts.get(pn) ?? 0) + 1); }
           if (this._deadline && (this.steps & 1023) === 0 && Date.now() > this._deadline) {
             throw new VmTrap("timeout exceeded", fn.lines?.[ip]);
           }
@@ -907,6 +1091,7 @@ export class VM {
   lenOf(obj: any, fn: CompiledFn, ip: number): number {
     if (Array.isArray(obj)) return obj.length;
     if (obj instanceof Map) return obj.size;
+    if (obj instanceof Set) return obj.size;
     if (typeof obj === "string") return [...obj].length;
     return this.trap(`len() of a value with no length (${vmTypeName(obj)})`, fn, ip);
   }
@@ -1003,10 +1188,10 @@ export class VM {
   }
 
   callNative(name: string, args: any[], fn: CompiledFn, ip: number): any {
-    if (this.opts.denyFs && ["read_file", "write_file", "list_dir", "mkdir", "remove_file", "path_exists", "is_dir", "file_response", "static_response"].includes(name)) {
+    if (this.opts.denyFs && ["read_file", "write_file", "list_dir", "mkdir", "remove_file", "path_exists", "is_dir", "file_response", "static_response", "read_bytes", "write_bytes", "append_file"].includes(name)) {
       return this.trap("capability denied: filesystem access blocked by --deny-fs", fn, ip);
     }
-    if (this.opts.denyFsWrite && ["write_file", "mkdir", "remove_file"].includes(name)) {
+    if (this.opts.denyFsWrite && ["write_file", "mkdir", "remove_file", "write_bytes", "append_file"].includes(name)) {
       return this.trap("capability denied: filesystem writes blocked by --deny-fs-write", fn, ip);
     }
     if (this.opts.denyExec && name === "run_command") {
@@ -1126,6 +1311,87 @@ export class VM {
         const p = args[0];
         return p && typeof p === "object" && p.$t === "Pool" ? p.items.length : this.trap("pool_size() expects a Pool", fn, ip);
       }
+      case "set_new": return new Set();
+      case "url_encode": return urlEncodeStr(String(args[0] ?? ""));
+      case "url_decode": return urlDecodeStr(String(args[0] ?? ""));
+      case "url_query_parse": return parseQueryStr(String(args[0] ?? ""));
+      case "url_query_build": return buildQueryStr(args[0] instanceof Map ? args[0] : new Map());
+      case "query_get": {
+        const m = parseQueryStr(String(args[0] ?? ""));
+        return m.get(String(args[1] ?? "")) ?? "";
+      }
+      case "csv_parse": {
+        try { return makeVariant("Ok", [csvParseText(String(args[0] ?? ""))]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "csv_build": {
+        const rows = Array.isArray(args[0]) ? args[0].map((r: any) => Array.isArray(r) ? r.map((x: any) => x === null || x === undefined ? "" : String(x)) : [String(r ?? "")]) : [];
+        return csvBuildText(rows);
+      }
+      case "base64url_encode": return Buffer.from(String(args[0] ?? ""), "utf8").toString("base64url");
+      case "base64url_decode": {
+        const s = String(args[0] ?? "");
+        if (!/^[A-Za-z0-9_-]*={0,2}$/.test(s)) return makeVariant("Err", ["invalid base64url"]);
+        try { return makeVariant("Ok", [Buffer.from(s, "base64url").toString("utf8")]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "jwt_sign": {
+        const header = Buffer.from('{"alg":"HS256","typ":"JWT"}', "utf8").toString("base64url");
+        const payload = Buffer.from(String(args[1] ?? ""), "utf8").toString("base64url");
+        const data = `${header}.${payload}`;
+        const sig = createHmac("sha256", String(args[0] ?? "")).update(data).digest().toString("base64url");
+        return `${data}.${sig}`;
+      }
+      case "jwt_verify": {
+        const parts = String(args[1] ?? "").split(".");
+        if (parts.length !== 3) return false;
+        let alg: any = null;
+        try { alg = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")).alg; } catch { return false; }
+        if (alg !== "HS256") return false;
+        const data = `${parts[0]}.${parts[1]}`;
+        const expected = createHmac("sha256", String(args[0] ?? "")).update(data).digest();
+        const actual = Buffer.from(parts[2], "base64url");
+        return actual.length === expected.length && timingSafeEqual(actual, expected);
+      }
+      case "jwt_claims": {
+        const parts = String(args[0] ?? "").split(".");
+        if (parts.length !== 3) return makeVariant("Err", ["malformed JWT"]);
+        if (!/^[A-Za-z0-9_-]*={0,2}$/.test(parts[1])) return makeVariant("Err", ["invalid base64url in JWT payload"]);
+        try { return makeVariant("Ok", [Buffer.from(parts[1], "base64url").toString("utf8")]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "parse_cookies": return parseCookiesStr(String(args[0] ?? ""));
+      case "make_cookie": return `${String(args[0] ?? "")}=${String(args[1] ?? "")}; Path=/; HttpOnly; Max-Age=${Math.trunc(Number(args[2]) || 0)}`;
+      case "log_debug": case "log_info": case "log_warn": case "log_error": {
+        const line = logLine(name.slice(4), args[0]);
+        if (line) this.writeErr(line);
+        return null;
+      }
+      case "has_flag": return flagHas((Array.isArray(args[0]) ? args[0] : []).map((x: any) => String(x)), String(args[1] ?? ""));
+      case "flag_value": return flagValueOf((Array.isArray(args[0]) ? args[0] : []).map((x: any) => String(x)), String(args[1] ?? ""), String(args[2] ?? ""));
+      case "positionals": return positionalArgs((Array.isArray(args[0]) ? args[0] : []).map((x: any) => String(x)));
+      case "money_parse": {
+        try { return makeVariant("Ok", [moneyParseCents(String(args[0] ?? ""))]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "money_format": return moneyFormatCents(Math.trunc(Number(args[0]) || 0));
+      case "date_parse_ms": {
+        try { return makeVariant("Ok", [parseDateMs(String(args[0] ?? ""))]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "date_format_ms": return formatDateMs(Math.trunc(Number(args[0]) || 0));
+      case "map_get_or": {
+        const m = args[0];
+        return m instanceof Map && m.has(args[1]) ? m.get(args[1]) : (args[2] ?? null);
+      }
+      case "uuid_v4": {
+        const b = randomBytes(16);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        const h = b.toString("hex");
+        return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+      }
+      case "redirect": return { $t: "Response", status: 302, body: "", contentType: "text/plain; charset=utf-8", headers: { Location: String(args[0] ?? "") } };
       case "env": return process.env[String(args[0] ?? "")] ?? "";
       case "env_or": { const v = process.env[String(args[0] ?? "")]; return v === undefined ? String(args[1] ?? "") : v; }
       case "time_ms": return Date.now();
@@ -1141,6 +1407,21 @@ export class VM {
       }
       case "write_file": {
         try { writeFileSync(String(args[0] ?? ""), String(args[1] ?? "")); return makeVariant("Ok", [null]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "read_bytes": {
+        try { return makeVariant("Ok", [[...readFileSync(String(args[0] ?? ""))]]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "write_bytes": {
+        try {
+          const bytes = Array.isArray(args[1]) ? args[1].map((n: any) => Number(n) & 0xff) : [];
+          writeFileSync(String(args[0] ?? ""), Buffer.from(bytes));
+          return makeVariant("Ok", [null]);
+        } catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "append_file": {
+        try { appendFileSync(String(args[0] ?? ""), String(args[1] ?? ""), "utf8"); return makeVariant("Ok", [null]); }
         catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
       }
       case "json_parse": {
@@ -1346,6 +1627,22 @@ export class VM {
   }
 
   callMethod(receiver: any, name: string, args: any[], fn: CompiledFn, ip: number): any {
+    if (receiver instanceof Set) {
+      switch (name) {
+        case "insert": { const had = receiver.has(args[0]); receiver.add(args[0]); return !had; }
+        case "contains": return receiver.has(args[0]);
+        case "remove": return receiver.delete(args[0]);
+        case "len": case "count": return receiver.size;
+        case "is_empty": return receiver.size === 0;
+        case "clear": receiver.clear(); return null;
+        case "clone": return new Set(receiver);
+        case "iter": case "to_vec": return [...receiver];
+        case "union": { const out = new Set(receiver); for (const x of (args[0] instanceof Set ? args[0] : [])) out.add(x); return out; }
+        case "intersection": { const out = new Set(); for (const x of receiver) if (args[0] instanceof Set && args[0].has(x)) out.add(x); return out; }
+        case "difference": { const out = new Set(); for (const x of receiver) if (!(args[0] instanceof Set && args[0].has(x))) out.add(x); return out; }
+        default: return this.trap(`no method \`${name}\` found for HashSet`, fn, ip);
+      }
+    }
     if (receiver instanceof Map) {
       switch (name) {
         case "len": return receiver.size;
@@ -1572,6 +1869,18 @@ export class VM {
           if (name === "min_by" ? c < 0 : c > 0) best = x;
         }
         return best;
+      }
+      case "dedup": {
+        if (!Array.isArray(r)) return this.trap("dedup on a non-Vec value", fn, ip);
+        let w = 0;
+        for (let i = 0; i < r.length; i++) { if (i === 0 || !eqVal(r[i], r[w - 1])) r[w++] = r[i]; }
+        r.length = w;
+        return null;
+      }
+      case "bytes": {
+        if (typeof r === "string") return [...Buffer.from(r, "utf8")];
+        if (Array.isArray(r)) return [...r];
+        return this.trap("bytes() on an unsupported value", fn, ip);
       }
       case "sort": {
         if (!Array.isArray(r)) return this.trap("sort on a non-Vec value", fn, ip);

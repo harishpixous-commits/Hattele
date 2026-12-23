@@ -8,6 +8,10 @@ dist/
 # Test scratch
 test/_tmp_*
 test/_native_*
+test/_harness_*
+test/_completeness_*
+test/_smartmem_*
+completeness_evidence.txt
 notes.db*
 
 # Generic

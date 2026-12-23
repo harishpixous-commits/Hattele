@@ -259,6 +259,52 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   per-stage failures (diagnostic codes, failed obligations, case diffs,
   traps), fixes, and resubmits against one identical verdict. See
   `examples/harness_demo.ht` + `examples/harness_cases.json`.
+- Completeness round (stdlib + toolchain, identical semantics on VM / JS-native /
+  Rust-AOT unless noted; see `examples/completeness.ht`):
+  - `HashSet<T>` (`HashSet::new()`, `insert`/`contains`/`remove` → bool, `len`,
+    `is_empty`, `clear`, `clone`, `iter`/`to_vec` snapshots, `union`/
+    `intersection`/`difference`; `len()` support in all backends).
+  - Web/data text helpers: `url_encode`/`url_decode` (RFC 3986 unreserved set,
+    `+` → space on decode), `url_query_parse` → sorted-stable `Map<str,str>`,
+    `url_query_build` (keys sorted), `query_get`, `csv_parse`/`csv_build`
+    (quoted fields, `""` escapes, CRLF/LF; unterminated quote is an `Err`),
+    `money_parse`/`money_format` (integer cents, grouped formatting),
+    `date_parse_ms`/`date_format_ms` (ISO-8601 dates/times with optional
+    `Z`/`±HH:MM` offset ↔ epoch milliseconds, civil-date arithmetic identical
+    on every backend), `map_get_or(map, key, fallback)`.
+  - Binary I/O: `read_bytes` → `Result<Vec<i64>, str>` (byte values 0–255),
+    `write_bytes(path, bytes)` (values masked to bytes), `append_file`;
+    all three are `fs` effects and honor `--deny-fs`/`--deny-fs-write`.
+  - Web auth/session: `base64url_encode`/`base64url_decode`, HS256 JWT —
+    `jwt_sign(secret, payloadJson)`, `jwt_verify(secret, token)` (constant-time
+    compare, `alg` pinned to HS256), `jwt_claims(token)` (payload segment as
+    JSON string; verify before trusting), `parse_cookies(header)` →
+    `Map<str,str>`, `make_cookie(name, value, maxAgeSecs)`,
+    `redirect(location)` → 302 `Response`.
+  - Structured logging: `log_debug`/`log_info`/`log_warn`/`log_error(msg)`
+    emit one JSON line `{ts, level, msg}` to stderr; `HATTELE_LOG_LEVEL`
+    (debug<info<warn<error, default info) filters.
+  - CLI tools: `has_flag(args, "--x")`, `flag_value(args, "--x", fallback)`
+    (`--x v` and `--x=v` forms), `positionals(args)` (non-flag tokens; a flag's
+    following value token is consumed; `--` ends flag parsing), `uuid_v4()`.
+  - `Vec::dedup()` (consecutive-duplicate removal) and `str::bytes()` →
+    `Vec<i64>` of UTF-8 bytes (also identity-clones a byte Vec).
+  - Toolchain: `hattele clean` (removes `.hattele-build/`+`.hattele-native/`),
+    `hattele completions <bash|zsh|powershell|fish> [-o file]`,
+    `hattele remove <dep>` (edits `hattele.toml` deps), `hattele profile
+    <file> [--json]` (VM per-function step profile, hottest first, with mem
+    stats), `build --aot --triple <rustc-target>` cross-compilation
+    pass-through, and project deps that are package directories (entry
+    resolved from the dependency's own `hattele.toml`).
+  - Known gaps / roadmap (honest): no central package registry or semver
+    lockfile yet (path deps via `hattele.toml` today, `add`/`remove` manage
+    them); no WASM target (browser JS library builds today); SQLite is the
+    bundled database (no Postgres/MySQL drivers yet); no raw TCP/UDP sockets
+    or multipart/form-data parsing; no `macro_rules` user macros (built-in
+    macros only — `clone`/`==`/debug printing are structural, so `#[derive]`
+    would be a no-op and is not needed); no line-coverage report for
+    `hattele test` yet (use `profile`/`mem`/`harness`); HashSet equality is
+    not order-insensitive (use `union`/`intersection`/`difference`/`contains`).
 - `schema`: prints the machine-readable language schema (commands, builtins,
   types, effects, smart-memory APIs, harness, diagnostic codes) as JSON for agent tooling.
 - `fix <file>`: auto-fixes `unused-variable` (rename to `_name`) and
