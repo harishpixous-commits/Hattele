@@ -29,8 +29,8 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
   return m.transpile;
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
-import { cpSync, existsSync, mkdirSync, readFileSync, readSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, extname, sep } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve, extname, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -57,6 +57,45 @@ export function sha256(s: string): string {
   return createHash("sha256").update(s).digest("hex").slice(0, 16);
 }
 
+let _diskCache: Map<string, Obligation[]> | null = null;
+let _lastCacheSave = 0;
+let _cachePending = false;
+function diskVerifyCache(): Map<string, Obligation[]> {
+  if (_diskCache) return _diskCache;
+  _diskCache = new Map();
+  if (process.env.HATTELE_NO_CACHE) return _diskCache;
+  try {
+    const p = join(process.cwd(), ".hattele-cache", "verify.json");
+    if (existsSync(p)) {
+      const raw = JSON.parse(readFileSync(p, "utf8"));
+      if (raw && typeof raw === "object") {
+        for (const [k, v] of Object.entries(raw)) if (Array.isArray(v)) _diskCache.set(k, v as Obligation[]);
+      }
+    }
+  } catch { /* corrupted cache: start fresh */ }
+  process.on("exit", () => { if (_cachePending) saveDiskCacheNow(); });
+  return _diskCache;
+}
+function saveDiskCacheNow(): void {
+  if (!_diskCache || process.env.HATTELE_NO_CACHE) return;
+  _cachePending = false;
+  _lastCacheSave = Date.now();
+  try {
+    const dir = join(process.cwd(), ".hattele-cache");
+    mkdirSync(dir, { recursive: true });
+    const entries = [..._diskCache.entries()];
+    const kept = entries.length > 5000 ? entries.slice(-5000) : entries;
+    if (kept.length !== entries.length) _diskCache = new Map(kept);
+    writeFileSync(join(dir, "verify.json"), JSON.stringify(Object.fromEntries(kept)));
+  } catch { /* cache is best-effort */ }
+}
+function maybeSaveDiskCache(before: number): void {
+  if (!_diskCache || process.env.HATTELE_NO_CACHE) return;
+  if (_diskCache.size <= before) return;
+  _cachePending = true;
+  if (Date.now() - _lastCacheSave >= 250) saveDiskCacheNow();
+}
+
 export function compileSource(source: string, opts: { release?: boolean; name?: string; verifyCache?: Map<string, Obligation[]> } = {}): CompileResult {
   const t0 = performance.now();
   const hash = sha256(source + (opts.release ? ":release" : ":debug"));
@@ -72,8 +111,11 @@ export function compileSource(source: string, opts: { release?: boolean; name?: 
       source, hash, ms: performance.now() - t0,
     };
   }
-  const checker = new Checker(program, { verifyCache: opts.verifyCache });
+  const diskCache = opts.verifyCache ? null : diskVerifyCache();
+  const cacheBefore = diskCache ? diskCache.size : 0;
+  const checker = new Checker(program, { verifyCache: opts.verifyCache ?? diskCache ?? undefined });
   checker.check();
+  if (diskCache) maybeSaveDiskCache(cacheBefore);
   const compiler = new Compiler(program, checker, { release: !!opts.release });
   let bundle: Bundle | undefined;
   try {
@@ -138,8 +180,11 @@ export function compileFiles(paths: string[], opts: { release?: boolean; verifyC
   const { source, program } = loadProgramFromFiles(paths);
   const t0 = performance.now();
   const hash = sha256(source + (opts.release ? ":release" : ":debug"));
-  const checker = new Checker(program, { verifyCache: opts.verifyCache });
+  const diskCache = opts.verifyCache ? null : diskVerifyCache();
+  const cacheBefore = diskCache ? diskCache.size : 0;
+  const checker = new Checker(program, { verifyCache: opts.verifyCache ?? diskCache ?? undefined });
   checker.check();
+  if (diskCache) maybeSaveDiskCache(cacheBefore);
   const compiler = new Compiler(program, checker, { release: !!opts.release });
   let bundle: Bundle | undefined;
   try {
@@ -220,28 +265,85 @@ export function parseProjectToml(text: string): { entry: string; deps: string[] 
   }
   return { entry: entryM?.[1] ?? "main.ht", deps };
 }
+export function splitDepPin(dep: string): { path: string; version: string | null } {
+  const m = String(dep).match(/^(.+)@(\d+\.\d+\.\d+)$/);
+  return m ? { path: m[1], version: m[2] } : { path: String(dep), version: null };
+}
+export function resolveDepEntry(dep: string, cwd: string): string {
+  const { path } = splitDepPin(dep);
+  const p = resolve(join(cwd, path));
+  try {
+    if (existsSync(p) && statSync(p).isDirectory()) {
+      const depToml = join(p, "hattele.toml");
+      if (existsSync(depToml)) return resolve(join(p, parseProjectToml(readFileSync(depToml, "utf8")).entry));
+      for (const cand of ["main.ht", "lib.ht", "mod.ht"]) {
+        const f = join(p, cand);
+        if (existsSync(f)) return f;
+      }
+    }
+  } catch { /* fall through to the raw path */ }
+  return p;
+}
 export function projectFiles(): string[] | null {
   const tomlPath = join(process.cwd(), "hattele.toml");
   if (!existsSync(tomlPath)) return null;
   const proj = parseProjectToml(readFileSync(tomlPath, "utf8"));
   const cwd = process.cwd();
   // A dep may be a .ht file or a package directory (entry from its own
-  // hattele.toml, else main.ht / lib.ht / mod.ht).
-  const expandDep = (d: string): string => {
-    const p = resolve(join(cwd, d));
-    try {
-      if (existsSync(p) && statSync(p).isDirectory()) {
-        const depToml = join(p, "hattele.toml");
-        if (existsSync(depToml)) return resolve(join(p, parseProjectToml(readFileSync(depToml, "utf8")).entry));
-        for (const cand of ["main.ht", "lib.ht", "mod.ht"]) {
-          const f = join(p, cand);
-          if (existsSync(f)) return f;
-        }
-      }
-    } catch { /* fall through to the raw path */ }
-    return p;
-  };
-  return [...proj.deps.map(expandDep), resolve(join(cwd, proj.entry))];
+  // hattele.toml, else main.ht / lib.ht / mod.ht), optionally version-pinned
+  // as path@x.y.z.
+  return [...proj.deps.map((d) => resolveDepEntry(d, cwd)), resolve(join(cwd, proj.entry))];
+}
+
+export interface LockEntry { dep: string; version: string; entry: string; hash: string }
+export function depEntryHash(entryPath: string): string | null {
+  try { return createHash("sha256").update(readFileSync(entryPath)).digest("hex"); } catch { return null; }
+}
+export function readLockfile(cwd: string): LockEntry[] | null {
+  const p = join(cwd, "hattele.lock");
+  if (!existsSync(p)) return null;
+  const out: LockEntry[] = [];
+  for (const line of readFileSync(p, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^dep "([^"]*)" version "([^"]*)" entry "([^"]*)" hash "([0-9a-f]{64})"$/);
+    if (m) out.push({ dep: m[1], version: m[2], entry: m[3], hash: m[4] });
+  }
+  return out;
+}
+export function verifyLockfile(cwd: string = process.cwd()): string | null {
+  const lockPath = join(cwd, "hattele.lock");
+  if (!existsSync(lockPath)) return null;
+  const tomlPath = join(cwd, "hattele.toml");
+  if (!existsSync(tomlPath)) return "hattele.lock present but hattele.toml is missing (run hattele lock)";
+  const proj = parseProjectToml(readFileSync(tomlPath, "utf8"));
+  const locked = readLockfile(cwd) ?? [];
+  for (const dep of proj.deps) {
+    const entry = locked.find((l) => l.dep === dep);
+    if (!entry) return `hattele.lock is missing dep "${dep}" (run hattele lock)`;
+    const pin = splitDepPin(dep).version;
+    if (pin && entry.version !== pin) return `hattele.lock version drift for dep "${dep}" (run hattele lock)`;
+    const f = resolveDepEntry(dep, cwd);
+    const h = depEntryHash(f);
+    if (!h) return `dep "${dep}" entry not found: ${f} (run hattele lock)`;
+    if (h !== entry.hash) return `hattele.lock out of date for dep "${dep}" (run hattele lock)`;
+  }
+  for (const l of locked) {
+    if (!proj.deps.includes(l.dep)) return `hattele.lock lists removed dep "${l.dep}" (run hattele lock)`;
+  }
+  return null;
+}
+export function buildLockfile(cwd: string): string {
+  const tomlPath = join(cwd, "hattele.toml");
+  const proj = parseProjectToml(readFileSync(tomlPath, "utf8"));
+  const lines = ["# hattele lockfile v1 — generated by `hattele lock`; do not edit by hand"];
+  for (const dep of proj.deps) {
+    const pin = splitDepPin(dep).version ?? "-";
+    const entryFile = resolveDepEntry(dep, cwd);
+    const hash = depEntryHash(entryFile);
+    if (!hash) throw new Error(`dep "${dep}" entry not found: ${entryFile}`);
+    const rel = relative(cwd, entryFile).split(sep).join("/");
+    lines.push(`dep ${JSON.stringify(dep)} version ${JSON.stringify(pin)} entry ${JSON.stringify(rel)} hash ${JSON.stringify(hash)}`);
+  }
+  return lines.join("\n") + "\n";
 }
 
 async function parallelVerify(program: any, checker: Checker): Promise<Obligation[]> {
@@ -309,7 +411,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; ssr: boolean; noSsr: boolean }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; ssr: boolean; noSsr: boolean; registry: string | null; watchInterval: number; watchRun: boolean }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -348,7 +450,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, ssr: false, noSsr: false };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, ssr: false, noSsr: false, registry: null, watchInterval: 0, watchRun: false };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -380,6 +482,10 @@ function parseFlags(argv: string[]): Flags {
     else if (a.startsWith("--cases=")) f.casesFile = a.slice("--cases=".length);
     else if (a === "--bench") f.harnessBench = true;
     else if (a === "--coverage") f.coverage = true;
+    else if (a === "--registry") f.registry = argv[++i] ?? null;
+    else if (a.startsWith("--registry=")) f.registry = a.slice("--registry=".length);
+    else if (a === "--interval") f.watchInterval = parseInt(argv[++i] ?? "", 10) || 0;
+    else if (a === "--run") f.watchRun = true;
     else if (a === "--port") f.port = parseInt(argv[++i] ?? "", 10) || null;
     else if (a === "--host") f.host = argv[++i] ?? null;
     else if (a === "--ssr") f.ssr = true;
@@ -414,7 +520,7 @@ function vmOptsFromFlags(flags: Flags): { denyNet: boolean; denyFs: boolean; den
 async function cmdRun(flags: Flags, files: string[]): Promise<number> {
   if (!files.length) {
     const pf = projectFiles();
-    if (pf) files = pf;
+    if (pf) { files = pf; const lockErr = verifyLockfile(process.cwd()); if (lockErr) { process.stderr.write(lockErr + "\n"); return 1; } }
   }
   const file = files[0];
   if (!file) { process.stderr.write("hattele run: missing file (or a hattele.toml project in this directory)\n"); return 2; }
@@ -469,7 +575,15 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
 async function cmdCheck(flags: Flags, files: string[]): Promise<number> {
   if (!files.length) {
     const pf = projectFiles();
-    if (pf) files = pf;
+    if (pf) {
+      files = pf;
+      const lockErr = verifyLockfile(process.cwd());
+      if (lockErr) {
+        if (flags.json) console.log(JSON.stringify({ ok: false, error: lockErr }));
+        else process.stderr.write(lockErr + "\n");
+        return 1;
+      }
+    }
   }
   if (!files.length) { process.stderr.write("hattele check: missing file (or a hattele.toml project in this directory)\n"); return 2; }
   let res: CompileResult;
@@ -1161,6 +1275,101 @@ const MCP_TOOLS = [
   { name: "hattele_harness", description: "Run the full Hattele Harness evaluation loop and return one structured verdict: compile (diagnostics + fixable count) -> verify (obligations proved/failed/unknown) -> smart-memory report -> sandboxed VM run (single input or case-based: cases=[{name?,input?,args?,expectedStdout?,expectedExitCode?}]) -> optional native-backend parity (--native) and compile bench (--bench). Returns {ok, verdict, failures, hash, durationMs, limits{timeoutMs,maxSteps,maxMemoryBytes}, stages{compile,verify,mem,run,cases,parity,bench}}. Use this as the single submit-and-check step in an agent loop: fix failures by stage/code and resubmit.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" }, cases: { type: "array", items: { type: "object" } }, input: { type: "string" }, args: { type: "array", items: { type: "string" } }, native: { type: "boolean" }, bench: { type: "boolean" }, strict: { type: "boolean" }, lenient: { type: "boolean" }, release: { type: "boolean" }, timeoutMs: { type: "number" }, maxSteps: { type: "number" }, maxMemoryBytes: { type: "number" } } } },
 ];
 
+const MCP_RESOURCES = [
+  { uri: "hattele://schema", name: "Hattele language schema", description: "Machine-readable language schema: commands, builtins, types, effects, diagnostic codes (same as `hattele schema`).", mimeType: "application/json" },
+  { uri: "hattele://spec", name: "Hattele specification", description: "Full language specification (docs/SPEC.md).", mimeType: "text/markdown" },
+  { uri: "hattele://examples", name: "Hattele examples index", description: "List of runnable example programs shipped with Hattele.", mimeType: "text/plain" },
+  { uri: "hattele://version", name: "Hattele version", description: "CLI version string.", mimeType: "text/plain" },
+];
+const MCP_PROMPTS = [
+  {
+    name: "hattele-verified-fn",
+    description: "Write a Hattele function with contracts that the verifier discharges.",
+    arguments: [
+      { name: "signature", description: "Desired fn signature, e.g. fn clamp_pct(x: i64) -> i64", required: true },
+      { name: "contracts", description: "Desired requires/ensures bounds, or 'auto' to infer safe ones", required: false },
+    ],
+  },
+  {
+    name: "hattele-webapp",
+    description: "Scaffold a Hattele full-stack web app (serve + SQLite + JSON API).",
+    arguments: [
+      { name: "routes", description: "Routes and behavior, e.g. POST /items creates a row, GET /items lists them", required: true },
+    ],
+  },
+  {
+    name: "hattele-fix-failures",
+    description: "Fix Hattele harness failures stage by stage.",
+    arguments: [
+      { name: "diagnostics", description: "The harness JSON verdict or check --json output to fix", required: true },
+    ],
+  },
+];
+function repoPath(rel: string): string {
+  return new URL("../" + rel, import.meta.url).pathname.replace(/^\//, "");
+}
+function mcpResourceRead(uri: string): { uri: string; mimeType: string; text: string } {
+  switch (uri) {
+    case "hattele://schema":
+      return { uri, mimeType: "application/json", text: JSON.stringify(buildSchema(), null, 2) };
+    case "hattele://spec":
+      return { uri, mimeType: "text/markdown", text: readFileSync(repoPath("docs/SPEC.md"), "utf8") };
+    case "hattele://examples": {
+      const names = readdirSyncSafe(repoPath("examples"));
+      return { uri, mimeType: "text/plain", text: names.filter((n: string) => n.endsWith(".ht")).map((n: string) => `examples/${n}`).join("\n") + "\n" };
+    }
+    case "hattele://version":
+      return { uri, mimeType: "text/plain", text: VERSION + "\n" };
+    default:
+      throw Object.assign(new Error(`resource not found: ${uri}`), { rpcCode: -32002 });
+  }
+}
+function readdirSyncSafe(dir: string): string[] {
+  try { return readdirSync(dir) as unknown as string[]; } catch { return []; }
+}
+function mcpPromptGet(name: string, args: Record<string, string>): any {
+  const need = (k: string) => {
+    const v = args?.[k];
+    if (v === undefined || v === "") throw Object.assign(new Error(`prompt '${name}' requires argument '${k}'`), { rpcCode: -32602 });
+    return v;
+  };
+  switch (name) {
+    case "hattele-verified-fn": {
+      const sig = need("signature");
+      const contracts = args?.contracts || "auto";
+      return {
+        description: "Write a verified Hattele function",
+        messages: [{
+          role: "user",
+          content: { type: "text", text: `Write exactly one Hattele function with this signature: ${sig}\nContracts requested: ${contracts}\n\nRules: use Rust-like Hattele syntax (let mut, Vec/Map/Option/Result). Add requires/ensures/decreases contracts strong enough that every obligation (overflow, division, indexing, termination) is proved by hattele_check — strengthen bounds instead of using allow/unsafe escapes. Keep the function total where possible (#[total]). Then verify with hattele_harness and fix every failed obligation before presenting the final code.` },
+        }],
+      };
+    }
+    case "hattele-webapp": {
+      const routes = need("routes");
+      return {
+        description: "Scaffold a Hattele web app",
+        messages: [{
+          role: "user",
+          content: { type: "text", text: `Write a complete Hattele web backend for these routes: ${routes}\n\nUse serve(port, |req| ...) with the port from int(env_or("PORT", "3000")), respond/json_response helpers, synchronous SQLite (db_open/db_exec/db_query_p with bound parameters — never interpolate user input into SQL), password hashing via password_hash/password_verify and jwt_sign/jwt_verify for auth when relevant, and log_info for request logs. Add requires contracts on pure helpers. Verify with hattele_harness (add cases for each route) and fix all failures.` },
+        }],
+      };
+    }
+    case "hattele-fix-failures": {
+      const diagnostics = need("diagnostics");
+      return {
+        description: "Fix Hattele harness failures",
+        messages: [{
+          role: "user",
+          content: { type: "text", text: `Here is a Hattele harness/check verdict:\n\n${diagnostics}\n\nFix the underlying code stage by stage: compile diagnostics first (by stable code), then failed obligations (strengthen requires bounds), then case diffs/traps. Do not weaken contracts or delete checks to silence failures. Re-run hattele_harness after each fix round until the verdict is pass.` },
+        }],
+      };
+    }
+    default:
+      throw Object.assign(new Error(`prompt not found: ${name}`), { rpcCode: -32602 });
+  }
+}
+
 async function cmdMcp(): Promise<number> {
   const replSessions = new Map<string, any>();
   let replCounter = 0;
@@ -1280,7 +1489,7 @@ async function cmdMcp(): Promise<number> {
             jsonrpc: "2.0", id,
             result: {
               protocolVersion: params?.protocolVersion ?? "2024-11-05",
-              capabilities: { tools: { listChanged: false } },
+              capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false } },
               serverInfo: { name: "hattele", version: VERSION },
               instructions: "Hattele: Rust-like language with mathematical verification for AI agents. Prefer hattele_harness as the single evaluation loop (compile+verify+mem+sandboxed run/cases+optional native parity) and fix failures by stage; or call hattele_check/hattele_verify before hattele_run. Diagnostics carry stable codes; obligations are proved/failed/unknown.",
             },
@@ -1297,6 +1506,22 @@ async function cmdMcp(): Promise<number> {
           if (!isNotification) send({ jsonrpc: "2.0", id, result });
           break;
         }
+        case "resources/list":
+          if (!isNotification) send({ jsonrpc: "2.0", id, result: { resources: MCP_RESOURCES } });
+          break;
+        case "resources/read": {
+          const content = mcpResourceRead(String(params?.uri ?? ""));
+          if (!isNotification) send({ jsonrpc: "2.0", id, result: { contents: [content] } });
+          break;
+        }
+        case "prompts/list":
+          if (!isNotification) send({ jsonrpc: "2.0", id, result: { prompts: MCP_PROMPTS } });
+          break;
+        case "prompts/get": {
+          const prompt = mcpPromptGet(String(params?.name ?? ""), (params?.arguments ?? {}) as Record<string, string>);
+          if (!isNotification) send({ jsonrpc: "2.0", id, result: prompt });
+          break;
+        }
         default:
           if (!isNotification) send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
       }
@@ -1307,7 +1532,129 @@ async function cmdMcp(): Promise<number> {
   return 0;
 }
 
-function cmdAdd(dep: string): number {
+function cmdLock(): number {
+  const cwd = process.cwd();
+  const tomlPath = join(cwd, "hattele.toml");
+  if (!existsSync(tomlPath)) { process.stderr.write("hattele lock: no hattele.toml in this directory\n"); return 1; }
+  try {
+    const text = buildLockfile(cwd);
+    writeFileSync(join(cwd, "hattele.lock"), text);
+    const n = text.split("\n").filter((l) => l.startsWith("dep ")).length;
+    console.log(`wrote hattele.lock (${n} dep${n === 1 ? "" : "s"})`);
+    return 0;
+  } catch (e: any) {
+    process.stderr.write(`hattele lock: ${e?.message ?? e}\n`);
+    return 1;
+  }
+}
+
+function cmdAudit(flags: Flags): number {
+  const cwd = process.cwd();
+  const tomlPath = join(cwd, "hattele.toml");
+  if (!existsSync(tomlPath)) { process.stderr.write("hattele audit: no hattele.toml in this directory\n"); return 1; }
+  const proj = parseProjectToml(readFileSync(tomlPath, "utf8"));
+  const locked = readLockfile(cwd);
+  const lockErr = verifyLockfile(cwd);
+  const deps = proj.deps.map((dep) => {
+    const pin = splitDepPin(dep);
+    const entryFile = resolveDepEntry(dep, cwd);
+    const hash = depEntryHash(entryFile);
+    const lockEntry = locked?.find((l) => l.dep === dep);
+    return {
+      dep,
+      version: pin.version,
+      pinned: pin.version !== null,
+      entry: relative(cwd, entryFile),
+      entryExists: hash !== null,
+      locked: !!lockEntry,
+      hashOk: !!(lockEntry && hash && lockEntry.hash === hash),
+    };
+  });
+  const problems: string[] = deps.filter((d) => !d.entryExists).map((d) => `dep "${d.dep}" entry not found: ${d.entry}`);
+  if (lockErr) problems.push(lockErr);
+  const warnings = deps.filter((d) => !d.pinned).map((d) => `dep "${d.dep}" is not version-pinned (add @x.y.z)`);
+  const ok = problems.length === 0;
+  if (flags.json) {
+    console.log(JSON.stringify({ ok, deps, problems, warnings }, null, 2));
+  } else {
+    for (const d of deps) console.log(`dep ${d.dep} version=${d.version ?? "-"} entry=${d.entry} locked=${d.locked} hashOk=${d.hashOk}`);
+    for (const w of warnings) console.log(`warning: ${w}`);
+    for (const p of problems) console.log(`problem: ${p}`);
+    console.log(ok ? `audit ok (${deps.length} dep${deps.length === 1 ? "" : "s"})` : `audit failed (${problems.length} problem${problems.length === 1 ? "" : "s"})`);
+  }
+  return ok ? 0 : 1;
+}
+
+async function cmdWatch(flags: Flags, files: string[]): Promise<number> {
+  if (!files.length) {
+    const pf = projectFiles();
+    if (pf) files = pf;
+  }
+  if (!files.length) { process.stderr.write("hattele watch: missing file (or a hattele.toml project in this directory)\n"); return 2; }
+  const interval = flags.watchInterval > 0 ? flags.watchInterval : 250;
+  const stamp = (f: string): string => {
+    try { const s = statSync(f); return `${s.mtimeMs}:${s.size}`; } catch { return "missing"; }
+  };
+  const checkOnce = (label: string): boolean => {
+    let res: CompileResult;
+    try { res = compileFiles(files, { release: flags.release }); }
+    catch (e: any) { console.log(`[watch] ${label} error: ${e?.message ?? e}`); return false; }
+    printDiagnostics(res, files[0]);
+    const failed = failedObs(res);
+    const ok = res.ok && (failed.length === 0 || flags.lenient) && (!flags.strict || unknownObs(res).length === 0 || flags.lenient);
+    console.log(`[watch] ${label} ${ok ? "ok" : "FAILED"} (${res.hash})`);
+    if (ok && flags.watchRun && res.bundle) {
+      const vm = new VM(res.bundle, { args: flags.args, ...vmOptsFromFlags(flags) });
+      try {
+        const r = vm.run();
+        process.stdout.write(r.stdout);
+        process.stderr.write(r.stderr);
+        console.log(`[watch] run exit=${r.exitCode}`);
+      } catch (e: any) {
+        process.stdout.write(vm.stdout);
+        console.log(`[watch] run trapped: ${e?.message ?? e}`);
+      }
+    }
+    return ok;
+  };
+  checkOnce("initial");
+  let last = files.map(stamp);
+  process.on("SIGINT", () => process.exit(0));
+  for (;;) {
+    await new Promise((r) => setTimeout(r, interval));
+    const cur = files.map(stamp);
+    if (cur.some((s, i) => s !== last[i])) {
+      last = cur;
+      checkOnce("change");
+    }
+  }
+}
+
+function cmdAdd(dep: string, registry?: string | null): number {
+  let recordDep = dep;
+  if (registry) {
+    const pin = splitDepPin(dep);
+    if (!pin.version) { process.stderr.write(`hattele add: --registry requires a version pin <name>@x.y.z (got '${dep}')\n`); return 2; }
+    const srcDir = join(resolve(registry), pin.path, pin.version);
+    if (!existsSync(srcDir) || !statSync(srcDir).isDirectory()) {
+      process.stderr.write(`hattele add: registry package not found: ${srcDir}\n`);
+      return 1;
+    }
+    const name = basename(pin.path.replace(/\/$/, ""));
+    const dest = join(process.cwd(), ".hattele-packages", name);
+    rmSync(dest, { recursive: true, force: true });
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(srcDir, dest, { recursive: true });
+    recordDep = `.hattele-packages/${name}@${pin.version}`;
+    console.log(`vendored ${name}@${pin.version} from registry to ${dest}`);
+  } else if (dep.includes("@")) {
+    const pin = splitDepPin(dep);
+    if (!pin.version) {
+      process.stderr.write(`hattele add: invalid version pin in '${dep}' (expected path@x.y.z)\n`);
+      return 2;
+    }
+  }
+  dep = recordDep;
   const tomlPath = join(process.cwd(), "hattele.toml");
   const quoted = JSON.stringify(dep);
   if (existsSync(tomlPath)) {
@@ -1342,7 +1689,15 @@ function collectTestFns(program: any): any[] {
 async function cmdTest(flags: Flags, files: string[]): Promise<number> {
   if (!files.length) {
     const pf = projectFiles();
-    if (pf) files = pf;
+    if (pf) {
+      files = pf;
+      const lockErr = verifyLockfile(process.cwd());
+      if (lockErr) {
+        if (flags.json) console.log(JSON.stringify({ ok: false, error: lockErr }));
+        else process.stderr.write(lockErr + "\n");
+        return 1;
+      }
+    }
   }
   if (!files.length) { process.stderr.write("hattele test: missing file (or a hattele.toml project in this directory)\n"); return 2; }
   let res: CompileResult;
@@ -2426,7 +2781,15 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
 async function cmdHarness(flags: Flags, files: string[]): Promise<number> {
   if (!files.length) {
     const pf = projectFiles();
-    if (pf) files = pf;
+    if (pf) {
+      files = pf;
+      const lockErr = verifyLockfile(process.cwd());
+      if (lockErr) {
+        if (flags.json) console.log(JSON.stringify({ ok: false, error: lockErr, stages: {}, failures: ["lock"] }));
+        else process.stderr.write(lockErr + "\n");
+        return 1;
+      }
+    }
   }
   if (!files.length) {
     if (flags.json) console.log(JSON.stringify({ ok: false, error: "hattele harness: missing file" }));
@@ -2516,8 +2879,8 @@ function cmdMem(flags: Flags, files: string[]): number {
   return res.ok ? 0 : 1;
 }
 
-function cmdSchema(): number {
-  const schema = {
+function buildSchema(): any {
+  return {
     name: "hattele",
     version: VERSION,
     description: "Rust-like verified systems language for AI agents: contracts + proof obligations (overflow/division/index/ensures/termination/ghost), ownership move checking, taint tracking, synchronous SQLite, HTTP/WebSocket serving, JSON. Backends: checked bytecode VM, JS JIT transpiler (Bun/Node/browser library), Rust AOT.",
@@ -2529,6 +2892,9 @@ function cmdSchema(): number {
       { name: "clean", synopsis: "hattele clean  (remove .hattele-build/ and .hattele-native/ caches from the current directory)" },
       { name: "completions", synopsis: "hattele completions <bash|zsh|powershell|fish> [-o file]" },
       { name: "remove", synopsis: "hattele remove <dep>  (remove a dependency path from hattele.toml deps)" },
+      { name: "lock", synopsis: "hattele lock  (write hattele.lock pinning dep versions + entry hashes; run/check/test verify it)" },
+      { name: "audit", synopsis: "hattele audit [--json]  (check deps exist, are version-pinned, and match hattele.lock)" },
+      { name: "watch", synopsis: "hattele watch <file.ht> [--run] [--interval ms]  (re-check/re-run on file change)" },
       { name: "check", synopsis: "hattele check <files...> [--json] [--strict] [--parallel]" },
       { name: "verify", synopsis: "hattele verify <file.ht> [--json]" },
       { name: "test", synopsis: "hattele test <files...> [--native] [--json] [--coverage]" },
@@ -2548,7 +2914,7 @@ function cmdSchema(): number {
       { name: "schema", synopsis: "hattele schema  (this document, as JSON)" },
       { name: "doc", synopsis: "hattele doc <file> [-o out.html]" },
       { name: "new", synopsis: "hattele new <name>" },
-      { name: "add", synopsis: "hattele add <path>" },
+      { name: "add", synopsis: "hattele add <path>[@x.y.z] [--registry <dir>]  (--registry vendors <dir>/<name>/<version> into .hattele-packages/<name>)" },
       { name: "bench", synopsis: "hattele bench [file] [--json]" },
       { name: "disasm", synopsis: "hattele disasm <file.ht>" },
     ],
@@ -2574,7 +2940,10 @@ function cmdSchema(): number {
     backends: ["vm (checked, reference)", "js (Bun/Node JIT via --native/--exe)", "rust-aot (native binary via --aot)", "browser (library module via --target browser)", "web (browser UI app via --target web)"],
     diagnosticCodes: ["unknown-name", "unknown-function", "unknown-field", "unknown-method", "unknown-variant", "unknown-struct", "unknown-trait", "unknown-edition", "missing-field", "missing-trait-method", "missing-effect", "arity", "return-type", "branch-type", "cond-type", "operand-type", "assert-type", "prove-type", "contract-type", "ghost-type", "assign-immutable", "assign-const", "assign-ref-self", "assign-target", "break-outside", "continue-outside", "non-exhaustive", "empty-match", "use-after-move", "unreachable-arm", "unused-variable", "tainted-sink", "secret-print", "await-non-future"],
   };
-  console.log(JSON.stringify(schema, null, 2));
+}
+
+function cmdSchema(): number {
+  console.log(JSON.stringify(buildSchema(), null, 2));
   return 0;
 }
 
@@ -2715,7 +3084,7 @@ function cmdRemove(dep: string): number {
 async function cmdProfile(flags: Flags, files: string[]): Promise<number> {
   if (!files.length) {
     const pf = projectFiles();
-    if (pf) files = pf;
+    if (pf) { files = pf; const lockErr = verifyLockfile(process.cwd()); if (lockErr) { process.stderr.write(lockErr + "\n"); return 1; } }
   }
   const file = files[0];
   if (!file) { process.stderr.write("hattele profile: missing file\n"); return 2; }
@@ -2911,6 +3280,9 @@ Usage:
   hattele clean            remove build caches (.hattele-build/, .hattele-native/)
   hattele completions <bash|zsh|powershell|fish> [-o file]
   hattele remove <dep>     remove a dependency from hattele.toml
+  hattele lock             write hattele.lock (dep versions + entry hashes)
+  hattele audit [--json]   verify deps against hattele.lock
+  hattele watch <file>     re-check (or --run) on file change [--interval ms]
   hattele doc <file>       generate HTML API documentation
   hattele add <path>       add a dependency path to hattele.toml
   hattele new <name>
@@ -2937,7 +3309,10 @@ export async function main(argv: string[]): Promise<number> {
     case "serve": return cmdServe();
     case "mcp": return cmdMcp();
     case "new": return flags.files[0] ? cmdNew(flags.files[0]) : (process.stderr.write("hattele new: missing name\n"), 2);
-    case "add": return flags.files[0] ? cmdAdd(flags.files[0]) : (process.stderr.write("hattele add: missing path\n"), 2);
+    case "add": return flags.files[0] ? cmdAdd(flags.files[0], flags.registry) : (process.stderr.write("hattele add: missing path\n"), 2);
+    case "lock": return cmdLock();
+    case "audit": return cmdAudit(flags);
+    case "watch": return cmdWatch(flags, flags.files);
     case "test": return cmdTest(flags, flags.files);
     case "doc": return cmdDoc(flags, flags.files);
     case "lsp": { const m = await import("./lsp.ts"); return m.runLsp(); }

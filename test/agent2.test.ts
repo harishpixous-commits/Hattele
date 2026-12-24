@@ -1,0 +1,212 @@
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const CLI = join(import.meta.dir, "..", "src", "cli.ts");
+const ROOT = join(import.meta.dir, "..");
+function spawnCli(args: string[], cwd?: string, env?: Record<string, string>) {
+  return spawnSync(process.execPath, ["run", CLI, ...args], {
+    encoding: "utf8",
+    cwd: cwd ?? ROOT,
+    env: env ? { ...process.env, ...env } : process.env,
+  });
+}
+function tmpDir(): string {
+  const dir = join(tmpdir(), `hattele-agent2-${process.pid}-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+function safeRm(dir: string) {
+  for (let i = 0; i < 6; i++) {
+    try { rmSync(dir, { recursive: true, force: true }); return; }
+    catch { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); }
+  }
+}
+
+describe("MCP resources + prompts", () => {
+  test("resources/list+read, prompts/list+get, unknown resource error", async () => {
+    const proc = Bun.spawn([process.execPath, "run", CLI, "mcp"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const enc = new TextEncoder();
+    const send = async (obj: any) => { proc.stdin.write(enc.encode(JSON.stringify(obj) + "\n")); await proc.stdin.flush(); };
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const next = async () => {
+      while (!buf.includes("\n")) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("mcp closed");
+        buf += dec.decode(value);
+      }
+      const idx = buf.indexOf("\n");
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      return JSON.parse(line);
+    };
+    try {
+      await send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } } });
+      const init = await next();
+      expect(init.result.capabilities.resources).toBeDefined();
+      expect(init.result.capabilities.prompts).toBeDefined();
+      await send({ jsonrpc: "2.0", id: 2, method: "resources/list", params: {} });
+      const list = await next();
+      const uris = list.result.resources.map((r: any) => r.uri);
+      expect(uris).toContain("hattele://schema");
+      expect(uris).toContain("hattele://spec");
+      await send({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: "hattele://schema" } });
+      const schemaRes = await next();
+      const schema = JSON.parse(schemaRes.result.contents[0].text);
+      expect(schema.name).toBe("hattele");
+      expect(schema.commands.some((c: any) => c.name === "lock")).toBe(true);
+      await send({ jsonrpc: "2.0", id: 4, method: "resources/read", params: { uri: "hattele://examples" } });
+      const ex = await next();
+      expect(ex.result.contents[0].text).toContain("examples/fib.ht");
+      await send({ jsonrpc: "2.0", id: 5, method: "prompts/list", params: {} });
+      const prompts = await next();
+      expect(prompts.result.prompts.map((p: any) => p.name)).toContain("hattele_harness".replace("hattele_harness", "hattele-webapp"));
+      await send({ jsonrpc: "2.0", id: 6, method: "prompts/get", params: { name: "hattele-verified-fn", arguments: { signature: "fn f(x: i64) -> i64" } } });
+      const got = await next();
+      expect(got.result.messages[0].content.text).toContain("fn f(x: i64) -> i64");
+      await send({ jsonrpc: "2.0", id: 7, method: "resources/read", params: { uri: "hattele://nope" } });
+      const bad = await next();
+      expect(bad.error.code).toBe(-32002);
+    } finally { proc.kill(); }
+  }, 60000);
+});
+
+describe("hattele lock / audit / semver / registry", () => {
+  function project(dir: string) {
+    const lib = join(dir, "lib");
+    const proj = join(dir, "proj");
+    mkdirSync(lib, { recursive: true });
+    mkdirSync(proj, { recursive: true });
+    writeFileSync(join(lib, "lib.ht"), "fn answer() -> i64 { 42 }\n");
+    writeFileSync(join(proj, "hattele.toml"), `name = "proj"\nentry = "main.ht"\ndeps = ["../lib@1.2.3"]\n`);
+    writeFileSync(join(proj, "main.ht"), `fn main() { println!("{}", answer()); }\n`);
+    return { lib, proj };
+  }
+
+  test("lock pins hash; run verifies; tampering is detected; audit agrees", () => {
+    const dir = tmpDir();
+    const { lib, proj } = project(dir);
+    try {
+      expect(spawnCli(["lock"], proj).status).toBe(0);
+      const lock = readFileSync(join(proj, "hattele.lock"), "utf8");
+      expect(lock).toContain('version "1.2.3"');
+      expect(lock).toMatch(/hash "[0-9a-f]{64}"/);
+      const okRun = spawnCli(["run"], proj);
+      expect(okRun.status).toBe(0);
+      expect(okRun.stdout).toContain("42");
+      expect(spawnCli(["audit"], proj).status).toBe(0);
+      writeFileSync(join(lib, "lib.ht"), "fn answer() -> i64 { 43 }\n");
+      const stale = spawnCli(["run"], proj);
+      expect(stale.status).toBe(1);
+      expect(stale.stderr).toContain("hattele.lock out of date");
+      expect(spawnCli(["audit"], proj).status).toBe(1);
+      expect(spawnCli(["lock"], proj).status).toBe(0);
+      const fixed = spawnCli(["run"], proj);
+      expect(fixed.status).toBe(0);
+      expect(fixed.stdout).toContain("43");
+    } finally { safeRm(dir); }
+  }, 120000);
+
+  test("add validates semver pins", () => {
+    const dir = tmpDir();
+    try {
+      writeFileSync(join(dir, "hattele.toml"), `name = "x"\nentry = "main.ht"\n`);
+      const bad = spawnCli(["add", "../lib@1.2"], dir);
+      expect(bad.status).toBe(2);
+      const good = spawnCli(["add", "../lib@1.2.3"], dir);
+      expect(good.status).toBe(0);
+      expect(readFileSync(join(dir, "hattele.toml"), "utf8")).toContain("../lib@1.2.3");
+    } finally { safeRm(dir); }
+  }, 60000);
+
+  test("--registry vendors the pinned package and the project runs against it", () => {
+    const dir = tmpDir();
+    try {
+      const regPkg = join(dir, "registry", "libfoo", "1.0.0");
+      const proj = join(dir, "proj");
+      mkdirSync(regPkg, { recursive: true });
+      mkdirSync(proj, { recursive: true });
+      writeFileSync(join(regPkg, "hattele.toml"), `name = "libfoo"\nentry = "lib.ht"\n`);
+      writeFileSync(join(regPkg, "lib.ht"), "fn greeting() -> str { \"from-registry\" }\n");
+      writeFileSync(join(proj, "hattele.toml"), `name = "proj"\nentry = "main.ht"\n`);
+      writeFileSync(join(proj, "main.ht"), `fn main() { println!("{}", greeting()); }\n`);
+      const add = spawnCli(["add", "--registry", join(dir, "registry"), "libfoo@1.0.0"], proj);
+      expect(add.status).toBe(0);
+      expect(existsSync(join(proj, ".hattele-packages", "libfoo", "lib.ht"))).toBe(true);
+      expect(readFileSync(join(proj, "hattele.toml"), "utf8")).toContain(".hattele-packages/libfoo@1.0.0");
+      const run = spawnCli(["run"], proj);
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain("from-registry");
+    } finally { safeRm(dir); }
+  }, 120000);
+});
+
+describe("hattele watch", () => {
+  test("re-checks on change: ok -> FAILED -> ok", async () => {
+    const dir = tmpDir();
+    const file = join(dir, "w.ht");
+    writeFileSync(file, `fn main() { println!("one"); }\n`);
+    const proc = Bun.spawn([process.execPath, "run", CLI, "watch", file, "--interval", "150"], {
+      stdin: "ignore", stdout: "pipe", stderr: "pipe", cwd: dir,
+    });
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    const waitFor = async (needle: string, ms = 15000): Promise<boolean> => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        if (buf.includes(needle)) return true;
+        const raced = await Promise.race([
+          reader.read().then((r) => { if (!r.done) buf += dec.decode(r.value); return "chunk"; }).catch(() => "end"),
+          new Promise((r) => setTimeout(() => r("tick"), 200)),
+        ]);
+        if (raced === "end") return buf.includes(needle);
+      }
+      return buf.includes(needle);
+    };
+    try {
+      expect(await waitFor("[watch] initial ok")).toBe(true);
+      writeFileSync(file, `fn main() { println!("{}", nosuchvar); }\n`);
+      expect(await waitFor("[watch] change FAILED")).toBe(true);
+      writeFileSync(file, `fn main() { println!("two"); }\n`);
+      expect(await waitFor("[watch] change ok")).toBe(true);
+    } finally {
+      proc.kill();
+      safeRm(dir);
+    }
+  }, 90000);
+});
+
+describe("persistent verify cache", () => {
+  test("second check reuses .hattele-cache; edits are never served stale", () => {
+    const dir = tmpDir();
+    const file = join(dir, "c.ht");
+    writeFileSync(file, `fn f(x: i64) -> i64 requires { x >= 0 } ensures { result >= 0 } { x }\nfn main() { println!("{}", f(3)); }\n`);
+    try {
+      const first = spawnCli(["check", file], dir);
+      expect(first.status).toBe(0);
+      expect(existsSync(join(dir, ".hattele-cache", "verify.json"))).toBe(true);
+      const second = spawnCli(["check", file], dir);
+      expect(second.status).toBe(0);
+      // break the contract: cached obligations for the old body must not resurface
+      writeFileSync(file, `fn f(x: i64) -> i64 requires { x >= 0 } ensures { result < 0 } { x }\nfn main() { println!("{}", f(3)); }\n`);
+      const broken = spawnCli(["check", file], dir);
+      expect(broken.status).toBe(1);
+    } finally { safeRm(dir); }
+  }, 120000);
+
+  test("HATTELE_NO_CACHE=1 disables the disk cache", () => {
+    const dir = tmpDir();
+    const file = join(dir, "c.ht");
+    writeFileSync(file, `fn main() { println!("x"); }\n`);
+    try {
+      const r = spawnCli(["check", file], dir, { HATTELE_NO_CACHE: "1" });
+      expect(r.status).toBe(0);
+      expect(existsSync(join(dir, ".hattele-cache"))).toBe(false);
+    } finally { safeRm(dir); }
+  }, 60000);
+});

@@ -371,16 +371,24 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   - PostgreSQL: `pg_connect("host=.. port=.. user=.. password=.. dbname=..")`
     → `Result<Pg, str>`, `pg_query(pg, sql)` → rows as `Vec<Map<str, Json>>`
     (text values, SQL NULL → `Json::Null`), `pg_exec(pg, sql)` → affected
-    rows from the command tag, `pg_close(pg)`. Wire protocol implemented
-    directly (simple query): trust, cleartext, MD5, and SCRAM-SHA-256
+    rows from the command tag, `pg_close(pg)`, and bound parameters
+    `pg_query_p(pg, sqlWith$1Placeholders, params)` / `pg_exec_p` via the
+    extended query protocol (Parse/Bind/Describe/Execute — parameters are
+    sent separately from the SQL text, never interpolated). Wire protocol
+    implemented directly: trust, cleartext, MD5, and SCRAM-SHA-256
     authentication. MySQL: `my_connect` (same connection-string form; default
     port 3306, database only when dbname given), `my_query`, `my_exec`,
-    `my_close` — text protocol with `mysql_native_password` and the
-    `caching_sha2_password` fast path (full RSA/TLS auth returns a clear
-    `Err`). SQL is sent as-is (simple-query protocol): escape/validate
-    values yourself or keep SQL static — there are no bound parameters yet.
-    Live-server integration tests are env-gated (`HATTELE_PG_CONN` /
-    `HATTELE_MY_CONN`); protocol units are tested unconditionally.
+    `my_close`, and `my_query_p`/`my_exec_p` with quote-aware `?`
+    interpolation (MySQL text protocol has no server-side bind in this
+    driver; string literals are escaped with the
+    `mysql_real_escape_string` set and placeholders inside quoted SQL are
+    left untouched). Authentication: `mysql_native_password` and
+    `caching_sha2_password` including the full-auth RSA path (server public
+    key request + PKCS#1 v1.5 encryption of the scrambled password,
+    implemented with real bignum modexp in every backend). Mock-wire-server
+    protocol tests cover bound params and the RSA handshake on VM + native;
+    live-server integration tests are env-gated (`HATTELE_PG_CONN` /
+    `HATTELE_MY_CONN`).
   - `multipart_parse(body, boundary)` → `Vec<Map<str,str>>` parts with
     `name`/`filename`/`content_type`/`data` (string-based; binary payloads
     are lossy through the UTF-8 request body — text fields and ASCII-safe
@@ -401,9 +409,10 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     `macro_rules` user macros (built-in macros only — `clone`/`==`/debug
     printing are structural, so `#[derive]` would be a no-op and is not
     needed); HashSet equality is not order-insensitive (use
-    `union`/`intersection`/`difference`/`contains`); TLS (`https`/`wss`)
-    clients are JS-backend (fetch/WebSocket) only. Verification remains
-    obligation-level (proved/failed/unknown), not machine-code proof.
+    `union`/`intersection`/`difference`/`contains`); TLS clients are the
+    JS backend (fetch/WebSocket) and AOT `http_get`/`http_post` via curl
+    (certificate-verifying; `wss://` in AOT is not supported). Verification
+    remains obligation-level (proved/failed/unknown), not machine-code proof.
 - `schema`: prints the machine-readable language schema (commands, builtins,
   types, effects, smart-memory APIs, harness, diagnostic codes) as JSON for agent tooling.
 - `fix <file>`: auto-fixes `unused-variable` (rename to `_name`) and
