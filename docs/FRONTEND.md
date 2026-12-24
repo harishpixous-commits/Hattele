@@ -63,6 +63,8 @@ hattele dev examples/ui_framework.ht                  # SSR + hydration + live r
 hattele build examples/ui_framework.ht --target web -o ui_framework.html  # single file
 hattele build examples/ui_framework.ht --target web --ssr -o dist         # app.mjs + index.html + server.mjs
 bun dist/server.mjs --port 3000                      # production SSR + static assets
+hattele build examples/ui_framework.ht --target web --ssr --aot -o dist   # app.mjs + index.html + native server (no Bun)
+dist/server --port 3000                              # production SSR + static assets, single binary
 ```
 
 A tiny counter component:
@@ -120,7 +122,10 @@ What is builtin:
   DOM on the client, and `mount("#app", || app)` does a fresh client render.
   `hattele build --target web --ssr -o dist` writes `app.mjs`, `index.html` and
   `server.mjs`; the Bun server serves `/app.mjs`, sibling static assets (e.g.
-  `ui_data.json`) and SSR HTML for every route.
+  `ui_data.json`) and SSR HTML for every route. Add `--aot` to emit a native
+  `server` (`server.exe` on Windows) instead of `server.mjs`: it renders SSR in
+  the same directory with the Rust AOT runtime, needs no Bun at runtime, and
+  takes `--port`/`--host` (or `PORT`).
 - **Live reload:** `hattele dev app.ht` compiles and imports the app, serves SSR
   HTML for every route, watches the source, rebuilds on change and notifies
   browsers over SSE (`/__hattele/reload`, `event: reload`) so the page reloads.

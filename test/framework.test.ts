@@ -342,6 +342,56 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
     } finally { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
   }, 300000);
 
+  test("AOT SSR server serves rendered routes, app.mjs and static files without Bun", async () => {
+    if (!findRustc()) return;
+    const dir = mkdtempSync(join(tmpdir(), "hattele-fw-aot-ssr-"));
+    const outDir = join(dir, "dist");
+    let srv: ChildProcess | undefined;
+    try {
+      const src = join(dir, "ui_framework.ht");
+      copyFileSync(EXAMPLE, src);
+      const b = spawnSync(process.execPath, ["run", CLI, "build", src, "--target", "web", "--ssr", "--aot", "-o", outDir], { encoding: "utf8", cwd: dir });
+      expect(b.status, b.stderr + b.stdout).toBe(0);
+      const exe = join(outDir, process.platform === "win32" ? "server.exe" : "server");
+      expect(existsSync(exe)).toBe(true);
+      expect(existsSync(join(outDir, "app.mjs"))).toBe(true);
+      expect(existsSync(join(outDir, "index.html"))).toBe(true);
+      copyFileSync(DATA, join(outDir, "ui_data.json"));
+
+      const port = await freePort();
+      const child = spawn(exe, ["--port", String(port)], { cwd: outDir, stdio: ["ignore", "pipe", "pipe"] });
+      srv = child;
+      let logs = "";
+      child.stdout?.on("data", (d) => { logs += String(d); });
+      child.stderr?.on("data", (d) => { logs += String(d); });
+      const base = `http://127.0.0.1:${port}`;
+      await waitForHttp(base + "/");
+
+      const home = await (await fetch(base + "/")).text();
+      expect(home).toContain('<div id="app"><div class="app">');
+      expect(home).toContain('<span id="count" class="count">0</span>');
+      expect(home).toContain("Loading facts...");
+      expect(home).toContain('src="/app.mjs"');
+
+      const user = await (await fetch(base + "/users/42?tab=posts")).text();
+      expect(user).toContain('id="user-id">42</strong>');
+      expect(user).toContain('id="user-tab">posts</strong>');
+
+      const dataRes = await fetch(base + "/ui_data.json");
+      expect(dataRes.status).toBe(200);
+      expect(await dataRes.text()).toContain("Hattele UI renders");
+
+      const appJs = await fetch(base + "/app.mjs");
+      expect(appJs.status).toBe(200);
+      expect(await appJs.text()).toContain("__htHydrate");
+      expect((await fetch(base + "/favicon.ico")).status).toBe(204);
+      expect(logs).toContain("hattele ssr server listening");
+    } finally {
+      if (srv) await stopProcess(srv);
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }, 300000);
+
   test("web build emits the reactive runtime into a single-file app", () => {
     const dir = mkdtempSync(join(tmpdir(), "hattele-fw-build-"));
     try {

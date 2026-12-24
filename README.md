@@ -33,7 +33,8 @@ bun run src/cli.ts check examples/*.ht --json
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html   # UI written in Hattele
 bun run src/cli.ts dev examples/ui_framework.ht                   # reactive UI: SSR + hydration + live reload
-bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # production SSR bundle
+bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # production SSR bundle (Bun server)
+bun run src/cli.ts build examples/ui_framework.ht --target web --ssr --aot -o dist  # SSR bundle with native server (no Bun)
 bun test
 bun run benchmarks/bench.ts
 ```
@@ -83,7 +84,8 @@ functions returning `View` (`el`, `text`, `fragment`, `when`, `on`, `each`,
 `navigate`, `route_path`); scoped CSS (`style`, `scoped`); async data
 (`query_fetch`, `query_json` with loading/ok/error and `.reload()`); SSR +
 hydration (`render_to_string`, `mount`, `hydrate`); and a live-reload dev server
-(`hattele dev app.ht`). The framework runs on every backend: web/JS has live DOM
+(`hattele dev app.ht`), and `build --target web --ssr --aot` serves SSR from a
+native binary with no Bun at runtime. The framework runs on every backend: web/JS has live DOM
 reactivity; VM, JS-native, Rust AOT and WASM run a headless SSR runtime and
 return HTML from `render_to_string`/`mount`/`hydrate` (browser DOM builtins need
 the web target). Low-level HTML rendering builtins (`ui_el`, `ui_text`,
