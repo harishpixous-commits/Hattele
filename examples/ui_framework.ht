@@ -7,6 +7,10 @@
 //
 // The async-data card fetches /ui_data.json, which sits next to this file; both
 // `hattele dev` and the generated SSR server serve sibling static files.
+//
+// The same file also runs headless on the VM, JS-native and Rust AOT backends
+// (`hattele run examples/ui_framework.ht`, `run --native`, `build --aot`):
+// views render to HTML strings and browser DOM builtins are skipped.
 
 struct Task {
     id: i64,

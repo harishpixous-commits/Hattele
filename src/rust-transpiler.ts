@@ -11,7 +11,7 @@
 // for wasm32-wasip1 (socket/process calls limited by the WASI host).
 
 const RUST_PRELUDE = String.raw`
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -1194,7 +1194,517 @@ fn __ui_classes(names: &V) -> V {
     }
     V::Str(parts.join(" "))
 }
-fn __web_only(name: &str) -> ! { __trap(&format!("{}() requires the web/browser target (build with --target web)", name), 0) }
+fn __web_only(name: &str) -> ! { __trap(&format!("{}() requires a web/browser target (build with --target web or run hattele dev; use render_to_string for server-side HTML)", name), 0) }
+// ---- Hattele reactive UI framework runtime (server/headless rendering in AOT) ----
+thread_local! {
+    static __HT_PATH: RefCell<Option<String>> = RefCell::new(None);
+    static __HT_MODE: RefCell<String> = RefCell::new("auto".to_string());
+    static __HT_RENDER_DEPTH: Cell<i64> = Cell::new(0);
+}
+fn __ht_field_get(v: &V, field: &str) -> Option<V> {
+    if let V::Obj(o) = v {
+        let o = o.borrow();
+        for (k, val) in o.fields.iter() { if k == field { return Some(val.clone()); } }
+    }
+    None
+}
+fn __ht_view(html: String) -> V { __objv("__View", vec![("h".to_string(), V::Str(html))]) }
+fn __ht_view_html(v: &V) -> Option<String> {
+    if let V::Obj(o) = v {
+        let o = o.borrow();
+        if o.name == "__View" {
+            for (k, val) in o.fields.iter() { if k == "h" { return Some(__as_str(val)); } }
+        }
+    }
+    None
+}
+fn __ht_html(v: &V) -> String {
+    if let Some(h) = __ht_view_html(v) { return h; }
+    match v {
+        V::Null => String::new(),
+        V::Bool(_) => String::new(),
+        V::Str(s) => __ui_escape(s),
+        V::Arr(a) => {
+            let mut out = String::new();
+            for x in a.borrow().iter() { out.push_str(&__ht_html(x)); }
+            out
+        }
+        _ => __ui_escape(&__disp(v)),
+    }
+}
+fn __ht_sig(init: V) -> V {
+    __objv("__Signal", vec![("v".to_string(), V::Cell(Rc::new(RefCell::new(init))))])
+}
+fn __ht_sig_cell(v: &V) -> Option<Rc<RefCell<V>>> {
+    if let V::Obj(o) = v {
+        let o = o.borrow();
+        if o.name == "__Signal" {
+            for (k, val) in o.fields.iter() { if k == "v" { if let V::Cell(c) = val { return Some(c.clone()); } } }
+        }
+    }
+    None
+}
+fn __ht_sig_get(v: &V) -> V {
+    match __ht_sig_cell(v) { Some(c) => c.borrow().clone(), None => V::Null }
+}
+fn __ht_sig_set(v: &V, nv: V) {
+    if let Some(c) = __ht_sig_cell(v) { *c.borrow_mut() = nv; }
+}
+fn __ht_computed(fnval: &V) -> V {
+    if !matches!(fnval, V::Closure(_)) { __trap("computed() expects a closure", 0); }
+    __objv("__Computed", vec![("fn".to_string(), fnval.clone())])
+}
+fn __ht_computed_fn(v: &V) -> Option<V> {
+    if let V::Obj(o) = v {
+        let o = o.borrow();
+        if o.name == "__Computed" {
+            for (k, val) in o.fields.iter() { if k == "fn" { return Some(val.clone()); } }
+        }
+    }
+    None
+}
+fn __ht_effect(_fnval: &V) -> V { __objv("__Effect", vec![]) }
+fn __ht_use_effect(_fnval: &V) -> V { V::Null }
+fn __ht_batch(fnval: &V) -> V { __call_value(fnval, vec![]) }
+fn __ht_untracked(fnval: &V) -> V { __call_value(fnval, vec![]) }
+fn __ht_attr_map(attrs: &V) -> V {
+    let out = __map_new();
+    if let V::Map(entries) = attrs {
+        for (k, v) in entries.borrow().iter() {
+            let key = __as_str(k);
+            let mut ok = !key.is_empty();
+            if ok {
+                let first = key.chars().next().unwrap();
+                ok = first.is_ascii_alphabetic() || first == '_' || first == ':';
+                if ok {
+                    for c in key.chars() {
+                        if !(c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.' || c == '-') { ok = false; break; }
+                    }
+                }
+            }
+            if !ok { __trap(&format!("el: invalid attribute name {:?}", key), 0); }
+            match v { V::Null => continue, V::Bool(false) => continue, _ => {} }
+            let val = if matches!(v, V::Bool(true)) { String::new() } else { __as_str(v) };
+            __map_insert(&out, V::Str(key), V::Str(val));
+        }
+    }
+    out
+}
+fn __ht_attr_string(m: &V) -> String {
+    let mut out = String::new();
+    if let V::Map(entries) = m {
+        for (k, v) in entries.borrow().iter() {
+            out.push(' ');
+            out.push_str(&__as_str(k));
+            out.push_str("=\"");
+            out.push_str(&__ui_escape(&__as_str(v)));
+            out.push('"');
+        }
+    }
+    out
+}
+fn __ht_el(tag: &str, attrs: &V, children: &V) -> V {
+    if !__ui_valid_tag(tag) { __trap(&format!("el: invalid tag name {:?}", tag), 0); }
+    let m = __ht_attr_map(attrs);
+    let mut out = format!("<{}{}>", tag, __ht_attr_string(&m));
+    let lower = tag.to_ascii_lowercase();
+    let voids = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+    if voids.contains(&lower.as_str()) { return __ht_view(out); }
+    out.push_str(&__ht_html(children));
+    out.push_str("</");
+    out.push_str(tag);
+    out.push('>');
+    __ht_view(out)
+}
+fn __ht_text(s: &V) -> V { __ht_view(__ui_escape(&__as_str(s))) }
+fn __ht_fragment(children: &V) -> V { __ht_view(__ht_html(children)) }
+fn __ht_when(cond: &V, yes: &V) -> V {
+    if __truthy(cond) { __ht_view(__ht_html(&__call_value(yes, vec![]))) } else { __ht_view(String::new()) }
+}
+fn __ht_on(view: &V, _ev: &V, _handler: &V) -> V { view.clone() }
+fn __ht_each(items: &V, f: &V) -> V {
+    let mut out = String::new();
+    if let V::Arr(a) = items {
+        let list = a.borrow().clone();
+        for (i, x) in list.iter().enumerate() {
+            let child = __call_value(f, vec![x.clone(), V::Int(i as i64)]);
+            out.push_str(&__ht_html(&child));
+        }
+    }
+    __ht_view(out)
+}
+fn __ht_each_keyed(items: &V, keyf: &V, f: &V) -> V {
+    let mut out = String::new();
+    if let V::Arr(a) = items {
+        let list = a.borrow().clone();
+        for (i, x) in list.iter().enumerate() {
+            let _k = __call_value(keyf, vec![x.clone(), V::Int(i as i64)]);
+            let child = __call_value(f, vec![x.clone(), V::Int(i as i64)]);
+            out.push_str(&__ht_html(&child));
+        }
+    }
+    __ht_view(out)
+}
+fn __ht_field(sig: &V, attrs: &V) -> V {
+    let m = __ht_attr_map(attrs);
+    if __map_get(&m, &V::Str("type".to_string())).is_none() {
+        __map_insert(&m, V::Str("type".to_string()), V::Str("text".to_string()));
+    }
+    let val = __as_str(&__ht_sig_get(sig));
+    __ht_view(format!("<input{} value=\"{}\">", __ht_attr_string(&m), __ui_escape(&val)))
+}
+fn __ht_number_field(sig: &V, attrs: &V) -> V {
+    let m = __ht_attr_map(attrs);
+    if __map_get(&m, &V::Str("type".to_string())).is_none() {
+        __map_insert(&m, V::Str("type".to_string()), V::Str("number".to_string()));
+    }
+    let val = __disp(&__ht_sig_get(sig));
+    __ht_view(format!("<input{} value=\"{}\">", __ht_attr_string(&m), __ui_escape(&val)))
+}
+fn __ht_checkbox(sig: &V, attrs: &V) -> V {
+    let m = __ht_attr_map(attrs);
+    __map_insert(&m, V::Str("type".to_string()), V::Str("checkbox".to_string()));
+    let on = __truthy(&__ht_sig_get(sig));
+    let mut s = __ht_attr_string(&m);
+    if on { s.push_str(" checked=\"\""); }
+    __ht_view(format!("<input{}>", s))
+}
+fn __ht_select_field(sig: &V, options: &V, attrs: &V) -> V {
+    let cur = __as_str(&__ht_sig_get(sig));
+    let mut opts = String::new();
+    if let V::Arr(a) = options {
+        for opt in a.borrow().iter() {
+            let os = __as_str(opt);
+            let mut om = __map_new();
+            __map_insert(&om, V::Str("value".to_string()), V::Str(os.clone()));
+            if os == cur { __map_insert(&om, V::Str("selected".to_string()), V::Str(String::new())); }
+            opts.push_str(&format!("<option{}>{}</option>", __ht_attr_string(&om), __ui_escape(&os)));
+        }
+    }
+    let m = __ht_attr_map(attrs);
+    __ht_view(format!("<select{}>{}</select>", __ht_attr_string(&m), opts))
+}
+fn __ht_ev_value(_e: &V) -> V { V::Str(String::new()) }
+fn __ht_ev_checked(_e: &V) -> V { V::Bool(false) }
+fn __ht_ev_key(_e: &V) -> V { V::Str(String::new()) }
+fn __ht_ev_target(_e: &V) -> V { V::Str(String::new()) }
+fn __ht_ev_prevent(_e: &V) -> V { V::Null }
+fn __ht_hash(s: &str) -> String {
+    let mut h: u32 = 5381;
+    for b in s.bytes() { h = h.wrapping_mul(33) ^ (b as u32); }
+    if h == 0 { return "0".to_string(); }
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf: Vec<u8> = vec![];
+    let mut n = h;
+    while n > 0 { buf.push(digits[(n % 36) as usize]); n /= 36; }
+    buf.reverse();
+    String::from_utf8(buf).unwrap()
+}
+fn __ht_scope_class(scope: &str) -> String {
+    let mut out = String::from("ht-");
+    for c in scope.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' { out.push(c); } else { out.push('-'); }
+    }
+    out
+}
+fn __ht_scope_sel(cls: &str, sel: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    for p0 in sel.split(',') {
+        let p = p0.trim();
+        if p.is_empty() { continue; }
+        if p == ":self" || p == ":host" { out.push(cls.to_string()); continue; }
+        if p.contains(":self") { out.push(p.replace(":self", cls)); continue; }
+        if p == "body" || p == "html" || p == "root" { out.push(p.to_string()); continue; }
+        out.push(format!("{} {}", cls, p));
+    }
+    out.join(", ")
+}
+fn __ht_scope_parse(cls: &str, chars: &[char], start: usize, end: usize) -> String {
+    let mut out = String::new();
+    let mut i = start;
+    while i < end {
+        while i < end && chars[i].is_whitespace() { out.push(chars[i]); i += 1; }
+        if i >= end { break; }
+        if chars[i] == '/' && i + 1 < end && chars[i + 1] == '*' {
+            let mut j = i + 2;
+            while j + 1 < end && !(chars[j] == '*' && chars[j + 1] == '/') { j += 1; }
+            if j + 1 >= end { break; }
+            i = j + 2;
+            continue;
+        }
+        if chars[i] == '@' {
+            let mut j = i;
+            while j < end && chars[j] != '{' && chars[j] != ';' { j += 1; }
+            if j >= end { out.extend(&chars[i..end]); break; }
+            if chars[j] == ';' { out.extend(&chars[i..=j]); i = j + 1; continue; }
+            let head: String = chars[i..=j].iter().collect();
+            let mut depth = 1i64;
+            let mut k = j + 1;
+            while k < end && depth > 0 {
+                if chars[k] == '{' { depth += 1; } else if chars[k] == '}' { depth -= 1; }
+                if depth > 0 { k += 1; }
+            }
+            let body_end = k.min(end);
+            let lower = head.to_ascii_lowercase();
+            let nested = lower.starts_with("@media") || lower.starts_with("@supports") || lower.starts_with("@layer") || lower.starts_with("@container") || lower.starts_with("@document");
+            out.push_str(&head);
+            if nested {
+                out.push_str(&__ht_scope_parse(cls, chars, j + 1, body_end));
+            } else {
+                out.extend(&chars[(j + 1).min(end)..body_end]);
+            }
+            if k < end { out.push('}'); }
+            i = if k >= end { end } else { k + 1 };
+            continue;
+        }
+        let mut b = i;
+        while b < end && chars[b] != '{' { b += 1; }
+        if b >= end { out.extend(&chars[i..end]); break; }
+        let sel: String = chars[i..b].iter().collect();
+        let mut depth = 1i32;
+        let mut q = b + 1;
+        while q < end && depth > 0 {
+            if chars[q] == '{' { depth += 1; } else if chars[q] == '}' { depth -= 1; }
+            if depth > 0 { q += 1; }
+        }
+        let body_end = q.min(end);
+        out.push_str(&__ht_scope_sel(cls, &sel));
+        out.push('{');
+        out.extend(&chars[(b + 1).min(end)..body_end]);
+        out.push('}');
+        i = if q >= end { end } else { q + 1 };
+    }
+    out
+}
+fn __ht_scope_css(scope: &str, css: &str) -> String {
+    let cls = format!(".{}", __ht_scope_class(scope));
+    let chars: Vec<char> = css.chars().collect();
+    __ht_scope_parse(&cls, &chars, 0, chars.len())
+}
+fn __ht_style(css: &str) -> V {
+    let mut safe = String::with_capacity(css.len());
+    let lower = css.to_ascii_lowercase();
+    let mut i = 0;
+    while i < css.len() {
+        if lower[i..].starts_with("</style") {
+            safe.push_str("<\\/style");
+            i += 8;
+        } else {
+            let ch = css[i..].chars().next().unwrap();
+            safe.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    __ht_view(format!("<style data-ht-style=\"{}\">{}</style>", __ht_hash(css), safe))
+}
+fn __ht_scoped(scope: &str, css: &str, children: &V) -> V {
+    let cls = __ht_scope_class(scope);
+    let style = __ht_style(&__ht_scope_css(scope, css));
+    let am = __map_new();
+    __map_insert(&am, V::Str("class".to_string()), V::Str(cls));
+    __map_insert(&am, V::Str("data-ht-scope".to_string()), V::Str(scope.to_string()));
+    let wrapper = __ht_el("div", &am, children);
+    __ht_view(format!("{}{}", __ht_html(&style), __ht_html(&wrapper)))
+}
+fn __ht_path() -> String {
+    let stored = __HT_PATH.with(|p| p.borrow().clone());
+    if let Some(s) = stored { return s; }
+    match std::env::var("HATTELE_PATH") { Ok(v) if !v.is_empty() => v, _ => "/".to_string() }
+}
+fn __ht_norm_path(to: &str) -> String { if to.starts_with('/') { to.to_string() } else { format!("/{}", to) } }
+fn __ht_navigate(to: &str) -> V { __HT_PATH.with(|p| *p.borrow_mut() = Some(__ht_norm_path(to))); V::Null }
+fn __ht_router_mode(mode: &str) -> V {
+    let m = if mode == "history" || mode == "hash" { mode } else { "auto" };
+    __HT_MODE.with(|p| *p.borrow_mut() = m.to_string());
+    V::Null
+}
+fn __ht_effective_mode() -> String {
+    let m = __HT_MODE.with(|p| p.borrow().clone());
+    if m == "history" || m == "hash" { m } else { "history".to_string() }
+}
+fn __ht_route(pattern: &str, render: &V) -> V {
+    if !matches!(render, V::Closure(_)) { __trap("route() expects a render closure", 0); }
+    __objv("__Route", vec![("pattern".to_string(), V::Str(pattern.to_string())), ("render".to_string(), render.clone())])
+}
+fn __ht_split_path(p: &str) -> Vec<String> {
+    if p.is_empty() || p == "/" { return vec![]; }
+    p.split('/').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()
+}
+fn __ht_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (hi, lo) { out.push((a * 16 + b) as u8); i += 3; continue; }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+fn __ht_match_route(pattern: &str, full: &str) -> Option<V> {
+    let (pathname0, qs) = match full.find('?') { Some(i) => (&full[..i], &full[i + 1..]), None => (full, "") };
+    let mut pathname = if pathname0.starts_with('/') { pathname0.to_string() } else { format!("/{}", pathname0) };
+    while pathname.len() > 1 && pathname.ends_with('/') { pathname.pop(); }
+    let params = __map_new();
+    if !qs.is_empty() {
+        for pair in qs.split('&') {
+            if pair.is_empty() { continue; }
+            let (k0, v0) = match pair.find('=') { Some(i) => (&pair[..i], &pair[i + 1..]), None => (pair, "") };
+            let k = __ht_decode(&k0.replace('+', " "));
+            let v = __ht_decode(&v0.replace('+', " "));
+            __map_insert(&params, V::Str(k), V::Str(v));
+        }
+    }
+    if pattern == "*" {
+        __map_insert(&params, V::Str("*".to_string()), V::Str(__ht_split_path(&pathname).join("/")));
+        return Some(params);
+    }
+    let mut wildcard = false;
+    let mut pat = pattern.to_string();
+    if pat.ends_with("/*") {
+        wildcard = true;
+        pat = pat[..pat.len() - 2].to_string();
+        if pat.is_empty() { pat = "/".to_string(); }
+    }
+    let pat_segs = __ht_split_path(&pat);
+    let path_segs = __ht_split_path(&pathname);
+    if wildcard { if path_segs.len() < pat_segs.len() { return None; } }
+    else if pat_segs.len() != path_segs.len() { return None; }
+    for i in 0..pat_segs.len() {
+        let seg = &pat_segs[i];
+        if let Some(name) = seg.strip_prefix(':') {
+            __map_insert(&params, V::Str(name.to_string()), V::Str(__ht_decode(&path_segs[i])));
+        } else if seg != "*" && seg != &path_segs[i] { return None; }
+    }
+    if wildcard {
+        let rest: Vec<String> = path_segs[pat_segs.len()..].iter().map(|s| __ht_decode(s)).collect();
+        __map_insert(&params, V::Str("*".to_string()), V::Str(rest.join("/")));
+    }
+    Some(params)
+}
+fn __ht_router(routes: &V) -> V {
+    let path = __ht_path();
+    let list: Vec<V> = match routes { V::Arr(a) => a.borrow().clone(), _ => vec![] };
+    for pass in 0..2 {
+        for r in list.iter() {
+            let pat = match __ht_field_get(r, "pattern") { Some(p) => __as_str(&p), None => continue };
+            let is_wild = pat == "*" || pat.ends_with("/*");
+            if pass == 0 && is_wild { continue; }
+            if pass == 1 && !is_wild { continue; }
+            if let Some(params) = __ht_match_route(&pat, &path) {
+                if let Some(render) = __ht_field_get(r, "render") {
+                    return __call_value(&render, vec![params]);
+                }
+            }
+        }
+    }
+    let am = __map_new();
+    __map_insert(&am, V::Str("class".to_string()), V::Str("ht-not-found".to_string()));
+    __ht_el("div", &am, &__arrv(vec![__ht_text(&V::Str(format!("404: {}", path)))]))
+}
+fn __ht_link(to: &str, attrs: &V, children: &V) -> V {
+    let t = __ht_norm_path(to);
+    let m = __ht_attr_map(attrs);
+    let href = if __ht_effective_mode() == "history" { t } else { format!("#{}", t) };
+    __map_insert(&m, V::Str("href".to_string()), V::Str(href));
+    __ht_el("a", &m, children)
+}
+fn __ht_query_cell(q: &V, name: &str) -> Option<Rc<RefCell<V>>> {
+    if let Some(V::Cell(c)) = __ht_field_get(q, name) { Some(c) } else { None }
+}
+fn __ht_query_set(q: &V, name: &str, v: V) {
+    if let Some(c) = __ht_query_cell(q, name) { *c.borrow_mut() = v; }
+}
+fn __ht_curl(url: &str, method: &str, body: &str) -> V {
+    if __denied("NET") { return __result_err("capability denied: network access blocked"); }
+    let up = method.to_uppercase();
+    let out_res = if up == "GET" || up == "HEAD" {
+        std::process::Command::new("curl").args(["-sS", "-f", "-m", "15", url]).output()
+    } else {
+        std::process::Command::new("curl").args(["-sS", "-f", "-m", "15", "-X", &up, "-H", "content-type: text/plain; charset=utf-8", "--data-binary", body, url]).output()
+    };
+    match out_res {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            if out.status.success() { __result_ok(V::Str(stdout)) }
+            else if !stdout.is_empty() { __result_err(&stdout) }
+            else { __result_err(&String::from_utf8_lossy(&out.stderr)) }
+        }
+        Err(e) => __result_err(&e.to_string()),
+    }
+}
+fn __ht_query_do_fetch(q: &V, method: &str, url: &str, is_json: bool, body: &str) {
+    let mut target = url.to_string();
+    if !(target.starts_with("http://") || target.starts_with("https://")) {
+        match std::env::var("HATTELE_BASE_URL") {
+            Ok(base) if !base.is_empty() => {
+                let b = base.trim_end_matches('/').to_string();
+                target = if target.starts_with('/') { format!("{}{}", b, target) } else { format!("{}/{}", b, target) };
+            }
+            _ => {
+                __ht_query_set(q, "error", V::Str("query: relative URL needs an absolute URL or HATTELE_BASE_URL outside the browser".to_string()));
+                __ht_query_set(q, "state", V::Str("error".to_string()));
+                return;
+            }
+        }
+    }
+    let res = __ht_curl(&target, method, body);
+    let vn = __variant_name(&res);
+    if vn == "Ok" {
+        let text = __as_str(&__variant_arg0(&res));
+        if is_json {
+            let parsed = __json_parse(&text);
+            if __variant_name(&parsed) == "Ok" {
+                __ht_query_set(q, "data", __variant_arg0(&parsed));
+                __ht_query_set(q, "error", V::Str(String::new()));
+                __ht_query_set(q, "state", V::Str("ok".to_string()));
+            } else {
+                let msg = __variant_arg0(&parsed);
+                __ht_query_set(q, "error", V::Str(format!("invalid JSON: {}", __as_str(&msg))));
+                __ht_query_set(q, "state", V::Str("error".to_string()));
+            }
+            return;
+        }
+        __ht_query_set(q, "data", V::Str(text));
+        __ht_query_set(q, "error", V::Str(String::new()));
+        __ht_query_set(q, "state", V::Str("ok".to_string()));
+    } else {
+        let msg = __variant_arg0(&res);
+        __ht_query_set(q, "error", msg);
+        __ht_query_set(q, "state", V::Str("error".to_string()));
+    }
+}
+fn __ht_query_obj(method: &str, url: &str, is_json: bool, body: &str) -> V {
+    let st = V::Cell(Rc::new(RefCell::new(V::Str("loading".to_string()))));
+    let data = V::Cell(Rc::new(RefCell::new(if is_json { __variant("Null", vec![]) } else { V::Str(String::new()) })));
+    let err = V::Cell(Rc::new(RefCell::new(V::Str(String::new()))));
+    let q = __objv("__Query", vec![
+        ("state".to_string(), st),
+        ("data".to_string(), data),
+        ("error".to_string(), err),
+        ("method".to_string(), V::Str(method.to_string())),
+        ("url".to_string(), V::Str(url.to_string())),
+        ("body".to_string(), V::Str(body.to_string())),
+        ("is_json".to_string(), V::Bool(is_json)),
+    ]);
+    let depth = __HT_RENDER_DEPTH.with(|d| d.get());
+    if depth == 0 { __ht_query_do_fetch(&q, method, url, is_json, body); }
+    q
+}
+fn __ht_query_fetch(method: &str, url: &str, body: &str) -> V { __ht_query_obj(method, url, false, body) }
+fn __ht_query_json(url: &str) -> V { __ht_query_obj("GET", url, true, "") }
+fn __ht_render_to_string(fnval: &V) -> V {
+    if !matches!(fnval, V::Closure(_)) { __trap("render_to_string expects a closure/fn", 0); }
+    __HT_RENDER_DEPTH.with(|d| d.set(d.get() + 1));
+    let view = __call_value(fnval, vec![]);
+    __HT_RENDER_DEPTH.with(|d| d.set(d.get() - 1));
+    V::Str(__ht_html(&view))
+}
+fn __ht_mount_or_hydrate(fnval: &V) -> V { __ht_render_to_string(fnval) }
 fn __multipart_parse(body: &str, boundary: &str) -> V {
     let delim = format!("--{}", boundary);
     let text = body.to_string();
@@ -3234,6 +3744,49 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
     if matches!(recv, V::Map(_)) { return __map_method(recv, name, args, line); }
     if __type_name(recv) == "HashSet" { return __set_method(recv, name, args, line); }
     let arg = |i: usize| args.get(i).cloned().unwrap_or(V::Null);
+    let tn = __type_name(recv);
+    if tn == "__Signal" {
+        match name {
+            "get" | "peek" => return __ht_sig_get(recv),
+            "set" => { __ht_sig_set(recv, arg(0)); return V::Null; }
+            "update" => {
+                let cur = __ht_sig_get(recv);
+                let f = arg(0);
+                let nv = __call_value(&f, vec![cur]);
+                __ht_sig_set(recv, nv);
+                return V::Null;
+            }
+            _ => {}
+        }
+    }
+    if tn == "__Computed" {
+        match name {
+            "get" | "peek" => {
+                if let Some(f) = __ht_computed_fn(recv) { return __call_value(&f, vec![]); }
+                return V::Null;
+            }
+            "set" | "update" => __trap("computed signal is read-only; use .get()", line),
+            _ => {}
+        }
+    }
+    if tn == "__Query" {
+        match name {
+            "state" | "data" | "error" => {
+                return match __ht_query_cell(recv, name) { Some(c) => c.borrow().clone(), None => V::Null };
+            }
+            "reload" => {
+                let method = __ht_field_get(recv, "method").map(|v| __as_str(&v)).unwrap_or_else(|| "GET".to_string());
+                let url = __ht_field_get(recv, "url").map(|v| __as_str(&v)).unwrap_or_default();
+                let body = __ht_field_get(recv, "body").map(|v| __as_str(&v)).unwrap_or_default();
+                let is_json = __ht_field_get(recv, "is_json").map(|v| __truthy(&v)).unwrap_or(false);
+                __ht_query_set(recv, "state", V::Str("loading".to_string()));
+                __ht_query_do_fetch(recv, &method, &url, is_json, &body);
+                return V::Null;
+            }
+            _ => {}
+        }
+    }
+    if tn == "__Effect" && name == "stop" { return V::Null; }
     if name == "map" {
         let vn = __variant_name(recv);
         if vn == "Some" || vn == "Ok" { return __variant(&vn, vec![__call_value(&arg(0), vec![__variant_arg0(recv)])]); }
@@ -4778,14 +5331,41 @@ class RustTranspiler {
       case "dom_on": return `__web_only("dom_on")`;
       case "dom_remove": return `__web_only("dom_remove")`;
       case "dom_append": return `__web_only("dom_append")`;
-      case "web_fetch": return `__web_only("web_fetch")`;
-      case "signal": case "state": case "computed": case "effect": case "use_effect": case "batch": case "untracked":
-      case "el": case "text": case "fragment": case "when": case "on": case "each": case "each_keyed":
-      case "field": case "number_field": case "checkbox": case "select_field":
-      case "ev_value": case "ev_checked": case "ev_key": case "ev_target": case "ev_prevent":
-      case "style": case "scoped": case "route": case "router": case "link": case "navigate": case "route_path": case "router_mode":
-      case "query_fetch": case "query_json": case "mount": case "hydrate": case "render_to_string":
-        return `__web_only(${rustStr(name)})`;
+      case "web_fetch":         return `__web_only("web_fetch")`;
+      case "signal": case "state": return `__ht_sig(${a[0] ?? "V::Null"})`;
+      case "computed": return `__ht_computed(&${a[0] ?? "V::Null"})`;
+      case "effect": return `__ht_effect(&${a[0] ?? "V::Null"})`;
+      case "use_effect": return `__ht_use_effect(&${a[0] ?? "V::Null"})`;
+      case "batch": return `__ht_batch(&${a[0] ?? "V::Null"})`;
+      case "untracked": return `__ht_untracked(&${a[0] ?? "V::Null"})`;
+      case "el": return `__ht_el(&__as_str(&${a[0] ?? "V::Str(String::new())"}), &${a[1] ?? "V::Null"}, &${a[2] ?? "V::Null"})`;
+      case "text": return `__ht_text(&${a[0] ?? "V::Null"})`;
+      case "fragment": return `__ht_fragment(&${a[0] ?? "V::Null"})`;
+      case "when": return `__ht_when(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"})`;
+      case "on": return `__ht_on(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"}, &${a[2] ?? "V::Null"})`;
+      case "each": return `__ht_each(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"})`;
+      case "each_keyed": return `__ht_each_keyed(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"}, &${a[2] ?? "V::Null"})`;
+      case "field": return `__ht_field(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"})`;
+      case "number_field": return `__ht_number_field(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"})`;
+      case "checkbox": return `__ht_checkbox(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"})`;
+      case "select_field": return `__ht_select_field(&${a[0] ?? "V::Null"}, &${a[1] ?? "V::Null"}, &${a[2] ?? "V::Null"})`;
+      case "ev_value": return `__ht_ev_value(&${a[0] ?? "V::Null"})`;
+      case "ev_checked": return `__ht_ev_checked(&${a[0] ?? "V::Null"})`;
+      case "ev_key": return `__ht_ev_key(&${a[0] ?? "V::Null"})`;
+      case "ev_target": return `__ht_ev_target(&${a[0] ?? "V::Null"})`;
+      case "ev_prevent": return `__ht_ev_prevent(&${a[0] ?? "V::Null"})`;
+      case "style": return `__ht_style(&__as_str(&${a[0] ?? "V::Str(String::new())"}))`;
+      case "scoped": return `__ht_scoped(&__as_str(&${a[0] ?? "V::Str(String::new())"}), &__as_str(&${a[1] ?? "V::Str(String::new())"}), &${a[2] ?? "V::Null"})`;
+      case "route": return `__ht_route(&__as_str(&${a[0] ?? "V::Str(String::new())"}), &${a[1] ?? "V::Null"})`;
+      case "router": return `__ht_router(&${a[0] ?? "V::Null"})`;
+      case "link": return `__ht_link(&__as_str(&${a[0] ?? "V::Str(String::new())"}), &${a[1] ?? "V::Null"}, &${a[2] ?? "V::Null"})`;
+      case "navigate": return `__ht_navigate(&__as_str(&${a[0] ?? "V::Str(String::new())"}))`;
+      case "route_path": return `V::Str(__ht_path())`;
+      case "router_mode": return `__ht_router_mode(&__as_str(&${a[0] ?? "V::Str(String::new())"}))`;
+      case "query_fetch": return `__ht_query_fetch(&__as_str(&${a[0] ?? "V::Str(String::new())"}), &__as_str(&${a[1] ?? "V::Str(String::new())"}), &__as_str(&${a[2] ?? "V::Str(String::new())"}))`;
+      case "query_json": return `__ht_query_json(&__as_str(&${a[0] ?? "V::Str(String::new())"}))`;
+      case "mount": case "hydrate": return `__ht_mount_or_hydrate(&${a[1] ?? "V::Null"})`;
+      case "render_to_string": return `__ht_render_to_string(&${a[0] ?? "V::Null"})`;
       case "my_close": return `__net_close_v(&(${a[0] ?? "V::Null"}))`;
       case "multipart_parse": return `__multipart_parse(&${s(0)}, &${s(1)})`;
       case "db_open": case "db_exec": case "db_run": case "db_query": case "db_query_p": case "db_close":

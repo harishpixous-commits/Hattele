@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -24,6 +25,68 @@ function browserPath(): string | undefined {
   ].filter(Boolean);
   return candidates.find((p) => existsSync(p));
 }
+
+function findRustc(): string | null {
+  const exe = process.platform === "win32" ? "rustc.exe" : "rustc";
+  const candidates = [join(homedir(), ".cargo", "bin", exe)];
+  try {
+    const tcDir = join(homedir(), ".rustup", "toolchains");
+    for (const tc of readdirSync(tcDir)) candidates.push(join(tcDir, tc, "bin", exe));
+  } catch { /* no rustup */ }
+  return candidates.find((c) => existsSync(c)) ?? null;
+}
+
+const FRAMEWORK_SSR_APP = `
+fn id_attrs(id: str) -> Map<str, str> {
+    let mut m: Map<str, str> = Map::new();
+    m.insert("id", id);
+    m
+}
+fn cls(c: str) -> Map<str, str> {
+    let mut m: Map<str, str> = Map::new();
+    m.insert("class", c);
+    m
+}
+fn app() -> View {
+    let count = state(0);
+    let doubled = computed(|| count.get() * 2);
+    let name = state("a");
+    let ok = state(true);
+    let qty = state(2);
+    let tasks = state(vec![1, 2]);
+    let facts = query_json("/ui_data.json");
+    let v = el("main", cls("app"), vec![
+        el("span", id_attrs("count"), vec![text(str(count.get()))]),
+        el("span", id_attrs("doubled"), vec![text(str(doubled.get()))]),
+        when(ok.get(), || el("p", Map::new(), vec![text("yes")])),
+        el("ul", Map::new(), vec![each(tasks.get(), |t| el("li", Map::new(), vec![text(str(t))]))]),
+        el("div", Map::new(), vec![each_keyed(tasks.get(), |t| str(t), |t| el("b", Map::new(), vec![text(str(t))]))]),
+        field(name, id_attrs("nm")),
+        number_field(qty, Map::new()),
+        checkbox(ok, id_attrs("ok")),
+        select_field(name, vec!["a", "b"], Map::new()),
+        scoped("profile", ":self { color: red; } h2 { color: rgb(190, 24, 93); }", vec![el("h2", Map::new(), vec![text("Hi")])]),
+        style("body { margin: 0; }"),
+        link("/about", Map::new(), vec![text("About")]),
+        el("i", id_attrs("facts"), vec![text(facts.state())]),
+        router(vec![
+            route("/", |p| text("home")),
+            route("/users/:id", |p| text("user " + p.get("id").unwrap_or("?"))),
+            route("*", |p| text("404")),
+        ]),
+    ]);
+    count.update(|n| n + 1);
+    println!("count_after={} doubled={}", count.get(), doubled.get());
+    v
+}
+fn main() {
+    navigate("/users/7?tab=settings");
+    println!("path={}", route_path());
+    println!("{}", render_to_string(|| app()));
+    println!("---");
+    println!("{}", hydrate("#app", || el("p", Map::new(), vec![text("hi")])));
+}
+`;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -205,12 +268,79 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
     expect(good.diagnostics.filter((d) => d.level === "error"), JSON.stringify(good.diagnostics)).toHaveLength(0);
   });
 
-  test("non-browser backends trap framework builtins with guidance", () => {
-    expect(() => runSource(`fn main() { let s = signal(0); }`)).toThrow(/web runtime/);
-    expect(() => runSource(`fn main() { let s = state("x"); }`)).toThrow(/web runtime/);
-    expect(() => runSource(`fn main() { let q = query_json("/x"); }`)).toThrow(/web runtime/);
-    expect(() => runSource(`fn main() { println!("{}", hydrate("#app", || text("x"))); }`)).toThrow(/web runtime/);
+  test("VM renders the framework headlessly: views, forms, scoped CSS, routing, queries", () => {
+    const r = runSource(FRAMEWORK_SSR_APP);
+    expect(r.exitCode).toBe(0);
+    const lines = r.stdout.trimEnd().split("\n");
+    expect(lines[0]).toBe("path=/users/7?tab=settings");
+    expect(lines[1]).toBe("count_after=1 doubled=2");
+    const html = lines[2]!;
+    expect(html).toContain('<span id="count">0</span>');
+    expect(html).toContain('<span id="doubled">0</span>');
+    expect(html).toContain("<p>yes</p>");
+    expect(html).toContain("<ul><li>1</li><li>2</li></ul>");
+    expect(html).toContain("<div><b>1</b><b>2</b></div>");
+    expect(html).toContain('<input id="nm" type="text" value="a">');
+    expect(html).toContain('<input type="number" value="2">');
+    expect(html).toContain('<input id="ok" type="checkbox" checked="">');
+    expect(html).toContain('<select><option value="a" selected="">a</option><option value="b">b</option></select>');
+    expect(html).toContain('<style data-ht-style="15255ke">.ht-profile{ color: red; } .ht-profile h2{ color: rgb(190, 24, 93); }</style>');
+    expect(html).toContain('<div class="ht-profile" data-ht-scope="profile"><h2>Hi</h2></div>');
+    expect(html).toContain('<a href="/about">About</a>');
+    expect(html).toContain('<i id="facts">loading</i>');
+    expect(html).toContain("user 7</main>");
+    expect(lines[3]).toBe("---");
+    expect(lines[4]).toBe("<p>hi</p>");
   });
+
+  test("VM signals, computed, effects, batch, untracked, stop and mount/hydrate work", () => {
+    const r = runSource(`
+      fn main() {
+        let s = state(1);
+        let log = state(0);
+        let d = computed(|| s.get() * 10);
+        let e = effect(|| { log.set(d.get()); });
+        println!("{}", log.get());
+        s.set(2);
+        println!("{} {}", d.get(), log.get());
+        e.stop();
+        s.set(3);
+        println!("{}", log.get());
+        batch(|| { s.set(4); println!("b {}", log.get()); });
+        println!("a {}", log.get());
+        println!("u {}", untracked(|| d.get()));
+        println!("{}", render_to_string(|| el("p", Map::new(), vec![text("hi")])));
+      }
+    `);
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout).toBe("10\n20 20\n20\nb 20\na 20\nu 40\n<p>hi</p>\n");
+  });
+
+  test("VM and JS-native runs of the UI example complete without traps", () => {
+    const vm = spawnSync(process.execPath, ["run", CLI, "run", EXAMPLE], { encoding: "utf8", cwd: ROOT });
+    expect(vm.status, vm.stderr + vm.stdout).toBe(0);
+    const native = spawnSync(process.execPath, ["run", CLI, "run", "--native", EXAMPLE], { encoding: "utf8", cwd: ROOT });
+    expect(native.status, native.stderr + native.stdout).toBe(0);
+  });
+
+  test("Rust AOT renders the same framework HTML as the VM", () => {
+    if (!findRustc()) return;
+    const dir = mkdtempSync(join(tmpdir(), "hattele-fw-aot-"));
+    try {
+      const src = join(dir, "app.ht");
+      writeFileSync(src, FRAMEWORK_SSR_APP);
+      const vm = spawnSync(process.execPath, ["run", CLI, "run", src], { encoding: "utf8", cwd: dir });
+      expect(vm.status, vm.stderr + vm.stdout).toBe(0);
+      const exe = join(dir, process.platform === "win32" ? "app.exe" : "app");
+      const b = spawnSync(process.execPath, ["run", CLI, "build", src, "--aot", "-o", exe], { encoding: "utf8", cwd: dir });
+      expect(b.status, b.stderr + b.stdout).toBe(0);
+      const run = spawnSync(exe, [], { encoding: "utf8", cwd: dir });
+      expect(run.status, run.stderr + run.stdout).toBe(0);
+      expect(run.stdout).toBe(vm.stdout);
+      expect(run.stdout).toContain('<div class="ht-profile" data-ht-scope="profile"><h2>Hi</h2></div>');
+      expect(run.stdout).toContain("user 7</main>");
+    } finally { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
+  }, 300000);
 
   test("web build emits the reactive runtime into a single-file app", () => {
     const dir = mkdtempSync(join(tmpdir(), "hattele-fw-build-"));

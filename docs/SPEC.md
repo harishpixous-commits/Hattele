@@ -138,8 +138,13 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   `hattele build app.ht --target web -o app.html` (self-contained file) or
   `-o dist` (`dist/index.html` + `dist/app.mjs`), or serve it through
   `static_response("dist", req.path)`.
-- Reactive UI framework in Hattele (web/JS backend runtime; VM/AOT trap with
-  guidance; Bun required for `dev` and `--ssr`): signals `signal(init)` /
+- Reactive UI framework in Hattele (runs on every backend: web/JS has live DOM
+  reactivity; VM, JS-native, Rust AOT and WASM use a headless SSR runtime where
+  `render_to_string`/`mount`/`hydrate` return HTML, `use_effect` is skipped,
+  `navigate` sets the route path (`HATTELE_PATH` overrides `route_path()`), and
+  `query_fetch`/`query_json` fetch synchronously with `curl` outside rendering
+  (absolute URL or relative with `HATTELE_BASE_URL`); browser DOM builtins still
+  trap; Bun required for `dev` and `--ssr`): signals `signal(init)` /
   `state(init) -> Signal<T>` (`.get/.peek/.set/.update`), `computed(|| ...) -> Signal<T>`,
   `effect(|| ...) -> Effect` (`.stop`), `use_effect(|| ...)`, `batch(|| ...)`,
   `untracked(|| ...)`; views/components (plain functions returning View)
@@ -157,8 +162,9 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   `query_fetch(method, url, body) -> Query<str>`,
   `query_json(url) -> Query<Json>` (`.state()` = `"loading"|"ok"|"error"`,
   `.data()`, `.error()`, `.reload()`); SSR `render_to_string(|| app)`,
-  `mount(selector, || app)`, `hydrate(selector, || app)` (hydrates SSR markup
-  and captures `globalThis.__hatteleSsrMarkup` when no DOM exists).
+  `mount(selector, || app)`, `hydrate(selector, || app)` (hydrate SSR markup in a
+  browser; on non-browser backends both return the rendered HTML; `hydrate`
+  captures `globalThis.__hatteleSsrMarkup` when no DOM exists).
   `hattele build app.ht --target web --ssr -o dist` emits `app.mjs`,
   `index.html`, `server.mjs` (serve with `bun dist/server.mjs --port 3000`);
   `hattele dev app.ht [--port 3000] [--host 127.0.0.1] [--no-ssr]` runs SSR +

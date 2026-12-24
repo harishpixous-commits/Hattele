@@ -83,7 +83,10 @@ functions returning `View` (`el`, `text`, `fragment`, `when`, `on`, `each`,
 `navigate`, `route_path`); scoped CSS (`style`, `scoped`); async data
 (`query_fetch`, `query_json` with loading/ok/error and `.reload()`); SSR +
 hydration (`render_to_string`, `mount`, `hydrate`); and a live-reload dev server
-(`hattele dev app.ht`). Low-level HTML rendering builtins (`ui_el`, `ui_text`,
+(`hattele dev app.ht`). The framework runs on every backend: web/JS has live DOM
+reactivity; VM, JS-native, Rust AOT and WASM run a headless SSR runtime and
+return HTML from `render_to_string`/`mount`/`hydrate` (browser DOM builtins need
+the web target). Low-level HTML rendering builtins (`ui_el`, `ui_text`,
 `ui_attr`, `ui_fragment`, `ui_classes`, `ui_doc`) and DOM builtins (`dom_mount`,
 `dom_set`, `dom_text`, `dom_value`, `dom_attr`, `dom_on`, `dom_remove`,
 `dom_append`, `web_fetch`) remain available too. Build with

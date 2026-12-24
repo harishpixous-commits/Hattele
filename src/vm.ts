@@ -9,6 +9,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, pbkdf2Sync, r
 import { gzipSync, gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { execFileSync, execSync } from "node:child_process";
+import { HtRuntime } from "./ht-runtime.ts";
 
 export class VmTrap extends Error {
   line?: number;
@@ -1242,14 +1243,6 @@ export function uiClasses(names: any): string { return (Array.isArray(names) ? n
 const __browserOnlyMsgs: Record<string, string> = {
   dom_mount: "dom_mount()", dom_set: "dom_set()", dom_text: "dom_text()", dom_value: "dom_value()",
   dom_attr: "dom_attr()", dom_on: "dom_on()", dom_remove: "dom_remove()", dom_append: "dom_append()", web_fetch: "web_fetch()",
-  signal: "signal()", state: "state()", computed: "computed()", effect: "effect()", use_effect: "use_effect()",
-  batch: "batch()", untracked: "untracked()", el: "el()", text: "text()", fragment: "fragment()", when: "when()",
-  on: "on()", each: "each()", each_keyed: "each_keyed()", field: "field()", number_field: "number_field()",
-  checkbox: "checkbox()", select_field: "select_field()", ev_value: "ev_value()", ev_checked: "ev_checked()",
-  ev_key: "ev_key()", ev_target: "ev_target()", ev_prevent: "ev_prevent()", style: "style()", scoped: "scoped()",
-  route: "route()", router: "router()", link: "link()", navigate: "navigate()", route_path: "route_path()",
-  router_mode: "router_mode()", query_fetch: "query_fetch()", query_json: "query_json()",
-  mount: "mount()", hydrate: "hydrate()", render_to_string: "render_to_string()",
 };
 
 export class VM {
@@ -1276,8 +1269,10 @@ export class VM {
   private _deadline = 0;
   release: boolean;
   maxSteps: number;
+  private ht: HtRuntime;
 
   constructor(public bundle: Bundle, public opts: RunOptions = {}) {
+    this.ht = new HtRuntime(this);
     for (const fn of bundle.functions) this.byName.set(fn.name, fn);
     this.release = opts.release ?? !!bundle.release;
     this.maxSteps = opts.maxSteps ?? Infinity;
@@ -2375,13 +2370,42 @@ export class VM {
       case "ui_fragment": return uiFragment(args[0]);
       case "ui_classes": return uiClasses(args[0]);
       case "dom_mount": case "dom_set": case "dom_text": case "dom_value": case "dom_attr": case "dom_on": case "dom_remove": case "dom_append": case "web_fetch":
-      case "signal": case "state": case "computed": case "effect": case "use_effect": case "batch": case "untracked":
-      case "el": case "text": case "fragment": case "when": case "on": case "each": case "each_keyed":
-      case "field": case "number_field": case "checkbox": case "select_field":
-      case "ev_value": case "ev_checked": case "ev_key": case "ev_target": case "ev_prevent":
-      case "style": case "scoped": case "route": case "router": case "link": case "navigate": case "route_path": case "router_mode":
-      case "query_fetch": case "query_json": case "mount": case "hydrate": case "render_to_string":
-        return this.trap(__browserOnlyMsgs[name] + " requires the Hattele web runtime (web/browser target; build with --target web or run hattele dev)", fn, ip);
+        return this.trap(__browserOnlyMsgs[name] + " requires a web/browser target (build with --target web or run hattele dev; use render_to_string for server-side HTML)", fn, ip);
+      case "signal": return this.ht.signal(args[0]);
+      case "state": return this.ht.state(args[0]);
+      case "computed": return this.ht.computed(args[0]);
+      case "effect": return this.ht.effect(args[0]);
+      case "use_effect": return this.ht.useEffect(args[0]);
+      case "batch": return this.ht.batch(args[0]);
+      case "untracked": return this.ht.untracked(args[0]);
+      case "el": return this.ht.el(args[0], args[1], args[2]);
+      case "text": return this.ht.text(args[0]);
+      case "fragment": return this.ht.fragment(args[0]);
+      case "when": return this.ht.when(args[0], args[1]);
+      case "on": return this.ht.on(args[0], args[1], args[2]);
+      case "each": return this.ht.each(args[0], args[1]);
+      case "each_keyed": return this.ht.eachKeyed(args[0], args[1], args[2]);
+      case "field": return this.ht.field(args[0], args[1]);
+      case "number_field": return this.ht.numberField(args[0], args[1]);
+      case "checkbox": return this.ht.checkbox(args[0], args[1]);
+      case "select_field": return this.ht.selectField(args[0], args[1], args[2]);
+      case "ev_value": return this.ht.evValue(args[0]);
+      case "ev_checked": return this.ht.evChecked(args[0]);
+      case "ev_key": return this.ht.evKey(args[0]);
+      case "ev_target": return this.ht.evTarget(args[0]);
+      case "ev_prevent": return this.ht.evPrevent(args[0]);
+      case "style": return this.ht.style(args[0]);
+      case "scoped": return this.ht.scoped(args[0], args[1], args[2]);
+      case "route": return this.ht.route(args[0], args[1]);
+      case "router": return this.ht.router(args[0]);
+      case "link": return this.ht.link(args[0], args[1], args[2]);
+      case "navigate": return this.ht.navigate(args[0]);
+      case "route_path": return this.ht.routePath();
+      case "router_mode": return this.ht.routerMode(args[0]);
+      case "query_fetch": return this.ht.queryFetch(args[0], args[1], args[2]);
+      case "query_json": return this.ht.queryJson(args[0]);
+      case "mount": case "hydrate": return this.ht.mountOrHydrate(args[0], args[1]);
+      case "render_to_string": return this.ht.renderToString(args[0]);
       case "http_get": {
         try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8" }))]); }
         catch (e: any) { return makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
@@ -2637,6 +2661,9 @@ export class VM {
   }
 
   callMethod(receiver: any, name: string, args: any[], fn: CompiledFn, ip: number): any {
+    if (receiver && typeof receiver === "object" && typeof receiver.$ht === "string" && typeof receiver[name] === "function") {
+      return receiver[name](...args);
+    }
     if (receiver instanceof Set) {
       switch (name) {
         case "insert": { const had = receiver.has(args[0]); receiver.add(args[0]); return !had; }

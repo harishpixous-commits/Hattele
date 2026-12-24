@@ -99,7 +99,10 @@ Agent programmatic access (prefer these over scraping stderr):
   file_response/with_header/with_cors/static_response` (native backend for
   serve/DB; helpers also VM; SPA hosting per docs/FRONTEND.md), frontend UI
   builtins `ui_text/ui_attr/ui_el/ui_fragment/ui_classes/ui_doc` (all backends),
-  reactive UI framework (web/JS backend only; trap with guidance on VM/AOT):
+  reactive UI framework (all backends: web/JS has live DOM; VM/JS-native/Rust
+  AOT/WASM run headless SSR, `render_to_string`/`mount`/`hydrate` return HTML,
+  `navigate` sets the path, queries fetch synchronously with curl outside
+  rendering; browser DOM builtins still trap):
   signals `signal/state/computed/effect/use_effect/batch/untracked`, views
   `el/text/fragment/when/on/each/each_keyed`, forms `field/number_field/
   checkbox/select_field/ev_*`, routing `route/router/link/navigate/route_path/
@@ -126,7 +129,7 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/transpiler.ts` | AST → JS (native/JIT backend, `--exe`) |
 | `src/formatter.ts` | idempotent AST printer |
 | `src/cli.ts` | CLI + `serve` daemon + `mcp` server + REPL |
-| `examples/*.ht` | runnable examples (keep VM/native parity for non-UI examples; ui_framework/ui_app need `--target web`) |
+| `examples/*.ht` | runnable examples (keep VM/native parity for all examples; ui_framework runs headless on VM/native/AOT, ui_app needs `--target web`) |
 | `test/*.test.ts` | suites incl. native parity + MCP protocol |
 | `docs/SPEC.md`, `docs/AGENT.md` | language spec, daemon protocol |
 | `llms.txt` | llms.txt index for LLM consumption |

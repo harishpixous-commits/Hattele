@@ -127,10 +127,19 @@ What is builtin:
   `--no-ssr` serves a client-only shell; `--port`/`--host` control binding.
 
 `Signal`, `Query`, `Effect`, `View` and `Route` are Copy types in the checker, so
-passing them to component functions does not move them. The runtime is emitted
-only for the JS/web backend; on the VM and Rust AOT these builtins trap with a
-message pointing to `--target web` / `hattele dev`. SSR build and `dev` need Bun.
-See `test/framework.test.ts` for the real-browser checks.
+passing them to component functions does not move them. The framework runs on
+every backend: the web/JS backend adds live DOM reactivity and hydration; the
+VM, JS-native, Rust AOT and WASM backends run a headless SSR runtime where views
+render eagerly to HTML strings, `render_to_string(|| app)` / `mount` / `hydrate`
+return that HTML, `use_effect` is skipped, and `navigate(to)` sets the route
+path (`HATTELE_PATH` is also read by `route_path()`). Outside rendering on the
+VM and AOT, `query_fetch`/`query_json` fetch synchronously with `curl` (absolute
+URL, or relative with `HATTELE_BASE_URL`; HTTP errors set `"error"`); inside
+`render_to_string`/`mount`/`hydrate` they stay in `loading` and skip network
+I/O, like the web SSR server. Browser DOM builtins (`dom_*`, `web_fetch`, DOM
+event handlers) still need a browser and trap with guidance on other backends.
+The SSR build and `hattele dev` need Bun. See `test/framework.test.ts` for the
+real-browser checks and the VM/AOT headless tests.
 
 ## Hattele as backend for React / Angular / Vue SPAs
 
