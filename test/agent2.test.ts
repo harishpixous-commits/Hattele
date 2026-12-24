@@ -270,6 +270,24 @@ describe("symbolic linear prover (cancellation identities)", () => {
     expect(bad.ok).toBe(false);
     expect(String(bad.parseError?.msg ?? "")).toContain("integer literal out of range");
   }, 60000);
+
+  test("variadic min/max and impure calls are not falsely proved", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const min3 = compileSource(`
+      fn f(a: i64, b: i64, c: i64) -> i64 requires { a == 10 && b == 10 && c == 0 } ensures { min(a, b, c) == 10 } { 0 }
+    `);
+    expect(min3.obligations.filter((o) => o.kind === "ensures").every((o) => o.status !== "proved")).toBe(true);
+    const max3 = compileSource(`
+      fn g(a: i64, b: i64, c: i64) -> i64 requires { a == 0 && b == 0 && c == 10 } ensures { max(a, b, c) == 0 } { 0 }
+    `);
+    expect(max3.obligations.filter((o) => o.kind === "ensures").every((o) => o.status !== "proved")).toBe(true);
+    // random_i64() may differ between the two calls: never prove r() <= r().
+    const impure = compileSource(`
+      fn r() -> i64 { random_i64() }
+      fn h() -> i64 ensures { r() <= r() } { 0 }
+    `);
+    expect(impure.obligations.filter((o) => o.kind === "ensures").every((o) => o.status !== "proved")).toBe(true);
+  }, 60000);
 });
 
 describe("threads + channels (spawn/mpsc)", () => {

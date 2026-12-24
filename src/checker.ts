@@ -7,6 +7,10 @@
 //   arithmetic in microseconds instead of proof search.
 
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
+// Bump when verification logic changes: cached obligations are keyed by this
+// version so a verifier fix is never masked by stale "proved" entries.
+export const VERIFY_CACHE_VERSION = 2;
+
 export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; status: "proved" | "failed" | "unknown" }
 
 export const INT_FAMILY = new Set(["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"]);
@@ -118,7 +122,7 @@ export class Checker {
   verifyFnCached(node: any, owner: string) {
     if (this._deferVerify && !this._verifyOnly) return;
     if (!this.verifyCache || !node.body) { this.verifyFn(node, owner); return; }
-    const key = this.registryFingerprint() + "\n" + exprSig(node);
+    const key = "v" + VERIFY_CACHE_VERSION + "|" + this.registryFingerprint() + "\n" + exprSig(node);
     const hit = this.verifyCache.get(key);
     if (hit) {
       for (const o of hit) this.obligations.push({ ...o });
@@ -2417,13 +2421,12 @@ export class Checker {
             const x = this.evalInterval(e.args[0], env, lenMap, excl);
             return x.lo >= 0 ? x : x.hi <= 0 ? { lo: -x.hi, hi: -x.lo } : { lo: 0, hi: Math.max(Math.abs(x.lo), Math.abs(x.hi)) };
           }
-          if (e.f.name === "min" && e.args.length >= 2) {
-            const a = this.evalInterval(e.args[0], env, lenMap, excl), b = this.evalInterval(e.args[1], env, lenMap, excl);
-            return { lo: Math.min(a.lo, b.lo), hi: Math.min(a.hi, b.hi) };
-          }
-          if (e.f.name === "max" && e.args.length >= 2) {
-            const a = this.evalInterval(e.args[0], env, lenMap, excl), b = this.evalInterval(e.args[1], env, lenMap, excl);
-            return { lo: Math.max(a.lo, b.lo), hi: Math.max(a.hi, b.hi) };
+          if ((e.f.name === "min" || e.f.name === "max") && e.args.length >= 2) {
+            // min/max are variadic: fold over ALL arguments, not only the first two.
+            const ivs = e.args.map((a: any) => this.evalInterval(a, env, lenMap, excl));
+            if (ivs.some((x: Interval) => Number.isNaN(x.lo) || Number.isNaN(x.hi))) return W;
+            const pick = e.f.name === "min" ? Math.min : Math.max;
+            return { lo: pick(...ivs.map((x: Interval) => x.lo)), hi: pick(...ivs.map((x: Interval) => x.hi)) };
           }
         }
         return W;
@@ -2864,7 +2867,27 @@ export function substituteResult(expr: any, resultExpr: any): any {
   return o;
 }
 export interface RelAssumption { lk: string; op: string; rk: string }
+// True when re-evaluating this contract expression gives the same value.
+// Calls (other than len/abs/min/max) may read clocks, randomness or mutable
+// state, so `r() == r()` must not be assumed/proved by syntax equality.
+export function exprDeterministic(e: any): boolean {
+  if (!e || typeof e !== "object") return true;
+  if (Array.isArray(e)) return e.every(exprDeterministic);
+  if (e.k === "call") {
+    const nm = e.f?.k === "name" ? e.f.name : null;
+    if (!(nm === "len" || nm === "abs" || nm === "min" || nm === "max")) return false;
+  }
+  if (e.k === "method" && !(e.name === "len" || e.name === "abs")) return false;
+  if (e.k === "closure" || e.k === "asyncblock") return false;
+  for (const k in e) {
+    if (k === "sp" || k.charCodeAt(0) === 95) continue;
+    const v = e[k];
+    if (v && typeof v === "object" && !exprDeterministic(v)) return false;
+  }
+  return true;
+}
 export function relationalEntails(op: string, l: any, r: any, rels: RelAssumption[]): Tri {
+  if (!exprDeterministic(l) || !exprDeterministic(r)) return null;
   const lk = exprSig(l), rk = exprSig(r);
   if (lk === rk) {
     if (op === ">=" || op === "<=" || op === "==") return true;
@@ -2905,6 +2928,8 @@ export function assumptionsFromExprs(exprs: any[]): RelAssumption[] {
     if (e.k === "unary" && e.op === "!") { visit(e.expr, !neg); return; }
     if (e.k === "binary" && e.op === "&&" && !neg) { visit(e.l, false); visit(e.r, false); return; }
     if (e.k === "binary" && ["<", "<=", ">", ">=", "==", "!="].includes(e.op)) {
+      // Only pure expressions can be carried from requires to ensures.
+      if (!exprDeterministic(e.l) || !exprDeterministic(e.r)) return;
       let op = e.op;
       if (neg) op = op === "<" ? ">=" : op === "<=" ? ">" : op === ">" ? "<=" : op === ">=" ? "<" : op;
       out.push({ lk: exprSig(e.l), op, rk: exprSig(e.r) });
