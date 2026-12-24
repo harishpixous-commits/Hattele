@@ -2483,7 +2483,9 @@ export class Checker {
         if (rel !== null) return rel;
         const a = this.evalInterval(e.l, env, lenMap, excl);
         const b = this.evalInterval(e.r, env, lenMap, excl);
-        return cmpInterval(e.op, a, b, e.l, e.r, excl, this);
+        const c = cmpInterval(e.op, a, b, e.l, e.r, excl, this);
+        if (c !== null) return c;
+        return this.symbolicCmp(e.op, e.l, e.r, env, lenMap, excl);
       }
       return null;
     }
@@ -2502,6 +2504,138 @@ export class Checker {
       return null;
     }
     return null;
+  }
+
+  // Symbolic linear prover: normalize both sides to linear forms over atoms
+  // (variables, len()s, and opaque pure subterms like x*x), cancel like terms,
+  // then bound the difference with per-atom intervals. Sound over-approximation:
+  // it only upgrades `unknown` answers from interval arithmetic (it catches
+  // cancellation identities such as a + b - b == a that intervals lose).
+  // Integer-only: float literals or float-typed sides bail out (rounding).
+  isPureForAtom(e: any): boolean {
+    if (!e || typeof e !== "object") return true;
+    if (Array.isArray(e)) return e.every((x) => this.isPureForAtom(x));
+    switch (e.k) {
+      case "name": case "lit": return true;
+      case "binary": return this.isPureForAtom(e.l) && this.isPureForAtom(e.r);
+      case "unary": return this.isPureForAtom(e.expr);
+      case "tuple": case "array": return (e.elems ?? []).every((x: any) => this.isPureForAtom(x));
+      case "index": return this.isPureForAtom(e.obj) && this.isPureForAtom(e.idx);
+      case "field": return this.isPureForAtom(e.obj);
+      case "cast": return this.isPureForAtom(e.expr);
+      case "call": {
+        const nm = e.f?.k === "name" ? e.f.name : null;
+        return (nm === "len" || nm === "abs" || nm === "min" || nm === "max") && (e.args ?? []).every((a: any) => this.isPureForAtom(a));
+      }
+      case "method":
+        return (e.name === "len" || e.name === "abs") && this.isPureForAtom(e.obj) && (e.args ?? []).every((a: any) => this.isPureForAtom(a));
+      default:
+        return false;
+    }
+  }
+
+  linForm(e: any): { c: number; terms: Map<string, number>; atoms: Map<string, any> } | null {
+    if (!e || typeof e !== "object") return null;
+    if (e.k === "name") {
+      const key = "v:" + e.name;
+      return { c: 0, terms: new Map([[key, 1]]), atoms: new Map([[key, e]]) };
+    }
+    if (e.k === "lit" && (e.litKind === "int" || e.litKind === "num") && Number.isInteger(e.v)) {
+      return { c: e.v, terms: new Map(), atoms: new Map() };
+    }
+    if (e.k === "unary" && e.op === "-") {
+      const f = this.linForm(e.expr);
+      if (!f) return null;
+      f.c = -f.c;
+      for (const [k, v] of f.terms) f.terms.set(k, -v);
+      return f;
+    }
+    if (e.k === "binary" && (e.op === "+" || e.op === "-")) {
+      const A = this.linForm(e.l);
+      const B = this.linForm(e.r);
+      if (!A || !B) return null;
+      const sgn = e.op === "+" ? 1 : -1;
+      for (const [k, v] of B.terms) {
+        const nv = (A.terms.get(k) ?? 0) + sgn * v;
+        if (nv === 0) A.terms.delete(k);
+        else A.terms.set(k, nv);
+      }
+      for (const [k, v] of B.atoms) if (!A.atoms.has(k)) A.atoms.set(k, v);
+      A.c += sgn * B.c;
+      return A;
+    }
+    if (e.k === "binary" && e.op === "*") {
+      const A = this.linForm(e.l);
+      const B = this.linForm(e.r);
+      if (A && B) {
+        const aConst = A.terms.size === 0;
+        const bConst = B.terms.size === 0;
+        if (aConst && bConst) return { c: A.c * B.c, terms: new Map(), atoms: new Map() };
+        const scale = (f: any, k: number) => {
+          const terms = new Map<string, number>();
+          for (const [key, v] of f.terms) { const nv = k * v; if (nv !== 0) terms.set(key, nv); }
+          return { c: k * f.c, terms, atoms: f.atoms as Map<string, any> };
+        };
+        if (aConst) return scale(B, A.c);
+        if (bConst) return scale(A, B.c);
+      }
+    }
+    if ((e.k === "call" && e.f?.k === "name" && e.f.name === "len") || (e.k === "method" && e.name === "len")) {
+      const target = e.k === "call" ? e.args[0] : e.obj;
+      const key = "len:" + (exprLenKey(target) ?? exprSig(target));
+      return { c: 0, terms: new Map([[key, 1]]), atoms: new Map([[key, e]]) };
+    }
+    if (!this.isPureForAtom(e)) return null;
+    const key = "a:" + exprSig(e);
+    return { c: 0, terms: new Map([[key, 1]]), atoms: new Map([[key, e]]) };
+  }
+
+  symbolicCmp(op: string, l: any, r: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Tri {
+    const hasFloatLit = (x: any): boolean => {
+      if (!x || typeof x !== "object") return false;
+      if (Array.isArray(x)) return x.some(hasFloatLit);
+      if (x.k === "lit" && x.litKind === "float") return true;
+      return Object.entries(x).some(([k, v]) => k !== "_ty" && k !== "sp" && (typeof v === "object" ? hasFloatLit(v) : false));
+    };
+    if (hasFloatLit(l) || hasFloatLit(r)) return null;
+    for (const side of [l, r]) {
+      const ty = (side as any)?._ty;
+      if (typeof ty === "string" && family(ty) === "float") return null;
+    }
+    const L = this.linForm(l);
+    const R = this.linForm(r);
+    if (!L || !R) return null;
+    const terms = new Map<string, number>(L.terms);
+    const atoms = new Map<string, any>(L.atoms);
+    for (const [k, v] of R.atoms) if (!atoms.has(k)) atoms.set(k, v);
+    for (const [k, v] of R.terms) {
+      const nv = (terms.get(k) ?? 0) - v;
+      if (nv === 0) terms.delete(k);
+      else terms.set(k, nv);
+    }
+    let lo = L.c - R.c;
+    let hi = L.c - R.c;
+    for (const [key, coef] of terms) {
+      let iv: Interval;
+      if (key.startsWith("v:")) {
+        iv = env.get(key.slice(2)) ?? { lo: -Infinity, hi: Infinity };
+      } else {
+        const atomExpr = atoms.get(key);
+        if (!atomExpr) return null;
+        iv = this.evalInterval(atomExpr, env, lenMap, excl);
+      }
+      if (coef > 0) { lo += coef * iv.lo; hi += coef * iv.hi; }
+      else { lo += coef * iv.hi; hi += coef * iv.lo; }
+    }
+    switch (op) {
+      case ">=": return lo >= 0 ? true : hi < 0 ? false : null;
+      case ">": return lo > 0 ? true : hi <= 0 ? false : null;
+      case "<=": return hi <= 0 ? true : lo > 0 ? false : null;
+      case "<": return hi < 0 ? true : lo >= 0 ? false : null;
+      case "==": return lo === 0 && hi === 0 ? true : lo > 0 || hi < 0 ? false : null;
+      case "!=": return lo > 0 || hi < 0 ? true : lo === 0 && hi === 0 ? false : null;
+      default: return null;
+    }
   }
 }
 

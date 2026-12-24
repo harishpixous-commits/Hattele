@@ -216,6 +216,33 @@ fn main() { boom!(); }
   }, 60000);
 });
 
+describe("symbolic linear prover (cancellation identities)", () => {
+  test("ensures with cancelling terms prove where intervals alone could not", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const res = compileSource(`
+      fn f(a: i64, b: i64) -> i64 requires { a >= 0 && b >= 0 } ensures { result == a + b - b } { a }
+      fn g(x: i64) -> i64 requires { x >= -10 && x <= 10 } ensures { result == 0 } { x * x - x * x }
+      fn h(a: i64, b: i64) -> i64 requires { a >= 0 && b <= 100 } ensures { result == a + 2 * b - b } { a + b }
+      fn main() { println!("{} {} {}", f(1, 2), g(3), h(4, 5)); }
+    `);
+    const ens = res.obligations.filter((o) => o.kind === "ensures");
+    expect(ens.length).toBe(3);
+    expect(ens.every((o) => o.status === "proved")).toBe(true);
+  }, 60000);
+
+  test("float predicates are not symbolically proved (rounding guard)", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const res = compileSource(`
+      fn h(a: f64, b: f64) -> f64 requires { a >= 0.0 && b >= 0.0 } ensures { result == a + 2.0 * b - b } { a + b }
+      fn main() { println!("{}", h(4.0, 5.0)); }
+    `);
+    const ens = res.obligations.filter((o) => o.kind === "ensures");
+    expect(ens.length).toBeGreaterThan(0);
+    expect(ens.some((o) => o.status === "unknown")).toBe(true);
+    expect(ens.every((o) => o.status !== "proved")).toBe(true);
+  }, 60000);
+});
+
 describe("threads + channels (spawn/mpsc)", () => {
   test("VM producer/consumer via Worker thread sums 1..100", async () => {
     const { runSource } = await import("./helpers.ts");
