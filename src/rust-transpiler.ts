@@ -340,15 +340,15 @@ fn __net_close_v(v: &V) -> V {
         }
         "Ws" => { __ws_close_id(id); }
         "Chan" => {
-            let arc = __chans().lock().unwrap().remove(&id);
+            let arc = __chans().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             if let Some(arc) = arc {
                 let (lock, cvar) = &*arc;
-                let mut st = lock.lock().unwrap();
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.closed = true;
                 cvar.notify_all();
             }
         }
-        "Thread" => { __threads().lock().unwrap().remove(&id); }
+        "Thread" => { __threads().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
         _ => {}
     }
     V::Null
@@ -1188,19 +1188,19 @@ fn __threads() -> &'static std::sync::Mutex<HashMap<usize, Option<std::thread::J
 }
 fn __chan_arc(v: &V) -> Option<std::sync::Arc<(std::sync::Mutex<ChanState>, std::sync::Condvar)>> {
     let id = __handle_id(v);
-    __chans().lock().unwrap().get(&id).cloned()
+    __chans().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
 }
 fn __channel_new_v() -> V {
     let id = __next_id();
     let arc = std::sync::Arc::new((std::sync::Mutex::new(ChanState { queue: std::collections::VecDeque::new(), closed: false }), std::sync::Condvar::new()));
-    __chans().lock().unwrap().insert(id, arc);
+    __chans().lock().unwrap_or_else(|e| e.into_inner()).insert(id, arc);
     __handle_obj("Chan", id)
 }
 fn __chan_send_v(v: &V, val: V) -> V {
     let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_send() expects a Chan from channel_new()", 0) };
     let cloned = __v_deep_clone(&val);
     let (lock, cvar) = &*arc;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     if st.closed { __trap("chan_send on closed channel", 0); }
     st.queue.push_back(cloned);
     cvar.notify_one();
@@ -1210,7 +1210,7 @@ fn __chan_pop_locked(st: &mut ChanState) -> Option<V> { st.queue.pop_front() }
 fn __chan_recv_v(v: &V) -> V {
     let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_recv() expects a Chan from channel_new()", 0) };
     let (lock, cvar) = &*arc;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(x) = __chan_pop_locked(&mut st) { return x; }
         if st.closed { __trap("chan_recv on closed channel", 0); }
@@ -1220,14 +1220,14 @@ fn __chan_recv_v(v: &V) -> V {
 fn __chan_try_recv_v(v: &V) -> V {
     let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_try_recv() expects a Chan from channel_new()", 0) };
     let (lock, _cvar) = &*arc;
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     match __chan_pop_locked(&mut st) { Some(x) => __opt_some(x), None => __opt_none() }
 }
 fn __chan_recv_timeout_v(v: &V, ms: i64) -> V {
     let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_recv_timeout() expects a Chan from channel_new()", 0) };
     let (lock, cvar) = &*arc;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if ms < 0 { 0 } else { ms as u64 });
-    let mut st = lock.lock().unwrap();
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(x) = __chan_pop_locked(&mut st) { return __opt_some(x); }
         if st.closed { return __opt_none(); }
@@ -1240,7 +1240,7 @@ fn __chan_recv_timeout_v(v: &V, ms: i64) -> V {
 fn __chan_close_v(v: &V) -> V {
     if let Some(arc) = __chan_arc(v) {
         let (lock, cvar) = &*arc;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         cvar.notify_all();
     }
@@ -1250,12 +1250,12 @@ fn __spawn_v(closure: V) -> V {
     let cloned = __v_deep_clone(&closure);
     let handle = std::thread::spawn(move || __call_value(&cloned, vec![]));
     let id = __next_id();
-    __threads().lock().unwrap().insert(id, Some(handle));
+    __threads().lock().unwrap_or_else(|e| e.into_inner()).insert(id, Some(handle));
     __result_ok(__handle_obj("Thread", id))
 }
 fn __thread_join_v(v: &V) -> V {
     let id = __handle_id(v);
-    let handle = __threads().lock().unwrap().remove(&id).flatten();
+    let handle = __threads().lock().unwrap_or_else(|e| e.into_inner()).remove(&id).flatten();
     let handle = match handle { Some(h) => h, None => return __result_err("thread_join on an unknown or already-joined Thread") };
     match handle.join() {
         Ok(val) => __result_ok(val),
@@ -3843,7 +3843,7 @@ fn __input() -> V {
         let _ = &mut lines;
         Mutex::new((lines, 0))
     });
-    let mut guard = state.lock().unwrap();
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     if guard.1 < guard.0.len() { let v = guard.0[guard.1].clone(); guard.1 += 1; V::Str(v) } else { V::Str(String::new()) }
 }
 fn __args_v() -> V {
