@@ -320,6 +320,19 @@ describe("threads + channels (spawn/mpsc)", () => {
   }, 900000);
 });
 
+describe("UI editor example (jemacs-inspired, pure Hattele frontend)", () => {
+  test("renders the editor headlessly on VM with live stats", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const src = readFileSync(join(ROOT, "examples", "ui_editor.ht"), "utf8");
+    const out = runSource(src).stdout;
+    expect(out).toContain("<textarea");
+    expect(out).toContain("lines: 4");
+    expect(out).toContain("words: 9");
+    expect(out).toContain("C-x C-s Save");
+    expect(out).toContain("Buffer preview");
+  }, 60000);
+});
+
 describe("hattele watch", () => {
   test("re-checks on change: ok -> FAILED -> ok", async () => {
     const dir = tmpDir();

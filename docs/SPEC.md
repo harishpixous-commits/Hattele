@@ -166,7 +166,11 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   browser; on non-browser backends both return the rendered HTML; `hydrate`
   captures `globalThis.__hatteleSsrMarkup` when no DOM exists).
   `hattele build app.ht --target web --ssr -o dist` emits `app.mjs`,
-  `index.html`, `server.mjs` (serve with `bun dist/server.mjs --port 3000`);
+  `index.html`, `server.mjs` (serve with `bun dist/server.mjs --port 3000`); add
+  `--aot` to emit a native `server` (`server.exe` on Windows) instead of
+  `server.mjs` — a std-only HTTP server with no Bun at runtime that renders SSR
+  in its own directory, serves `/app.mjs` and sibling static files, and takes
+  `--port`/`--host` (or `PORT`);
   `hattele dev app.ht [--port 3000] [--host 127.0.0.1] [--no-ssr]` runs SSR +
   hydration + live-reload dev server (SSE at `/__hattele/reload`). See
   `examples/ui_framework.ht` and `docs/FRONTEND.md`.
@@ -403,16 +407,39 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     bytecode lines (percent + covered/total + uncovered `fn:line` list;
     `--native` coverage is reported as unsupported and falls back to VM
     accounting).
-  - Known gaps / roadmap (honest): no central package registry or semver
-    lockfile yet (path deps via `hattele.toml` today, `add`/`remove` manage
-    them); no native GUI/mobile bindings and no GPU/ML runtime; no
-    `macro_rules` user macros (built-in macros only — `clone`/`==`/debug
-    printing are structural, so `#[derive]` would be a no-op and is not
-    needed); HashSet equality is not order-insensitive (use
-    `union`/`intersection`/`difference`/`contains`); TLS clients are the
-    JS backend (fetch/WebSocket) and AOT `http_get`/`http_post` via curl
-    (certificate-verifying; `wss://` in AOT is not supported). Verification
-    remains obligation-level (proved/failed/unknown), not machine-code proof.
+  - Packages: deps may be version-pinned (`path@x.y.z`, validated by
+    `hattele add`), vendored from a local registry directory
+    (`hattele add --registry <dir> <name>@<version>` → `.hattele-packages/`),
+    hashed into `hattele.lock` by `hattele lock` (run/check/test/harness
+    verify it and fail on drift), and audited with `hattele audit`.
+    `hattele watch` re-checks (or `--run`s) on file change, and verifier
+    results persist in `.hattele-cache/` across CLI invocations
+    (`HATTELE_NO_CACHE=1` disables).
+  - Concurrency: `channel_new`/`chan_send`/`chan_recv`/`chan_try_recv`/
+    `chan_recv_timeout`/`chan_close` mpsc channels plus `spawn`/`thread_join`
+    tasks — real OS threads in AOT (deep-cloned captures) and a real Worker
+    thread in the VM (shared-memory channel rings, sandbox flags propagated);
+    the single-threaded JS backend runs spawn eagerly (documented
+    cooperative semantics). `Chan` is a Copy handle type.
+  - Macros: user `macro_rules!` with token-level expansion (ident/literal/
+    tt/block/expr/ty fragments, repetition `$(...),*`, recursive and
+    item-generating macros; expr fragments must parse as complete
+    expressions; expansion depth cap 64).
+  - Verification beyond intervals: a symbolic linear prover cancels like
+    terms over atoms (variables, `len()`s, opaque pure subterms such as
+    `x*x`) so identities like `result == a + 2*b - b` prove where interval
+    arithmetic alone returns unknown. It is integer-only (float sides bail
+    out) and only upgrades unknowns, never weakens a verdict.
+  - Known gaps / roadmap (honest): no hosted central package registry yet
+    (local registry directories + lockfiles today); no native GUI/mobile
+    bindings and no GPU/ML runtime (Hattele UI targets the browser/DOM and
+    headless SSR on every backend); no `#[derive]` (unneeded — `clone`/`==`/
+    debug printing are structural builtins); HashSet equality is not
+    order-insensitive (use `union`/`intersection`/`difference`/`contains`);
+    TLS clients are the JS backend (fetch/WebSocket) and AOT
+    `http_get`/`http_post` via curl (certificate-verifying; `wss://` in AOT
+    is not supported). Verification remains obligation-level
+    (proved/failed/unknown), not machine-code proof.
 - `schema`: prints the machine-readable language schema (commands, builtins,
   types, effects, smart-memory APIs, harness, diagnostic codes) as JSON for agent tooling.
 - `fix <file>`: auto-fixes `unused-variable` (rename to `_name`) and

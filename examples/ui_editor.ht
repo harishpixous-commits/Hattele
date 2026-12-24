@@ -1,0 +1,62 @@
+fn cls(name: str) -> Map<str, str> {
+    let mut m: Map<str, str> = Map::new();
+    m.insert("class", name);
+    m
+}
+
+fn editor_css() -> str {
+    ":root { color-scheme: light; } body { margin: 0; font-family: ui-monospace, monospace; background: #101418; color: #d6deeb; } .app { max-width: 860px; margin: 0 auto; padding: 20px; } .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; } .btn { padding: 6px 12px; border-radius: 6px; border: 1px solid #2b3a4a; background: #1b2430; color: #d6deeb; cursor: pointer; font: inherit; } .btn:hover { background: #243145; } textarea { width: 100%; min-height: 220px; padding: 12px; border-radius: 8px; border: 1px solid #2b3a4a; background: #0b0f14; color: #d6deeb; font: inherit; } .status { color: #7fa6c9; margin: 8px 0; } .lines { background: #0b0f14; border: 1px solid #2b3a4a; border-radius: 8px; padding: 10px 14px; } .lines div { white-space: pre; } .ln { color: #54708c; margin-right: 12px; }"
+}
+
+fn line_count(text: str) -> i64 {
+    if len(text) == 0 {
+        0
+    } else {
+        len(text.split("\n"))
+    }
+}
+
+fn reversed_lines(text: str) -> str {
+    let parts = text.split("\n");
+    let mut out: Vec<str> = Vec::new();
+    let mut i = len(parts) - 1;
+    while i >= 0 {
+        out.push(parts[i].clone());
+        i -= 1;
+    }
+    out.join("\n")
+}
+
+fn app() -> View {
+    let buffer = state("fn main() {\n    // edit me\n    println!(\"hello, editor\");\n}");
+    let saved = state(0);
+    let chars = computed(|| len(buffer.get()));
+    let lines = computed(|| line_count(buffer.get()));
+    let words = computed(|| len(buffer.get().split_whitespace()));
+    let preview = buffer.get().split("\n");
+    let upper = on(el("button", cls("btn"), vec![text("Uppercase buffer")]), "click", |e| {
+        buffer.set(buffer.get().to_uppercase());
+    });
+    let add_line = on(el("button", cls("btn"), vec![text("Append line")]), "click", |e| {
+        buffer.set(buffer.get() + "\nnew line");
+    });
+    let reverse = on(el("button", cls("btn"), vec![text("Reverse lines")]), "click", |e| {
+        buffer.set(reversed_lines(buffer.get()));
+    });
+    let clear = on(el("button", cls("btn"), vec![text("Clear")]), "click", |e| {
+        buffer.set("");
+    });
+    let save = on(el("button", cls("btn"), vec![text("C-x C-s Save")]), "click", |e| {
+        saved.set(saved.get() + 1);
+    });
+    let editor = on(el("textarea", cls("editor"), vec![text(buffer.get())]), "input", |e| {
+        buffer.set(ev_value(e));
+    });
+    el("div", cls("app"), vec![style(editor_css()), el("div", cls("bar"), vec![el("strong", Map::new(), vec![text("*hattele*")]), upper, add_line, reverse, clear, save]), el("p", cls("status"), vec![text("lines: " + str(lines.get()) + "  words: " + str(words.get()) + "  chars: " + str(chars.get()) + "  saved: " + str(saved.get()) + " time(s)")]), editor, el("h3", Map::new(), vec![text("Buffer preview")]), el("div", cls("lines"), vec![each_keyed(preview, |line| line.clone(), |line| el("div", Map::new(), vec![el("span", cls("ln"), vec![text("·")]), text(line.clone())]))])])
+}
+
+fn main() {
+    let html = render_to_string(|| app());
+    hydrate("#app", || app());
+    println!("{}", html);
+}
