@@ -113,7 +113,7 @@ build target (`build --target wasm`) — see `examples/backend.ht` and the
 full-stack `examples/webapp.ht` (HTML page + JSON API + database), plus React/
 Angular/Vue SPAs served from the same binary with CORS (`examples/spa_backend.ht`,
 `docs/FRONTEND.md`). Hattele can serve as a backend/web-app language alongside
-Python/Rust/Java, with contracts checked at compile time and fast agent-loop rebuilds — or compile to a small native binary with `hattele build --aot` (Rust AOT backend, ~5 MB, ms startup).
+Python/Rust/Java, with contracts checked at compile time and fast agent-loop rebuilds — or compile to a small native binary with `hattele build --aot` (Rust AOT backend, ~5 MB, ms startup; the Rust prelude is compiled once into a cached rlib, so warm `--aot` rebuilds take about 1 s instead of ~11 s).
 
 ## Verification model
 

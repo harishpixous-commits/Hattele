@@ -1384,14 +1384,28 @@ const MCP_PROMPTS = [
   },
 ];
 function repoPath(rel: string): string {
-  return new URL("../" + rel, import.meta.url).pathname.replace(/^\//, "");
+  // Repo-relative file lookup: works from source (`bun run src/cli.ts`), from a
+  // compiled exe whose cwd is the project, and next to the executable.
+  const cands: string[] = [];
+  try {
+    const p = decodeURIComponent(new URL("../" + rel, import.meta.url).pathname);
+    cands.push(p.replace(/^\/([A-Za-z]:)/, "$1"));
+  } catch { /* not a file URL */ }
+  cands.push(join(process.cwd(), rel));
+  try { cands.push(join(dirname(process.execPath), rel)); } catch { /* ignore */ }
+  for (const c of cands) if (existsSync(c)) return c;
+  return cands[0] ?? join(process.cwd(), rel);
 }
 function mcpResourceRead(uri: string): { uri: string; mimeType: string; text: string } {
   switch (uri) {
     case "hattele://schema":
       return { uri, mimeType: "application/json", text: JSON.stringify(buildSchema(), null, 2) };
-    case "hattele://spec":
-      return { uri, mimeType: "text/markdown", text: readFileSync(repoPath("docs/SPEC.md"), "utf8") };
+    case "hattele://spec": {
+      let text: string;
+      try { text = readFileSync(repoPath("docs/SPEC.md"), "utf8"); }
+      catch { throw Object.assign(new Error("resource not available: docs/SPEC.md was not found next to the Hattele CLI (run from a Hattele checkout, or use hattele://schema)"), { rpcCode: -32002 }); }
+      return { uri, mimeType: "text/markdown", text };
+    }
     case "hattele://examples": {
       const names = readdirSyncSafe(repoPath("examples"));
       return { uri, mimeType: "text/plain", text: names.filter((n: string) => n.endsWith(".ht")).map((n: string) => `examples/${n}`).join("\n") + "\n" };

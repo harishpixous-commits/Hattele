@@ -193,7 +193,11 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
   (erased-value runtime + one Rust fn per Hattele fn; `serve` implemented with
   std networking, single-threaded accept loop). `hattele build --aot` compiles it
   with `rustc` (auto-detects the GNU toolchain on Windows) to a small native binary
-  (measured ~5 MB, ms startup). AOT subsets: `db_*`, `serve_ws`, `aes_gcm_*`, `gzip_*`,
+  (measured ~5 MB, ms startup). The Rust prelude is compiled once into a cached
+  rlib (`~/.hattele/cache/aot`, override with `HATTELE_AOT_CACHE`) and programs
+  link against it, so later `--aot` builds skip the prelude (about 1 s warm vs
+  about 11 s single-file; `HATTELE_NO_CACHE=1` forces the single-file LTO build).
+  AOT subsets: `db_*`, `serve_ws`, `aes_gcm_*`, `gzip_*`,
   and `regex_*` trap with a clear error there — use `--native` (JS backend) for those.
 - Ownership: non-Copy values (structs, enums, `Vec`, `Map`, `String`/`str` variables,
   closures) *move* when passed by value to a function, bound by `let`, assigned, or
