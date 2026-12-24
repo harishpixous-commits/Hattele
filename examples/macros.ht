@@ -1,0 +1,21 @@
+macro_rules! twice {
+    ($ e : expr) => { $ e + $ e };
+}
+
+macro_rules! sum_all {
+    () => { 0 };
+    ($ e : expr) => { $ e };
+    ($ e : expr , $ ( $ rest : expr ) , *) => { $ e + sum_all ! ( $ ( $ rest ) , * ) };
+}
+
+macro_rules! make_getter {
+    ($ name : ident , $ field : ident) => { fn $ name ( ) -> i64 { 42 } };
+}
+
+fn answer() -> i64 {
+    42
+}
+
+fn main() {
+    println!("{} {} {} {}", 21 + 21, 1 + 2 + 3 + 4, 0, answer());
+}

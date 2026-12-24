@@ -335,7 +335,7 @@ function __httpGet(url) {
   if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
   try {
     if (!__cp) return __variant("Err", "http client unavailable in this runtime");
-    const out = __cp.execFileSync("curl", ["-sS", "-m", "15", String(url ?? "")], { encoding: "utf8" });
+    const out = __cp.execFileSync("curl", ["-sS", "-m", "15", String(url ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     return __variant("Ok", String(out));
   } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
 }
@@ -343,7 +343,7 @@ function __httpPost(url, body, contentType) {
   if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
   try {
     if (!__cp) return __variant("Err", "http client unavailable in this runtime");
-    const out = __cp.execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(contentType ?? "text/plain"), "--data-binary", String(body ?? ""), String(url ?? "")], { encoding: "utf8" });
+    const out = __cp.execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(contentType ?? "text/plain"), "--data-binary", String(body ?? ""), String(url ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     return __variant("Ok", String(out));
   } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
 }

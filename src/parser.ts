@@ -53,6 +53,313 @@ export class Parser {
   expectGt(): void { if (!this.eatGt()) this.err("expected '>'"); }
 
   lastAttrInner = false;
+
+  // ---- user macros: macro_rules! definitions + token-level expansion ----
+  macros = new Map<string, { pat: any[]; exp: any[]; patText: string; expText: string }[]>();
+  macroDepth = 0;
+
+  tokText(t: Tok): string {
+    if (t.t === "id") return this.name(t);
+    if (t.t === "num") return String(t.v);
+    if (t.t === "str") return JSON.stringify(t.v);
+    if (t.t === "char") return "'" + String(t.v).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + "'";
+    return t.t;
+  }
+  toksText(toks: Tok[]): string { return toks.map((t) => this.tokText(t)).join(" "); }
+  macroTokEq(a: Tok, b: Tok): boolean { return a.t === b.t && a.v === b.v; }
+
+  captureGroupAt(openIdx: number): { inner: Tok[]; end: number } {
+    const open = this.toks[openIdx];
+    const closeFor: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+    const close = closeFor[open.t];
+    if (!close) this.err("expected macro delimiter", open);
+    const stack: string[] = [close];
+    let i = openIdx + 1;
+    while (i < this.toks.length) {
+      const tk = this.toks[i];
+      if (closeFor[tk.t]) stack.push(closeFor[tk.t]);
+      else if (tk.t === stack[stack.length - 1]) {
+        stack.pop();
+        if (!stack.length) return { inner: this.toks.slice(openIdx + 1, i), end: i + 1 };
+      } else if (tk.t === ")" || tk.t === "]" || tk.t === "}") this.err("mismatched macro delimiter", tk);
+      i++;
+    }
+    return this.err("unterminated macro group", open);
+  }
+
+  splitTopLevel(toks: Tok[], isSep: (t: Tok) => boolean): Tok[][] {
+    const out: Tok[][] = [];
+    let cur: Tok[] = [];
+    let depth = 0;
+    for (const t of toks) {
+      if (depth === 0 && isSep(t)) { out.push(cur); cur = []; continue; }
+      if (t.t === "(" || t.t === "[" || t.t === "{") depth++;
+      else if (t.t === ")" || t.t === "]" || t.t === "}") depth--;
+      cur.push(t);
+    }
+    out.push(cur);
+    return out;
+  }
+
+  macroEls(toks: Tok[]): any[] {
+    const els: any[] = [];
+    let i = 0;
+    while (i < toks.length) {
+      const t = toks[i];
+      if (t.t === "$" && toks[i + 1]?.t === "(") {
+        let depth = 0;
+        let j = i + 1;
+        for (; j < toks.length; j++) {
+          const tt = toks[j].t;
+          if (tt === "(") depth++;
+          else if (tt === ")") { depth--; if (depth === 0) break; }
+        }
+        if (j >= toks.length) this.err("unterminated macro repetition", t);
+        const sub = this.macroEls(toks.slice(i + 2, j));
+        let k = j + 1;
+        let sep: Tok | null = null;
+        let min = 0;
+        let max = Infinity;
+        if (toks[k]?.t === "*") { k++; }
+        else if (toks[k]?.t === "+") { min = 1; k++; }
+        else if (toks[k]?.t === "?") { max = 1; k++; }
+        else if (toks[k + 1]?.t === "*") { sep = toks[k]; k += 2; }
+        else if (toks[k + 1]?.t === "+") { sep = toks[k]; min = 1; k += 2; }
+        else if (toks[k + 1]?.t === "?") { sep = toks[k]; max = 1; k += 2; }
+        else this.err("expected '*', '+' or '?' after macro repetition", toks[k] ?? t);
+        els.push({ kind: "rep", sub, sep, min, max });
+        i = k;
+        continue;
+      }
+      if (t.t === "$" && toks[i + 1]?.t === "id") {
+        const vname = this.name(toks[i + 1]);
+        let frag = "tt";
+        let adv = 2;
+        if (toks[i + 2]?.t === ":" && toks[i + 3]?.t === "id") { frag = this.name(toks[i + 3]); adv = 4; }
+        els.push({ kind: "var", name: vname, frag });
+        i += adv;
+        continue;
+      }
+      els.push({ kind: "lit", tok: t });
+      i++;
+    }
+    return els;
+  }
+
+  parseMacroRules(): any {
+    this.next(); // macro_rules
+    this.expect("!");
+    const nameTok = this.expect("id");
+    const name = this.name(nameTok);
+    const { inner, end } = this.captureGroupAt(this.i);
+    this.i = end;
+    const armToksList = this.splitTopLevel(inner, (t) => t.t === ";").filter((a) => a.length > 0);
+    const unwrapGroup = (toks: Tok[]): Tok[] => {
+      if (toks.length >= 2) {
+        const open = toks[0].t;
+        const closeFor: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+        if (closeFor[open] && toks[toks.length - 1].t === closeFor[open]) {
+          let depth = 0;
+          let wraps = true;
+          for (let i = 0; i < toks.length; i++) {
+            const tt = toks[i].t;
+            if (tt === "(" || tt === "[" || tt === "{") depth++;
+            else if (tt === ")" || tt === "]" || tt === "}") { depth--; if (depth === 0 && i < toks.length - 1) { wraps = false; break; } }
+          }
+          if (wraps && depth === 0) return toks.slice(1, -1);
+        }
+      }
+      return toks;
+    };
+    const arms = armToksList.map((armToks) => {
+      const halves = this.splitTopLevel(armToks, (t) => t.t === "=>");
+      if (halves.length !== 2) this.err("macro arm must look like `pattern => expansion`", nameTok);
+      const patToks = unwrapGroup(halves[0]);
+      const expToks = unwrapGroup(halves[1]);
+      return { pat: this.macroEls(patToks), exp: this.macroEls(expToks), patText: this.toksText(patToks), expText: this.toksText(expToks) };
+    });
+    if (!arms.length) this.err("macro_rules needs at least one arm", nameTok);
+    this.macros.set(name, arms);
+    return { k: "macro_rules", name, arms: arms.map((a) => ({ pat: a.patText, exp: a.expText })), sp: span(nameTok) };
+  }
+
+  macroParseable(slice: Tok[], kind: string): boolean {
+    try {
+      const last = slice[slice.length - 1];
+      const eofTok: Tok = { t: "eof", v: null, s: last?.e ?? 0, e: last?.e ?? 0, line: last?.line ?? 1, col: last?.col ?? 1 };
+      const sub = new Parser([...slice, eofTok], this.lex);
+      sub.macros = this.macros;
+      sub.macroDepth = this.macroDepth;
+      if (kind === "ty") sub.parseType();
+      else sub.parseExpr();
+      return sub.i >= slice.length;
+    } catch { return false; }
+  }
+  macroBalanced(toks: Tok[]): boolean {
+    let d = 0;
+    for (const t of toks) {
+      if (t.t === "(" || t.t === "[" || t.t === "{") d++;
+      else if (t.t === ")" || t.t === "]" || t.t === "}") { d--; if (d < 0) return false; }
+    }
+    return d === 0;
+  }
+  collectRepVars(el: any, fn: (name: string) => void): void {
+    if (el.kind === "var") fn(el.name);
+    else if (el.kind === "rep") for (const s of el.sub) this.collectRepVars(s, fn);
+  }
+  cloneBinds(b: Map<string, { one?: Tok[]; many: Tok[][] }>): Map<string, { one?: Tok[]; many: Tok[][] }> {
+    const out = new Map<string, { one?: Tok[]; many: Tok[][] }>();
+    for (const [k, v] of b) out.set(k, { one: v.one ? [...v.one] : undefined, many: v.many.map((x) => [...x]) });
+    return out;
+  }
+  matchPrefixAll(els: any[], input: Tok[], start: number, binds: Map<string, { one?: Tok[]; many: Tok[][] }>): { ii: number; binds: Map<string, { one?: Tok[]; many: Tok[][] }> }[] {
+    const out: { ii: number; binds: Map<string, { one?: Tok[]; many: Tok[][] }> }[] = [];
+    const rec = (ei: number, ii: number, b: Map<string, { one?: Tok[]; many: Tok[][] }>): void => {
+      if (out.length >= 32) return;
+      if (ei === els.length) { out.push({ ii, binds: b }); return; }
+      const el = els[ei];
+      if (el.kind === "lit") {
+        if (ii < input.length && this.macroTokEq(el.tok, input[ii])) rec(ei + 1, ii + 1, b);
+        return;
+      }
+      if (el.kind === "var") {
+        const frag: string = el.frag;
+        const bindOne = (slice: Tok[], nextIi: number) => {
+          const nb = this.cloneBinds(b);
+          const prev = nb.get(el.name);
+          nb.set(el.name, { one: slice, many: prev?.many ?? [] });
+          rec(ei + 1, nextIi, nb);
+        };
+        if (frag === "ident") {
+          if (input[ii]?.t === "id") bindOne([input[ii]], ii + 1);
+          return;
+        }
+        if (frag === "literal") {
+          const t = input[ii];
+          if (t && (t.t === "num" || t.t === "str" || t.t === "char" || t.t === "true" || t.t === "false")) bindOne([t], ii + 1);
+          return;
+        }
+        if (frag === "block") {
+          const t = input[ii];
+          if (t?.t === "{") {
+            let depth = 0;
+            for (let j = ii; j < input.length; j++) {
+              const tt = input[j].t;
+              if (tt === "{") depth++;
+              else if (tt === "}") { depth--; if (depth === 0) { bindOne(input.slice(ii, j + 1), j + 1); return; } }
+            }
+          }
+          return;
+        }
+        if (frag === "tt") {
+          if (ii < input.length) bindOne([input[ii]], ii + 1);
+          return;
+        }
+        // expr/ty fragments must parse as a complete expression/type over the
+        // captured slice (so `$e:expr` stops at a top-level comma, like Rust);
+        // stmt/item/unknown fragments capture any balanced token slice.
+        if (frag === "expr" || frag === "ty") {
+          for (let len = 1; len <= input.length - ii; len++) {
+            const slice = input.slice(ii, ii + len);
+            if (!this.macroBalanced(slice)) continue;
+            if (!this.macroParseable(slice, frag)) continue;
+            bindOne(slice, ii + len);
+            if (out.length >= 32) return;
+          }
+          return;
+        }
+        for (let len = input.length - ii; len >= 1; len--) {
+          const slice = input.slice(ii, ii + len);
+          if (!this.macroBalanced(slice)) continue;
+          bindOne(slice, ii + len);
+          if (out.length >= 32) return;
+        }
+        return;
+      }
+      // repetition
+      const recRep = (count: number, ii2: number, b2: Map<string, { one?: Tok[]; many: Tok[][] }>): void => {
+        if (out.length >= 32) return;
+        if (count >= el.min) rec(ei + 1, ii2, b2);
+        if (count >= el.max) return;
+        let startIi = ii2;
+        if (count > 0 && el.sep) {
+          if (!(ii2 < input.length && this.macroTokEq(el.sep, input[ii2]))) return;
+          startIi = ii2 + 1;
+        }
+        const subs = this.matchPrefixAll(el.sub, input, startIi, this.cloneBinds(b2));
+        for (const s of subs) {
+          if (s.ii === startIi) continue;
+          const nb = this.cloneBinds(s.binds);
+          for (const subEl of el.sub) {
+            this.collectRepVars(subEl, (vname) => {
+              const v = nb.get(vname);
+              if (v?.one) {
+                const prev = b2.get(vname);
+                const many = [...(prev?.many ?? []), v.one];
+                nb.set(vname, { many });
+              }
+            });
+          }
+          recRep(count + 1, s.ii, nb);
+          if (out.length >= 32) return;
+        }
+      };
+      recRep(0, ii, b);
+      return;
+    };
+    rec(0, start, binds);
+    return out;
+  }
+  substituteEls(els: any[], binds: Map<string, { one?: Tok[]; many: Tok[][] }>): Tok[] {
+    const out: Tok[] = [];
+    for (const el of els) {
+      if (el.kind === "lit") { out.push(el.tok); continue; }
+      if (el.kind === "var") {
+        const v = binds.get(el.name);
+        if (v?.one) { out.push(...v.one); continue; }
+        if (v?.many?.length) { out.push(...v.many[0]); continue; }
+        this.err(`macro variable $${el.name} was not captured`);
+      }
+      // repetition
+      const varNames: string[] = [];
+      for (const s of el.sub) this.collectRepVars(s, (n) => { if (!varNames.includes(n)) varNames.push(n); });
+      let count = 0;
+      for (const n of varNames) count = Math.max(count, binds.get(n)?.many?.length ?? 0);
+      for (let idx = 0; idx < count; idx++) {
+        if (idx > 0 && el.sep) out.push(el.sep);
+        const child = this.cloneBinds(binds);
+        for (const n of varNames) {
+          const many = binds.get(n)?.many ?? [];
+          child.set(n, { one: many[idx] ?? [], many: [] });
+        }
+        out.push(...this.substituteEls(el.sub, child));
+      }
+    }
+    return out;
+  }
+  expandMacro(name: string): boolean {
+    if (this.macroDepth > 64) this.err("macro expansion limit exceeded (recursive macro?)");
+    const bangIdx = this.i;
+    const nameIdx = bangIdx - 1;
+    let start = nameIdx;
+    while (start >= 2 && this.toks[start - 1].t === "::" && this.toks[start - 2].t === "id") start -= 2;
+    const openTok = this.toks[bangIdx + 1];
+    if (!openTok || (openTok.t !== "(" && openTok.t !== "[" && openTok.t !== "{")) return false;
+    const { inner, end } = this.captureGroupAt(bangIdx + 1);
+    const arms = this.macros.get(name);
+    if (!arms) return false;
+    for (const arm of arms) {
+      const res = this.matchPrefixAll(arm.pat, inner, 0, new Map());
+      const full = res.find((r) => r.ii === inner.length);
+      if (full) {
+        const expanded = this.substituteEls(arm.exp, full.binds);
+        this.toks.splice(start, end - start, ...expanded);
+        this.i = start;
+        return true;
+      }
+    }
+    return this.err(`no arm of macro '${name}' matched the invocation`, this.toks[bangIdx]);
+  }
   // ---- attributes: #[total] #![total] #[derive(Drop, Clone)] ----
   parseAttrs(): string[] {
     const attrs: string[] = [];
@@ -206,6 +513,19 @@ export class Parser {
   parseItem(attrs: string[]): any {
     const t = this.peek();
     const pubTok = this.eat("pub");
+    if (this.atId("macro_rules") && this.peek(1).t === "!") return this.parseMacroRules();
+    if (this.peek().t === "id" && this.peek(1).t === "!" && this.macros.has(this.name(this.peek()))) {
+      const nm = this.name(this.peek());
+      this.next();
+      this.macroDepth++;
+      try {
+        if (this.expandMacro(nm)) {
+          const item = this.parseItem(attrs);
+          this.eat(";");
+          return item;
+        }
+      } finally { this.macroDepth--; }
+    }
     if (this.at("fn") || (this.atId("async") && this.peek(1).t === "fn")) return this.parseFn(attrs, !!pubTok, false);
     if (this.at("struct")) return this.parseStruct(attrs, !!pubTok);
     if (this.at("enum")) return this.parseEnum(attrs, !!pubTok);
@@ -943,6 +1263,12 @@ export class Parser {
     // macro call: println!(...) / vec![...] / prove!{...}
     if (t.t === "!") {
       const name = parts[parts.length - 1];
+      if (this.macros.has(name)) {
+        this.macroDepth++;
+        try {
+          if (this.expandMacro(name)) return this.parsePrimary();
+        } finally { this.macroDepth--; }
+      }
       this.next();
       const dt = this.peek();
       if (name === "prove" && dt.t === "{") {

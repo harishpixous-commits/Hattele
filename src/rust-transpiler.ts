@@ -1200,6 +1200,7 @@ thread_local! {
     static __HT_PATH: RefCell<Option<String>> = RefCell::new(None);
     static __HT_MODE: RefCell<String> = RefCell::new("auto".to_string());
     static __HT_RENDER_DEPTH: Cell<i64> = Cell::new(0);
+    static __HT_SSR_ROOT: RefCell<Option<V>> = RefCell::new(None);
 }
 fn __ht_field_get(v: &V, field: &str) -> Option<V> {
     if let V::Obj(o) = v {
@@ -1704,7 +1705,136 @@ fn __ht_render_to_string(fnval: &V) -> V {
     __HT_RENDER_DEPTH.with(|d| d.set(d.get() - 1));
     V::Str(__ht_html(&view))
 }
-fn __ht_mount_or_hydrate(fnval: &V) -> V { __ht_render_to_string(fnval) }
+fn __ht_mount_or_hydrate(fnval: &V) -> V {
+    let out = __ht_render_to_string(fnval);
+    __HT_SSR_ROOT.with(|r| { let mut b = r.borrow_mut(); if b.is_none() { *b = Some(fnval.clone()); } });
+    out
+}
+// ---- AOT SSR HTTP server (no Bun needed at runtime) ----
+fn __ht_ssr_render(path: &str) -> String {
+    __HT_PATH.with(|p| *p.borrow_mut() = Some(__ht_norm_path(path)));
+    let root = __HT_SSR_ROOT.with(|r| r.borrow().clone());
+    match root {
+        Some(f) => __as_str(&__ht_render_to_string(&f)),
+        None => String::new(),
+    }
+}
+fn __ht_ssr_ctype(path: &str) -> &'static str {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".html") || lower.ends_with(".htm") { "text/html; charset=utf-8" }
+    else if lower.ends_with(".css") { "text/css; charset=utf-8" }
+    else if lower.ends_with(".js") || lower.ends_with(".mjs") { "text/javascript; charset=utf-8" }
+    else if lower.ends_with(".json") { "application/json" }
+    else if lower.ends_with(".svg") { "image/svg+xml" }
+    else if lower.ends_with(".png") { "image/png" }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+    else if lower.ends_with(".gif") { "image/gif" }
+    else if lower.ends_with(".webp") { "image/webp" }
+    else if lower.ends_with(".ico") { "image/x-icon" }
+    else if lower.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else if lower.ends_with(".woff2") { "font/woff2" }
+    else { "application/octet-stream" }
+}
+fn __ht_ssr_html_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+fn __ht_ssr_respond(target: &str, dir: &Option<std::path::PathBuf>, title: &str) -> ((u16, &'static str), &'static str, Vec<u8>, bool) {
+    let path_only = match target.find('?') { Some(i) => &target[..i], None => target };
+    let decoded = __ht_decode(path_only);
+    if decoded == "/favicon.ico" { return ((204, "No Content"), "text/plain; charset=utf-8", Vec::new(), false); }
+    if decoded == "/app.mjs" {
+        if let Some(d) = dir {
+            if let Ok(bytes) = std::fs::read(d.join("app.mjs")) {
+                return ((200, "OK"), "text/javascript; charset=utf-8", bytes, true);
+            }
+        }
+        return ((404, "Not Found"), "text/plain; charset=utf-8", b"app.mjs not found".to_vec(), false);
+    }
+    if decoded != "/" && decoded != "/index.html" {
+        let rel_parts: Vec<String> = decoded.split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+        let bad = rel_parts.iter().any(|p| p == ".." || p == ".") || decoded.ends_with("server.mjs") || decoded.ends_with("index.html") || decoded.ends_with(".ht");
+        if !bad {
+            if let Some(d) = dir {
+                let mut cand = d.clone();
+                for p in &rel_parts { cand.push(p); }
+                if cand.is_file() {
+                    if let Ok(bytes) = std::fs::read(&cand) {
+                        return ((200, "OK"), __ht_ssr_ctype(&decoded), bytes, false);
+                    }
+                }
+            }
+        }
+    }
+    let ssr = __ht_ssr_render(target);
+    let head = format!("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n</head>\n<body>\n<div id=\"app\">", __ht_ssr_html_esc(title));
+    let tail = "</div>\n<script type=\"module\" src=\"/app.mjs\"></script>\n</body>\n</html>\n";
+    let html = format!("{}{}{}", head, ssr, tail);
+    ((200, "OK"), "text/html; charset=utf-8", html.into_bytes(), true)
+}
+fn __ht_ssr_arg(args: &[String], name: &str) -> Option<String> {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == name { return Some(args[i + 1].clone()); }
+        i += 1;
+    }
+    None
+}
+fn __ht_serve_ssr(default_port: i64, title: &str) {
+    use std::io::{Read, Write};
+    let args: Vec<String> = std::env::args().collect();
+    let port: u16 = __ht_ssr_arg(&args, "--port").and_then(|s| s.parse::<u16>().ok())
+        .or_else(|| std::env::var("PORT").ok().and_then(|s| s.parse::<u16>().ok()))
+        .unwrap_or(default_port as u16);
+    let host = __ht_ssr_arg(&args, "--host").unwrap_or_else(|| "127.0.0.1".to_string());
+    let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|x| x.to_path_buf()));
+    let listener = match std::net::TcpListener::bind((host.as_str(), port)) {
+        Ok(l) => l,
+        Err(e) => { eprintln!("hattele ssr server: cannot bind {}:{}: {}", host, port, e); std::process::exit(1); }
+    };
+    let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    println!("hattele ssr server listening on http://{}:{}", host, actual);
+    let _ = std::io::stdout().flush();
+    for incoming in listener.incoming() {
+        let mut stream = match incoming { Ok(s) => s, Err(_) => continue };
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.windows(4).any(|w| w == &b"\r\n\r\n"[..]) { break; }
+                    if buf.len() > 131072 { break; }
+                }
+                Err(_) => break,
+            }
+        }
+        if buf.is_empty() { continue; }
+        let req = String::from_utf8_lossy(&buf);
+        let first = req.lines().next().unwrap_or("");
+        let mut it = first.split_whitespace();
+        let method = it.next().unwrap_or("GET").to_string();
+        let target = it.next().unwrap_or("/").to_string();
+        let (status, ctype, body, no_store) = __ht_ssr_respond(&target, &dir, title);
+        let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n", status.0, status.1, ctype, body.len());
+        if no_store { head.push_str("Cache-Control: no-store\r\n"); }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        if method != "HEAD" { let _ = stream.write_all(&body); }
+        let _ = stream.flush();
+    }
+}
 fn __multipart_parse(body: &str, boundary: &str) -> V {
     let delim = format!("--{}", boundary);
     let text = body.to_string();
@@ -4276,8 +4406,9 @@ interface RFnCtx {
 interface RLoop { label: string; resValue: boolean; incVar?: string }
 type Resolved = { kind: "local"; rust: string; cell: boolean; ty: string } | { kind: "cap"; idx: number; cell: boolean };
 
-export function transpileRust(program: any, checker: any): string {
-  return new RustTranspiler(program, checker).emit();
+export interface RustTranspileOptions { ssrServe?: { title: string; port: number } }
+export function transpileRust(program: any, checker: any, opts?: RustTranspileOptions): string {
+  return new RustTranspiler(program, checker, opts ?? {}).emit();
 }
 
 class RustTranspiler {
@@ -4294,7 +4425,7 @@ class RustTranspiler {
   mainRust: string | null = null;
   mainParams = 0;
 
-  constructor(public program: any, public checker: any) {
+  constructor(public program: any, public checker: any, public opts: RustTranspileOptions = {}) {
     this.collectFns(program.items ?? []);
   }
 
@@ -4338,7 +4469,11 @@ class RustTranspiler {
     parts.push(this.genCallFn());
     if (this.mainRust) {
       const callArgs = this.mainParams > 0 ? "vec![__args_v()]" : "vec![]";
-      parts.push(`fn main() { ${this.mainRust}(${callArgs}, vec![]); }`);
+      if (this.opts.ssrServe) {
+        parts.push(`fn main() { ${this.mainRust}(${callArgs}, vec![]); __ht_serve_ssr(${this.opts.ssrServe.port}, ${JSON.stringify(this.opts.ssrServe.title)}); }`);
+      } else {
+        parts.push(`fn main() { ${this.mainRust}(${callArgs}, vec![]); }`);
+      }
     }
     return parts.join("\n\n") + "\n";
   }

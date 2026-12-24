@@ -925,6 +925,15 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
       mkdirSync(out, { recursive: true });
       writeFileSync(join(out, "app.mjs"), js);
       writeFileSync(join(out, "index.html"), htmlShell('<script src="./app.mjs" type="module"></script>'));
+      if (flags.aot) {
+        const { transpileRust } = await import("./rust-transpiler.ts");
+        const rs = transpileRust(res.program, res.checker!, { ssrServe: { title, port: 3000 } });
+        const exe = join(out, process.platform === "win32" ? "server.exe" : "server");
+        const code = await buildAotBinary(rs, exe, res.hash + "-ssr");
+        if (code !== 0) return 1;
+        console.log(`built ${out}/app.mjs + index.html + ${basename(exe)} (SSR web app, AOT server, ${res.hash})`);
+        return 0;
+      }
       writeFileSync(join(out, "server.mjs"), makeSsrServerSource(title));
       console.log(`built ${out}/app.mjs + index.html + server.mjs (SSR web app, ${res.hash})`);
       return 0;

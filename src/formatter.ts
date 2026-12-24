@@ -113,6 +113,10 @@ export function formatItem(item: any, level: number): string {
       return `${pad}${out}mod ${item.name};`;
     case "use":
       return `${pad}use ${item.path.join("::")};`;
+    case "macro_rules": {
+      const arms = (item.arms ?? []).map((a: any) => `${ind(level + 1)}(${a.pat}) => { ${a.exp} };`).join("\n");
+      return `${pad}${out}macro_rules! ${item.name} {\n${arms}\n${pad}}`;
+    }
     default:
       return `${pad}// unsupported item ${item.k}`;
   }

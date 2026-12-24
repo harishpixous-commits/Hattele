@@ -603,9 +603,9 @@ export class HtRuntime {
       const method = String(q.method ?? "GET").toUpperCase();
       let out: string;
       if (method === "GET" || method === "HEAD") {
-        out = String(execFileSync("curl", ["-sS", "-f", "-m", "15", url], { encoding: "utf8" }));
+        out = String(execFileSync("curl", ["-sS", "-f", "-m", "15", url], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
       } else {
-        out = String(execFileSync("curl", ["-sS", "-f", "-m", "15", "-X", method, "-H", "content-type: text/plain; charset=utf-8", "--data-binary", String(q.body ?? ""), url], { encoding: "utf8" }));
+        out = String(execFileSync("curl", ["-sS", "-f", "-m", "15", "-X", method, "-H", "content-type: text/plain; charset=utf-8", "--data-binary", String(q.body ?? ""), url], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
       }
       q.errSig.set("");
       if (q.isJson) {

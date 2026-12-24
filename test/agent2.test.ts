@@ -145,6 +145,77 @@ describe("hattele lock / audit / semver / registry", () => {
   }, 120000);
 });
 
+describe("macro_rules user macros", () => {
+  const SRC = `
+macro_rules! twice {
+    ($e:expr) => { $e + $e };
+}
+macro_rules! sum_all {
+    () => { 0 };
+    ($e:expr) => { $e };
+    ($e:expr, $($rest:expr),*) => { $e + sum_all!($($rest),*) };
+}
+macro_rules! make_getter {
+    ($name:ident, $field:ident) => { fn $name() -> i64 { 42 } };
+}
+make_getter!(answer, value);
+fn main() {
+    println!("{} {} {} {}", twice!(21), sum_all!(1, 2, 3, 4), sum_all!(), answer());
+}
+`;
+  test("expression, recursive repetition, and item macros expand identically (VM + native)", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const { transpile } = await import("../src/transpiler.ts");
+    const { runSource } = await import("./helpers.ts");
+    const vmOut = runSource(SRC).stdout;
+    expect(vmOut).toBe("42 10 0 42\n");
+    const res = compileSource(SRC);
+    if (!res.ok || !res.program || !res.checker) throw new Error("compile failed: " + JSON.stringify(res.diagnostics));
+    const dir = tmpDir();
+    const f = join(dir, "m.mjs");
+    writeFileSync(f, transpile(res.program, res.checker));
+    try {
+      const r = spawnSync(process.execPath, ["run", f], { encoding: "utf8", cwd: dir });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe(vmOut);
+    } finally { safeRm(dir); }
+  }, 60000);
+
+  test("non-matching invocation and runaway recursion are compile errors, not hangs", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const bad = compileSource(`
+macro_rules! one {
+    (1) => { 10 };
+}
+fn main() { println!("{}", one!(2)); }
+`);
+    expect(bad.ok).toBe(false);
+    expect(bad.parseError?.msg ?? "").toContain("no arm of macro 'one'");
+    const boom = compileSource(`
+macro_rules! boom {
+    () => { boom!() };
+}
+fn main() { boom!(); }
+`);
+    expect(boom.ok).toBe(false);
+    expect(boom.parseError?.msg ?? "").toContain("macro expansion limit");
+  }, 60000);
+
+  test("formatter round-trips macro_rules definitions idempotently", () => {
+    const dir = tmpDir();
+    const file = join(dir, "m.ht");
+    writeFileSync(file, SRC);
+    try {
+      expect(spawnCli(["fmt", file], dir).status).toBe(0);
+      const once = readFileSync(file, "utf8");
+      expect(once).toContain("macro_rules! twice");
+      expect(spawnCli(["fmt", file, "--check"], dir).status).toBe(0);
+      expect(spawnCli(["fmt", file], dir).status).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe(once);
+    } finally { safeRm(dir); }
+  }, 60000);
+});
+
 describe("hattele watch", () => {
   test("re-checks on change: ok -> FAILED -> ok", async () => {
     const dir = tmpDir();

@@ -2407,22 +2407,22 @@ export class VM {
       case "mount": case "hydrate": return this.ht.mountOrHydrate(args[0], args[1]);
       case "render_to_string": return this.ht.renderToString(args[0]);
       case "http_get": {
-        try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }))]); }
         catch (e: any) { return makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
       }
       case "http_post": {
-        try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(args[2] ?? "text/plain"), "--data-binary", String(args[1] ?? ""), String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(args[2] ?? "text/plain"), "--data-binary", String(args[1] ?? ""), String(args[0] ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }))]); }
         catch (e: any) { return makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
       }
       case "http_get_async": {
         let r: any;
-        try { r = makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        try { r = makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }))]); }
         catch (e: any) { r = makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
         return { $t: "Future", value: r };
       }
       case "http_post_async": {
         let r: any;
-        try { r = makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(args[2] ?? "text/plain"), "--data-binary", String(args[1] ?? ""), String(args[0] ?? "")], { encoding: "utf8" }))]); }
+        try { r = makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", "-X", "POST", "-H", "content-type: " + String(args[2] ?? "text/plain"), "--data-binary", String(args[1] ?? ""), String(args[0] ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }))]); }
         catch (e: any) { r = makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }
         return { $t: "Future", value: r };
       }
