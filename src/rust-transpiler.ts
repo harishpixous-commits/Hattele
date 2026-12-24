@@ -10,6 +10,10 @@
 // errors) - use --native there. --target wasm compiles the same prelude
 // for wasm32-wasip1 (socket/process calls limited by the WASI host).
 
+// Marks the end of the prelude in emitted Rust so the CLI can compile the
+// prelude once into a cached rlib and link each program against it.
+export const RUST_PRELUDE_MARKER = "// __HT_PRELUDE_END__";
+
 const RUST_PRELUDE = String.raw`
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -32,6 +36,22 @@ enum V {
 }
 struct Obj { name: String, variant: bool, fields: Vec<(String, V)>, items: Vec<V> }
 struct Closure { id: usize, caps: Vec<V> }
+
+// Dispatch + closure tables live in the generated program crate. The prelude
+// calls them through this hook so it can be compiled into a reusable rlib.
+type __HtDispatchFn = fn(&V, &str, Vec<V>) -> Option<V>;
+type __HtCallFn = fn(usize, Vec<V>, Vec<V>) -> V;
+struct __HtHooks { dispatch: __HtDispatchFn, call: __HtCallFn }
+static __HT_HOOKS: std::sync::OnceLock<__HtHooks> = std::sync::OnceLock::new();
+fn __ht_install(dispatch: __HtDispatchFn, call: __HtCallFn) {
+    let _ = __HT_HOOKS.set(__HtHooks { dispatch, call });
+}
+fn __ht_dispatch(recv: &V, name: &str, args: Vec<V>) -> Option<V> {
+    match __HT_HOOKS.get() { Some(h) => (h.dispatch)(recv, name, args), None => None }
+}
+fn __ht_call(id: usize, args: Vec<V>, caps: Vec<V>) -> V {
+    match __HT_HOOKS.get() { Some(h) => (h.call)(id, args, caps), None => __trap("runtime hook not installed", 0) }
+}
 
 fn __trap(msg: &str, line: i64) -> ! {
     let _ = writeln!(std::io::stderr(), "error: {} (line {})", msg, line);
@@ -4010,7 +4030,7 @@ fn __mod_int(a: &V, b: &V, line: i64) -> V {
     V::Int(__as_i64(a, line).wrapping_rem(y))
 }
 fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
-    if let Some(v) = __dispatch_method(recv, name, args.clone()) { return v; }
+    if let Some(v) = __ht_dispatch(recv, name, args.clone()) { return v; }
     if matches!(recv, V::Map(_)) { return __map_method(recv, name, args, line); }
     if __type_name(recv) == "HashSet" { return __set_method(recv, name, args, line); }
     let arg = |i: usize| args.get(i).cloned().unwrap_or(V::Null);
@@ -4449,7 +4469,7 @@ fn __call_value(cal: &V, args: Vec<V>) -> V {
     match cal {
         V::Closure(c) => {
             let (id, caps) = (c.id, c.caps.clone());
-            __call_fn(id, args, caps)
+            __ht_call(id, args, caps)
         }
         _ => __trap("attempt to call a non-function value", 0),
     }
@@ -4547,6 +4567,28 @@ interface RLoop { label: string; resValue: boolean; incVar?: string }
 type Resolved = { kind: "local"; rust: string; cell: boolean; ty: string } | { kind: "cap"; idx: number; cell: boolean };
 
 export interface RustTranspileOptions { ssrServe?: { title: string; port: number } }
+
+// Split an emitted Rust program into prelude + program body (null if no marker).
+export function splitRustPrelude(rs: string): { prelude: string; program: string } | null {
+  const cut = "\n" + RUST_PRELUDE_MARKER + "\n";
+  const i = rs.indexOf(cut);
+  if (i < 0) return null;
+  return { prelude: rs.slice(0, i), program: rs.slice(i + cut.length) };
+}
+
+// Turn the prelude into a library crate source: every top-level item is public
+// so a program crate can `use ht_prelude::*;`.
+export function rustPreludeLibrarySource(prelude: string): string {
+  const lines = prelude.split("\n").map((ln) =>
+    /^(fn|struct|enum|const|static|type|use|trait|mod) /.test(ln) ? "pub " + ln : ln,
+  );
+  return ["#![allow(warnings)]", ...lines].join("\n") + "\n";
+}
+
+// Program crate source that links against the precompiled prelude rlib.
+export function rustProgramSource(program: string): string {
+  return "#![allow(warnings)]\nextern crate ht_prelude;\nuse ht_prelude::*;\n\n" + program;
+}
 export function transpileRust(program: any, checker: any, opts?: RustTranspileOptions): string {
   return new RustTranspiler(program, checker, opts ?? {}).emit();
 }
@@ -4601,7 +4643,7 @@ class RustTranspiler {
   }
 
   emit(): string {
-    const parts: string[] = [RUST_PRELUDE.trimEnd()];
+    const parts: string[] = [RUST_PRELUDE.trimEnd(), RUST_PRELUDE_MARKER];
     for (const f of this.fnList) parts.push(this.genFn(f.node, f.rustName, f.owner));
     const closureIds = [...this.closureFns.keys()].sort((a, b) => a - b);
     for (const id of closureIds) parts.push(this.closureFns.get(id)!);
@@ -4609,10 +4651,11 @@ class RustTranspiler {
     parts.push(this.genCallFn());
     if (this.mainRust) {
       const callArgs = this.mainParams > 0 ? "vec![__args_v()]" : "vec![]";
+      const install = "__ht_install(__dispatch_method, __call_fn); ";
       if (this.opts.ssrServe) {
-        parts.push(`fn main() { ${this.mainRust}(${callArgs}, vec![]); __ht_serve_ssr(${this.opts.ssrServe.port}, ${JSON.stringify(this.opts.ssrServe.title)}); }`);
+        parts.push(`fn main() { ${install}${this.mainRust}(${callArgs}, vec![]); __ht_serve_ssr(${this.opts.ssrServe.port}, ${JSON.stringify(this.opts.ssrServe.title)}); }`);
       } else {
-        parts.push(`fn main() { ${this.mainRust}(${callArgs}, vec![]); }`);
+        parts.push(`fn main() { ${install}${this.mainRust}(${callArgs}, vec![]); }`);
       }
     }
     return parts.join("\n\n") + "\n";

@@ -29,7 +29,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
   return m.transpile;
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
-import { cpSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, extname, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
@@ -687,6 +687,46 @@ function findRustc(): { cmd: string; toolchainArg: string } | null {
   return null;
 }
 
+type RustcInfo = { cmd: string; toolchainArg: string };
+
+function rustcVersion(found: RustcInfo): string {
+  try {
+    const r = spawnSync(found.cmd, [...(found.toolchainArg ? [found.toolchainArg] : []), "--version"], { encoding: "utf8" });
+    return String(r.stdout ?? "").trim() || "unknown";
+  } catch { return "unknown"; }
+}
+
+// Compile the Rust prelude once into a cached rlib keyed by rustc version,
+// target triple, panic mode and prelude source. Later builds link against it.
+function ensureRustPreludeRlib(found: RustcInfo, prelude: string, libSource: string, triple: string | null | undefined, panicAbort: boolean): string | null {
+  const cacheRoot = process.env.HATTELE_AOT_CACHE || join(homedir(), ".hattele", "cache", "aot");
+  const key = sha256(["v1", rustcVersion(found), triple ?? "host", panicAbort ? "abort" : "unwind", prelude].join("\n"));
+  const dir = join(cacheRoot, key);
+  const rlib = join(dir, "libht_prelude.rlib");
+  if (existsSync(rlib)) return rlib;
+  try {
+    mkdirSync(dir, { recursive: true });
+    const srcFile = join(dir, "ht_prelude.rs");
+    const tmpRlib = join(dir, `libht_prelude-${process.pid}-${Date.now()}.rlib`);
+    writeFileSync(srcFile, libSource);
+    const args = [
+      ...(found.toolchainArg ? [found.toolchainArg] : []),
+      "--edition", "2021", "--crate-type", "rlib", "--crate-name", "ht_prelude",
+      "-O", "-C", "opt-level=2", "-C", "codegen-units=1", "-C", "strip=debuginfo",
+      ...(panicAbort ? ["-C", "panic=abort"] : []),
+      ...(triple ? ["--target", triple] : []),
+      srcFile, "-o", tmpRlib,
+    ];
+    const r = spawnSync(found.cmd, args, { stdio: "inherit" });
+    if (r.status !== 0 || !existsSync(tmpRlib)) {
+      try { rmSync(tmpRlib, { force: true }); } catch { /* best effort */ }
+      return null;
+    }
+    try { renameSync(tmpRlib, rlib); } catch { try { rmSync(tmpRlib, { force: true }); } catch { /* another build won */ } }
+    return existsSync(rlib) ? rlib : null;
+  } catch { return null; }
+}
+
 async function buildAotBinary(rsSource: string, out: string, hash: string, triple?: string | null): Promise<number> {
   const tmpDir = join(process.cwd(), ".hattele-build");
   mkdirSync(tmpDir, { recursive: true });
@@ -697,7 +737,36 @@ async function buildAotBinary(rsSource: string, out: string, hash: string, tripl
     process.stderr.write("error: AOT compile requires rustc on PATH (install Rust via https://rustup.rs) or use --target rust to emit source only\n");
     return 1;
   }
-  const baseArgs = [...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "lto=fat", "-C", "codegen-units=1", "-C", "strip=symbols", `--remap-path-prefix=${tmpDir}=.`, ...(triple ? ["--target", triple] : [])];
+  const { splitRustPrelude, rustPreludeLibrarySource, rustProgramSource } = await import("./rust-transpiler.ts");
+  const split = process.env.HATTELE_NO_CACHE ? null : splitRustPrelude(rsSource);
+  const common = [
+    "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "codegen-units=1", "-C", "strip=symbols",
+    `--remap-path-prefix=${tmpDir}=.`, ...(triple ? ["--target", triple] : []),
+  ];
+  if (split) {
+    // Fast path: link the program against the cached prelude rlib (no LTO).
+    const mainFile = join(tmpDir, `aot-${hash}-main.rs`);
+    writeFileSync(mainFile, rustProgramSource(split.program));
+    const libSource = rustPreludeLibrarySource(split.prelude);
+    for (const panicAbort of [true, false]) {
+      const rlib = ensureRustPreludeRlib(found, split.prelude, libSource, triple, panicAbort);
+      if (!rlib) continue;
+      const args = [
+        ...(found.toolchainArg ? [found.toolchainArg] : []), ...common,
+        ...(panicAbort ? ["-C", "panic=abort"] : []),
+        "--extern", `ht_prelude=${rlib}`, mainFile, "-o", out,
+      ];
+      const r = spawnSync(found.cmd, args, { stdio: "inherit" });
+      if (r.status === 0) return 0;
+    }
+    // Fast path failed (prelude compile or program link): fall through to a
+    // full single-file compile, which is always available as a fallback.
+  }
+  const baseArgs = [
+    ...(found.toolchainArg ? [found.toolchainArg] : []), "--edition", "2021", "-O", "-C", "opt-level=2",
+    "-C", "lto=fat", "-C", "codegen-units=1", "-C", "strip=symbols",
+    `--remap-path-prefix=${tmpDir}=.`, ...(triple ? ["--target", triple] : []),
+  ];
   let r = spawnSync(found.cmd, [...baseArgs, "-C", "panic=abort", rsFile, "-o", out], { stdio: "inherit" });
   if (r.status !== 0) {
     r = spawnSync(found.cmd, [...baseArgs, rsFile, "-o", out], { stdio: "inherit" });

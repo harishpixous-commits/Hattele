@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { runSource } from "./helpers.ts";
@@ -83,6 +83,57 @@ describe("AOT native backend (rustc)", () => {
       rmSync(dir, { recursive: true, force: true });
       // runSource() above executes write_file("aot-out.txt") in the test process cwd
       try { unlinkSync(join(import.meta.dir, "..", "aot-out.txt")); } catch { /* best effort */ }
+    }
+  }, 300000);
+
+  test("prelude rlib cache: cold build creates it, warm build reuses it, HATTELE_NO_CACHE still builds", () => {
+    if (!HAS_RUSTC) return;
+    const dir = join(tmpdir(), `hattele-aot-rlib-${process.pid}`);
+    const cache = join(dir, "cache");
+    const stale = join(dir, "nocache");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "p.ht");
+    writeFileSync(file, `fn main() { println!("{}", 40 + 2); }`);
+    const exe = join(dir, exeName);
+    const findRlibs = (root: string): string[] => {
+      const out: string[] = [];
+      const walk = (d: string) => {
+        if (!existsSync(d)) return;
+        for (const e of readdirSync(d, { withFileTypes: true })) {
+          const p = join(d, e.name);
+          if (e.isDirectory()) walk(p);
+          else if (e.name.endsWith(".rlib")) out.push(p);
+        }
+      };
+      walk(root);
+      return out.sort();
+    };
+    const build = (env: Record<string, string>, out: string) => spawnSync(
+      process.execPath, ["run", CLI, "build", file, "--aot", "-o", out],
+      { encoding: "utf8", cwd: dir, env: { ...process.env, ...env } },
+    );
+    try {
+      // Build 1 (cold): compiles the prelude once into the cache dir.
+      const r1 = build({ HATTELE_AOT_CACHE: cache }, exe);
+      expect(r1.status).toBe(0);
+      const rlibs1 = findRlibs(cache);
+      expect(rlibs1.length).toBeGreaterThan(0);
+      const mtimes = rlibs1.map((p) => statSync(p).mtimeMs);
+      expect(spawnSync(exe, [], { encoding: "utf8" }).stdout).toBe("42\n");
+      // Build 2 (warm): reuses the same rlib without recompiling it.
+      const r2 = build({ HATTELE_AOT_CACHE: cache }, exe);
+      expect(r2.status).toBe(0);
+      expect(findRlibs(cache)).toEqual(rlibs1);
+      expect(rlibs1.map((p) => statSync(p).mtimeMs)).toEqual(mtimes);
+      expect(spawnSync(exe, [], { encoding: "utf8" }).stdout).toBe("42\n");
+      // HATTELE_NO_CACHE=1: single-file build, no cache writes.
+      const out2 = join(dir, "nocache-" + exeName);
+      const r3 = build({ HATTELE_AOT_CACHE: stale, HATTELE_NO_CACHE: "1" }, out2);
+      expect(r3.status).toBe(0);
+      expect(findRlibs(stale)).toEqual([]);
+      expect(spawnSync(out2, [], { encoding: "utf8" }).stdout).toBe("42\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 300000);
 });
