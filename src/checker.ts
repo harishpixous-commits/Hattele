@@ -1832,8 +1832,14 @@ export class Checker {
         case "+": return a + b; case "-": return a - b; case "*": return a * b;
         case "/": return b === 0 ? null : Math.trunc(a / b);
         case "%": return b === 0 ? null : a % b;
-        case "<<": return a << b; case ">>": return a >> b;
-        case "&": return a & b; case "|": return a | b; case "^": return a ^ b;
+        case "<<": return b >= 0 && b <= 62 ? a * 2 ** b : null;
+        case ">>": return b >= 0 && b <= 62 ? Math.floor(a / 2 ** b) : null;
+        case "&": case "|": case "^": {
+          if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return null;
+          const r = e.op === "&" ? BigInt(a) & BigInt(b) : e.op === "|" ? BigInt(a) | BigInt(b) : BigInt(a) ^ BigInt(b);
+          const n = Number(r);
+          return Number.isSafeInteger(n) ? n : null;
+        }
       }
     }
     if (e.k === "cast") return this.constEval(e.expr, seen);
@@ -2404,8 +2410,25 @@ export class Checker {
             }
             return W;
           }
-          case "<<": return b.lo >= 0 && isFinite(b.hi) ? { lo: a.lo >= 0 ? a.lo << Math.floor(b.lo) : -Infinity, hi: a.hi >= 0 && a.hi < 2 ** 53 ? a.hi * 2 ** Math.floor(b.hi) : Infinity } : W;
-          case ">>": return b.lo >= 0 ? { lo: Math.floor(a.lo / 2 ** b.hi), hi: Math.floor(a.hi / 2 ** Math.max(0, b.lo)) } : W;
+          case "<<": {
+            if (b.lo < 0) return W;
+            // Exact shift-as-multiply bounds (JS << is 32-bit and wraps — never use it here).
+            const pLo = 2 ** Math.floor(b.lo);
+            const pHi = 2 ** Math.floor(b.hi);
+            const ps = [a.lo * pLo, a.lo * pHi, a.hi * pLo, a.hi * pHi].filter((x) => !Number.isNaN(x));
+            if (!ps.length) return W;
+            return { lo: Math.min(...ps), hi: Math.max(...ps) };
+          }
+          case ">>": {
+            if (b.lo < 0) return W;
+            // Arithmetic shift = floor(a / 2^k); clamp k at 62 (within the exact-integer
+            // envelope a huge shift saturates to 0/-1, which clamping reproduces).
+            const kLo = Math.min(62, Math.floor(b.lo));
+            const kHi = Math.min(62, Math.floor(b.hi));
+            const ps = [a.lo / 2 ** kLo, a.lo / 2 ** kHi, a.hi / 2 ** kLo, a.hi / 2 ** kHi].filter((x) => !Number.isNaN(x));
+            if (!ps.length) return W;
+            return { lo: Math.floor(Math.min(...ps)), hi: Math.floor(Math.max(...ps)) };
+          }
           case "&": case "|": case "^": return W;
           default: return { lo: 0, hi: 1 };
         }

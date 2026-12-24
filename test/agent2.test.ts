@@ -380,6 +380,66 @@ describe("UI editor example (jemacs-inspired, pure Hattele frontend)", () => {
   }, 60000);
 });
 
+describe("shift interval bounds (exact arithmetic, no JS 32-bit <<)", () => {
+  test("x << 40 proves the exact product where JS << would wrap", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const res = compileSource(`
+      fn f(x: i64) -> i64 requires { x == 1 } ensures { result == 1099511627776 } { x << 40 }
+      fn main() { println!("{}", f(1)); }
+    `);
+    const ens = res.obligations.filter((o) => o.kind === "ensures");
+    expect(ens.length).toBeGreaterThan(0);
+    expect(ens.every((o) => o.status === "proved")).toBe(true);
+  }, 60000);
+
+  test("const bitwise/shift folding matches the VM (BigInt semantics)", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const out = runSource(`
+      const BIG: i64 = (1 << 40) + 5;
+      fn main() {
+        println!("{}", BIG);
+        println!("{}", (1 << 40) + 5);
+        println!("{}", -8 >> 2);
+        println!("{}", 5000000000 & 4294967295);
+      }`).stdout;
+    expect(out).toBe("1099511627781\n1099511627781\n-2\n705032704\n");
+  }, 60000);
+});
+
+describe("proof certificates", () => {
+  test("build + verify round-trip, tamper and source-drift detection, HMAC", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const { buildCertificate, sourceHashOf, verifyCertificate } = await import("../src/certify.ts");
+    const src = `
+      fn g(x: i64) -> i64 requires { x >= -10 && x <= 10 } ensures { result == 0 } { x * x - x * x }
+      fn main() { println!("{}", g(3)); }
+    `;
+    const res = compileSource(src);
+    const summary = {
+      proved: res.obligations.filter((o) => o.status === "proved").length,
+      failed: res.obligations.filter((o) => o.status === "failed").length,
+      unknown: res.obligations.filter((o) => o.status === "unknown").length,
+      total: res.obligations.length,
+    };
+    const hash = sourceHashOf(src);
+    const cert = buildCertificate({ sourceHash: hash, obligations: res.obligations, summary, hatteleVersion: "test", signKey: "sekret" });
+    expect(cert.complete).toBe(summary.failed === 0 && summary.unknown === 0);
+    expect(cert.hmacSha256).toMatch(/^[0-9a-f]{64}$/);
+    const ok = verifyCertificate(cert, { sourceHash: hash, obligations: res.obligations, summary }, "sekret");
+    expect(ok.ok).toBe(true);
+    // wrong key
+    expect(verifyCertificate(cert, { sourceHash: hash, obligations: res.obligations, summary }, "wrong").ok).toBe(false);
+    // no key for a signed cert
+    expect(verifyCertificate(cert, { sourceHash: hash, obligations: res.obligations, summary }).problems.join(" ")).toContain("HATTELE_CERT_KEY");
+    // tampered status
+    const tampered = JSON.parse(JSON.stringify(cert));
+    tampered.obligations[0].status = tampered.obligations[0].status === "proved" ? "failed" : "proved";
+    expect(verifyCertificate(tampered, { sourceHash: hash, obligations: res.obligations, summary }, "sekret").ok).toBe(false);
+    // source drift
+    expect(verifyCertificate(cert, { sourceHash: sourceHashOf(src + "\n"), obligations: res.obligations, summary }, "sekret").problems.join(" ")).toContain("source hash mismatch");
+  }, 60000);
+});
+
 describe("hattele watch", () => {
   test("re-checks on change: ok -> FAILED -> ok", async () => {
     const dir = tmpDir();
