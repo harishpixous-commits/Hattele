@@ -2534,20 +2534,34 @@ export class Checker {
     }
   }
 
+  // Exact safe-integer multiply for the symbolic prover: returns null when the
+  // exact product leaves 2^53-1 (where JS numbers stop being exact integers).
+  // Proofs must never depend on floating-point rounding.
+  linMul(a: number, b: number): number | null {
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return null;
+    const p = BigInt(a) * BigInt(b);
+    if (p > 9007199254740991n || p < -9007199254740991n) return null;
+    return Number(p);
+  }
+
   linForm(e: any): { c: number; terms: Map<string, number>; atoms: Map<string, any> } | null {
     if (!e || typeof e !== "object") return null;
     if (e.k === "name") {
       const key = "v:" + e.name;
       return { c: 0, terms: new Map([[key, 1]]), atoms: new Map([[key, e]]) };
     }
-    if (e.k === "lit" && (e.litKind === "int" || e.litKind === "num") && Number.isInteger(e.v)) {
+    if (e.k === "lit" && (e.litKind === "int" || e.litKind === "num") && Number.isSafeInteger(e.v)) {
       return { c: e.v, terms: new Map(), atoms: new Map() };
     }
     if (e.k === "unary" && e.op === "-") {
       const f = this.linForm(e.expr);
       if (!f) return null;
+      if (!Number.isSafeInteger(-f.c)) return null;
       f.c = -f.c;
-      for (const [k, v] of f.terms) f.terms.set(k, -v);
+      for (const [k, v] of f.terms) {
+        if (!Number.isSafeInteger(-v)) return null;
+        f.terms.set(k, -v);
+      }
       return f;
     }
     if (e.k === "binary" && (e.op === "+" || e.op === "-")) {
@@ -2557,11 +2571,14 @@ export class Checker {
       const sgn = e.op === "+" ? 1 : -1;
       for (const [k, v] of B.terms) {
         const nv = (A.terms.get(k) ?? 0) + sgn * v;
+        if (!Number.isSafeInteger(nv)) return null;
         if (nv === 0) A.terms.delete(k);
         else A.terms.set(k, nv);
       }
       for (const [k, v] of B.atoms) if (!A.atoms.has(k)) A.atoms.set(k, v);
-      A.c += sgn * B.c;
+      const nc = A.c + sgn * B.c;
+      if (!Number.isSafeInteger(nc)) return null;
+      A.c = nc;
       return A;
     }
     if (e.k === "binary" && e.op === "*") {
@@ -2570,11 +2587,21 @@ export class Checker {
       if (A && B) {
         const aConst = A.terms.size === 0;
         const bConst = B.terms.size === 0;
-        if (aConst && bConst) return { c: A.c * B.c, terms: new Map(), atoms: new Map() };
+        if (aConst && bConst) {
+          const pc = this.linMul(A.c, B.c);
+          if (pc === null) return null;
+          return { c: pc, terms: new Map(), atoms: new Map() };
+        }
         const scale = (f: any, k: number) => {
+          const kc = this.linMul(k, f.c);
+          if (kc === null) return null;
           const terms = new Map<string, number>();
-          for (const [key, v] of f.terms) { const nv = k * v; if (nv !== 0) terms.set(key, nv); }
-          return { c: k * f.c, terms, atoms: f.atoms as Map<string, any> };
+          for (const [key, v] of f.terms) {
+            const nv = this.linMul(k, v);
+            if (nv === null) return null;
+            if (nv !== 0) terms.set(key, nv);
+          }
+          return { c: kc, terms, atoms: f.atoms as Map<string, any> };
         };
         if (aConst) return scale(B, A.c);
         if (bConst) return scale(A, B.c);
@@ -2602,20 +2629,32 @@ export class Checker {
       const ty = (side as any)?._ty;
       if (typeof ty === "string" && family(ty) === "float") return null;
     }
+    // Safe bounds are exact safe integers or infinities; anything else (NaN or
+    // a rounded value past 2^53) aborts the proof instead of risking unsoundness.
+    const safeBound = (x: number): boolean => x === Infinity || x === -Infinity || Number.isSafeInteger(x);
+    const mulBound = (coef: number, b: number): number | null => {
+      if (b === Infinity) return coef > 0 ? Infinity : -Infinity;
+      if (b === -Infinity) return coef > 0 ? -Infinity : Infinity;
+      return this.linMul(coef, b);
+    };
     const L = this.linForm(l);
     const R = this.linForm(r);
     if (!L || !R) return null;
+    if (!Number.isSafeInteger(L.c) || !Number.isSafeInteger(R.c)) return null;
     const terms = new Map<string, number>(L.terms);
     const atoms = new Map<string, any>(L.atoms);
     for (const [k, v] of R.atoms) if (!atoms.has(k)) atoms.set(k, v);
     for (const [k, v] of R.terms) {
       const nv = (terms.get(k) ?? 0) - v;
+      if (!Number.isSafeInteger(nv)) return null;
       if (nv === 0) terms.delete(k);
       else terms.set(k, nv);
     }
     let lo = L.c - R.c;
     let hi = L.c - R.c;
+    if (!Number.isSafeInteger(lo)) return null;
     for (const [key, coef] of terms) {
+      if (!Number.isSafeInteger(coef)) return null;
       let iv: Interval;
       if (key.startsWith("v:")) {
         iv = env.get(key.slice(2)) ?? { lo: -Infinity, hi: Infinity };
@@ -2624,8 +2663,12 @@ export class Checker {
         if (!atomExpr) return null;
         iv = this.evalInterval(atomExpr, env, lenMap, excl);
       }
-      if (coef > 0) { lo += coef * iv.lo; hi += coef * iv.hi; }
-      else { lo += coef * iv.hi; hi += coef * iv.lo; }
+      if (!safeBound(iv.lo) || !safeBound(iv.hi)) return null;
+      const a = coef > 0 ? mulBound(coef, iv.lo) : mulBound(coef, iv.hi);
+      const b = coef > 0 ? mulBound(coef, iv.hi) : mulBound(coef, iv.lo);
+      if (a === null || b === null) return null;
+      lo += a; hi += b;
+      if (!safeBound(lo) || !safeBound(hi)) return null;
     }
     switch (op) {
       case ">=": return lo >= 0 ? true : hi < 0 ? false : null;

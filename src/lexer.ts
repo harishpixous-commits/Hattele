@@ -58,6 +58,12 @@ export class Lexer {
       if (f !== undefined) tok.f = f;
       out.push(tok);
     };
+    // Integer literals must stay inside the checked i64 envelope
+    // (+/-9007199254740991) so parsing never silently rounds a value.
+    const pushInt = (v: number, s: number, sl: number, sc: number) => {
+      if (!Number.isSafeInteger(v)) throw new LexError("integer literal out of range: exact integers are limited to +/-9007199254740991 (use a float for larger values)", s, sl, sc);
+      push("num", v, s, sl, sc, false);
+    };
 
     while (i < n) {
       const ch = src[i];
@@ -116,19 +122,19 @@ export class Lexer {
           i += 2; col += 2;
           const start = i;
           while (i < n) { const c = src.charCodeAt(i); if ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c === 95) { i++; col++; } else break; }
-          push("num", parseInt(src.slice(start, i).replace(/_/g, ""), 16), s, sl, sc, false);
+          pushInt(parseInt(src.slice(start, i).replace(/_/g, ""), 16), s, sl, sc);
           continue;
         }
         if (ch === "0" && (src[i + 1] === "o" || src[i + 1] === "O")) {
           i += 2; col += 2; const start = i;
           while (i < n) { const c = src.charCodeAt(i); if ((c >= 48 && c <= 55) || c === 95) { i++; col++; } else break; }
-          push("num", parseInt(src.slice(start, i).replace(/_/g, ""), 8), s, sl, sc, false);
+          pushInt(parseInt(src.slice(start, i).replace(/_/g, ""), 8), s, sl, sc);
           continue;
         }
         if (ch === "0" && (src[i + 1] === "b" || src[i + 1] === "B")) {
           i += 2; col += 2; const start = i;
           while (i < n) { const c = src.charCodeAt(i); if (c === 48 || c === 49 || c === 95) { i++; col++; } else break; }
-          push("num", parseInt(src.slice(start, i).replace(/_/g, ""), 2), s, sl, sc, false);
+          pushInt(parseInt(src.slice(start, i).replace(/_/g, ""), 2), s, sl, sc);
           continue;
         }
         while (i < n) {
@@ -156,7 +162,8 @@ export class Lexer {
         let suffix = "";
         while (i < n) { const c = src.charCodeAt(i); if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) { suffix += src[i]; i++; col++; } else break; }
         const text = src.slice(s, i - suffix.length).replace(/_/g, "");
-        push("num", isFloat ? parseFloat(text) : parseInt(text, 10), s, sl, sc, isFloat);
+        if (isFloat) push("num", parseFloat(text), s, sl, sc, true);
+        else pushInt(parseInt(text, 10), s, sl, sc);
         continue;
       }
 

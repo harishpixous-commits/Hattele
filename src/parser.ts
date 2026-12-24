@@ -192,7 +192,9 @@ export class Parser {
       sub.macroDepth = this.macroDepth;
       if (kind === "ty") sub.parseType();
       else sub.parseExpr();
-      return sub.i >= slice.length;
+      // The whole slice must parse, not only a prefix: `twice!(2)` must not
+      // capture `twice` as an expr fragment and leave `!` dangling.
+      return sub.i >= slice.length && sub.peek().t === "eof";
     } catch { return false; }
   }
   macroBalanced(toks: Tok[]): boolean {
@@ -337,7 +339,7 @@ export class Parser {
     }
     return out;
   }
-  expandMacro(name: string): boolean {
+  expandMacro(name: string, exprPos = false): boolean {
     if (this.macroDepth > 64) this.err("macro expansion limit exceeded (recursive macro?)");
     const bangIdx = this.i;
     const nameIdx = bangIdx - 1;
@@ -353,7 +355,14 @@ export class Parser {
       const full = res.find((r) => r.ii === inner.length);
       if (full) {
         const expanded = this.substituteEls(arm.exp, full.binds);
-        this.toks.splice(start, end - start, ...expanded);
+        let body = expanded;
+        if (exprPos) {
+          // Brace-wrap expression expansions like Rust's delimited expansion:
+          // `twice!(2) * 3` is `(2 + 2) * 3`, and `{ let y = 1; y }` works.
+          const mk = (t: string): Tok => ({ t, v: null, s: openTok.s, e: openTok.e, line: openTok.line, col: openTok.col });
+          body = [mk("{"), ...expanded, mk("}")];
+        }
+        this.toks.splice(start, end - start, ...body);
         this.i = start;
         return true;
       }
@@ -1266,7 +1275,7 @@ export class Parser {
       if (this.macros.has(name)) {
         this.macroDepth++;
         try {
-          if (this.expandMacro(name)) return this.parsePrimary();
+          if (this.expandMacro(name, true)) return this.parsePrimary();
         } finally { this.macroDepth--; }
       }
       this.next();

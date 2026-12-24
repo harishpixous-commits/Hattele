@@ -214,6 +214,22 @@ fn main() { boom!(); }
       expect(readFileSync(file, "utf8")).toBe(once);
     } finally { safeRm(dir); }
   }, 60000);
+
+  test("expression macros keep Rust precedence, nest, and allow statement blocks", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const src = `
+macro_rules! twice { ($e:expr) => { $e + $e }; }
+macro_rules! blocky { () => { let y = 5; y * 2 }; }
+fn main() { println!("{} {} {} {}", twice!(2) * 3, -twice!(3), twice!(twice!(2)), blocky!()); }
+`;
+    expect(runSource(src).stdout).toBe("12 -6 8 10\n");
+    const item = `
+macro_rules! make { ($n:ident) => { fn $n() -> i64 { 7 } }; }
+make!(seven);
+fn main() { println!("{}", seven()); }
+`;
+    expect(runSource(item).stdout).toBe("7\n");
+  }, 60000);
 });
 
 describe("symbolic linear prover (cancellation identities)", () => {
@@ -240,6 +256,19 @@ describe("symbolic linear prover (cancellation identities)", () => {
     expect(ens.length).toBeGreaterThan(0);
     expect(ens.some((o) => o.status === "unknown")).toBe(true);
     expect(ens.every((o) => o.status !== "proved")).toBe(true);
+  }, 60000);
+
+  test("near-envelope integers: exact proofs still work, out-of-range literals are rejected", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const ok = compileSource(`
+      fn f(x: i64, y: i64, z: i64) -> i64 requires { x == 9007199254740990 && y == 1 && z == 9007199254740991 } ensures { x + y == z } { 0 }
+    `);
+    const ens = ok.obligations.filter((o) => o.kind === "ensures");
+    expect(ens.every((o) => o.status === "proved")).toBe(true);
+    // A literal past 2^53-1 would be rounded by a JS number; reject it instead.
+    const bad = compileSource(`fn main() { println!("{}", 9007199254740993); }`);
+    expect(bad.ok).toBe(false);
+    expect(String(bad.parseError?.msg ?? "")).toContain("integer literal out of range");
   }, 60000);
 });
 
