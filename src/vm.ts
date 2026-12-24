@@ -1245,6 +1245,164 @@ const __browserOnlyMsgs: Record<string, string> = {
   dom_attr: "dom_attr()", dom_on: "dom_on()", dom_remove: "dom_remove()", dom_append: "dom_append()", web_fetch: "web_fetch()",
 };
 
+// ---- channels + thread spawn (tokio-style mpsc over shared memory) ----
+export function chanEncode(v: any): any {
+  if (v === null || v === undefined) return null;
+  const t = typeof v;
+  if (t === "string" || t === "boolean") return v;
+  if (t === "number") {
+    if (!Number.isFinite(v)) throw new Error("chan_send: non-finite numbers are not serializable");
+    return v;
+  }
+  if (Array.isArray(v)) return { $chan: "arr", items: v.map((x) => chanEncode(x)) };
+  if (v instanceof Map) return { $chan: "map", entries: [...v].map(([k, val]) => [chanEncode(k), chanEncode(val)]) };
+  if (v instanceof Set) return { $chan: "set", items: [...v].map((x) => chanEncode(x)) };
+  if (t === "object") {
+    if ("$fn" in v) throw new Error("chan_send: closures are not channel-serializable");
+    if ("$v" in v) {
+      const fields: Record<string, any> = {};
+      for (const k of Object.keys(v)) if (k !== "$v" && k !== "a") fields[k] = chanEncode(v[k]);
+      return { $chan: "var", name: v.$v, args: (v.a ?? []).map((x: any) => chanEncode(x)), fields };
+    }
+    if ("$t" in v) {
+      const fields: Record<string, any> = {};
+      for (const k of Object.keys(v)) if (k !== "$t") fields[k] = chanEncode(v[k]);
+      return { $chan: "struct", name: v.$t, fields };
+    }
+    if ("$cell" in v) return chanEncode(v.v);
+    const fields: Record<string, any> = {};
+    for (const k of Object.keys(v)) fields[k] = chanEncode(v[k]);
+    return { $chan: "obj", fields };
+  }
+  throw new Error(`chan_send: values of type ${t} are not channel-serializable`);
+}
+export function chanDecode(o: any): any {
+  if (o === null || typeof o !== "object") return o;
+  if (Array.isArray(o)) return o.map((x) => chanDecode(x));
+  const kind = (o as any).$chan;
+  if (kind === "arr") return (o as any).items.map((x: any) => chanDecode(x));
+  if (kind === "map") return new Map((o as any).entries.map(([k, v]: any) => [chanDecode(k), chanDecode(v)]));
+  if (kind === "set") return new Set((o as any).items.map((x: any) => chanDecode(x)));
+  if (kind === "var") {
+    const rec: any = { $v: (o as any).name, a: ((o as any).args ?? []).map((x: any) => chanDecode(x)) };
+    for (const [k, v] of Object.entries((o as any).fields ?? {})) rec[k] = chanDecode(v);
+    return rec;
+  }
+  if (kind === "struct") {
+    const rec: any = { $t: (o as any).name };
+    for (const [k, v] of Object.entries((o as any).fields ?? {})) rec[k] = chanDecode(v);
+    return rec;
+  }
+  if (kind === "obj") {
+    const rec: any = {};
+    for (const [k, v] of Object.entries((o as any).fields ?? {})) rec[k] = chanDecode(v);
+    return rec;
+  }
+  return o;
+}
+export interface ChanShared { sab: SharedArrayBuffer; hdr: Int32Array; lens: Int32Array; data: Uint8Array }
+export const CHAN_CAP = 32;
+export const CHAN_SLOT = 8192;
+const CHAN_DATA_OFF = 1024;
+export function chanViews(sab: SharedArrayBuffer): ChanShared {
+  return { sab, hdr: new Int32Array(sab, 0, 64), lens: new Int32Array(sab, 256, CHAN_CAP), data: new Uint8Array(sab, CHAN_DATA_OFF) };
+}
+export function makeChanShared(): ChanShared {
+  return chanViews(new SharedArrayBuffer(CHAN_DATA_OFF + CHAN_CAP * CHAN_SLOT));
+}
+function chanLock(sh: ChanShared): void {
+  for (;;) {
+    if (Atomics.compareExchange(sh.hdr, 4, 0, 1) === 0) return;
+    Atomics.wait(sh.hdr, 4, 1, 1);
+  }
+}
+function chanUnlock(sh: ChanShared): void {
+  Atomics.store(sh.hdr, 4, 0);
+  Atomics.notify(sh.hdr, 4);
+}
+export function chanPush(sh: ChanShared, bytes: Uint8Array): void {
+  if (bytes.length > CHAN_SLOT) throw new Error(`chan_send: message too large (${bytes.length} bytes, channel slot ${CHAN_SLOT})`);
+  chanLock(sh);
+  try {
+    while (Atomics.load(sh.hdr, 0) >= CHAN_CAP) {
+      if (Atomics.load(sh.hdr, 1) === 1) throw new Error("chan_send on closed channel");
+      chanUnlock(sh);
+      Atomics.wait(sh.hdr, 0, CHAN_CAP, 5);
+      chanLock(sh);
+    }
+    if (Atomics.load(sh.hdr, 1) === 1) throw new Error("chan_send on closed channel");
+    const w = Atomics.load(sh.hdr, 2);
+    const slot = w % CHAN_CAP;
+    sh.lens[slot] = bytes.length;
+    sh.data.set(bytes, slot * CHAN_SLOT);
+    Atomics.store(sh.hdr, 2, w + 1);
+    Atomics.add(sh.hdr, 0, 1);
+    Atomics.notify(sh.hdr, 0);
+  } finally {
+    chanUnlock(sh);
+  }
+}
+export function chanPop(sh: ChanShared, timeoutMs: number): Uint8Array | null {
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+  for (;;) {
+    chanLock(sh);
+    try {
+      const count = Atomics.load(sh.hdr, 0);
+      if (count > 0) {
+        const r = Atomics.load(sh.hdr, 3);
+        const slot = r % CHAN_CAP;
+        const len = sh.lens[slot];
+        const out = sh.data.slice(slot * CHAN_SLOT, slot * CHAN_SLOT + len);
+        Atomics.store(sh.hdr, 3, r + 1);
+        Atomics.add(sh.hdr, 0, -1);
+        Atomics.notify(sh.hdr, 0);
+        return out;
+      }
+      if (Atomics.load(sh.hdr, 1) === 1) return null;
+      if (timeoutMs === 0) return null;
+      if (deadline && Date.now() >= deadline) return null;
+    } finally {
+      chanUnlock(sh);
+    }
+    const waitMs = deadline ? Math.min(5, Math.max(1, deadline - Date.now())) : 5;
+    Atomics.wait(sh.hdr, 0, Atomics.load(sh.hdr, 0), waitMs);
+  }
+}
+let _workerEntryPath: string | null = null;
+function vmWorkerEntry(): string {
+  if (_workerEntryPath) return _workerEntryPath;
+  const vmUrl = new URL("./vm.ts", import.meta.url).href;
+  const dir = pathJoin(process.cwd(), ".hattele-native");
+  mkdirSync(dir, { recursive: true });
+  const p = pathJoin(dir, "vm-worker.mjs");
+  const code = `import { VM, deserializeBundle, chanEncode } from ${JSON.stringify(vmUrl)};
+self.onmessage = (e) => {
+  const d = e.data;
+  const hdr = new Int32Array(d.sab, 0, 4);
+  const data = new Uint8Array(d.sab, 16);
+  const writeResult = (flag, text) => {
+    const bytes = new TextEncoder().encode(text);
+    const n = Math.min(bytes.length, data.length);
+    data.set(bytes.subarray(0, n));
+    hdr[1] = n;
+    Atomics.store(hdr, 0, flag);
+    Atomics.notify(hdr, 0);
+  };
+  try {
+    const bundle = deserializeBundle(d.ser);
+    const vm = new VM(bundle, d.opts || {});
+    const r = vm.invokeSync(d.fnIdx, d.args || [], d.caps || []);
+    writeResult(1, JSON.stringify(chanEncode(r)));
+  } catch (err) {
+    writeResult(2, String((err && err.message) || err));
+  }
+};
+`;
+  writeFileSync(p, code);
+  _workerEntryPath = p;
+  return p;
+}
+
 export class VM {
   byName = new Map<string, CompiledFn>();
   stdout = "";
@@ -1317,6 +1475,41 @@ export class VM {
     const mainFn = this.bundle.functions[this.bundle.main];
     const args: any[] = mainFn.params.length ? [this.opts.args ?? []] : [];
     return this.invokeSync(this.bundle.main, args, []);
+  }
+
+  spawnWorker(cal: any): any {
+    const WorkerCtor = (globalThis as any).Worker;
+    if (typeof WorkerCtor !== "function") throw new Error("spawn requires a Worker-capable runtime (Bun)");
+    const entry = vmWorkerEntry();
+    const sab = new SharedArrayBuffer(16 + 65536);
+    const hdr = new Int32Array(sab, 0, 4);
+    const worker = new WorkerCtor(entry);
+    worker.onmessage = () => { /* results arrive via the shared result buffer */ };
+    worker.onerror = (e: any) => {
+      if (Atomics.load(hdr, 0) === 0) {
+        const bytes = new TextEncoder().encode(String(e?.message ?? "worker failed to start"));
+        const data = new Uint8Array(sab, 16);
+        const n = Math.min(bytes.length, data.length);
+        data.set(bytes.subarray(0, n));
+        hdr[1] = n;
+        Atomics.store(hdr, 0, 2);
+        Atomics.notify(hdr, 0);
+      }
+    };
+    worker.postMessage({
+      ser: serializeBundle(this.bundle),
+      fnIdx: cal.$fn,
+      args: [],
+      caps: cal.caps ?? [],
+      sab,
+      opts: {
+        denyNet: !!this.opts.denyNet, denyFs: !!this.opts.denyFs,
+        denyFsWrite: !!this.opts.denyFsWrite, denyExec: !!this.opts.denyExec,
+        maxSteps: this.maxSteps, timeoutMs: this.opts.timeoutMs ?? 0,
+        maxMemoryBytes: this.opts.maxMemoryBytes ?? 0, release: this.release,
+      },
+    });
+    return { $t: "Thread", worker, sab, hdr };
   }
 
   invokeCallable(cal: any, args: any[]): any {
@@ -2406,6 +2599,61 @@ export class VM {
       case "query_json": return this.ht.queryJson(args[0]);
       case "mount": case "hydrate": return this.ht.mountOrHydrate(args[0], args[1]);
       case "render_to_string": return this.ht.renderToString(args[0]);
+      case "channel_new": return { $t: "Chan", ...makeChanShared() };
+      case "chan_send": {
+        const c = args[0];
+        if (!c || typeof c !== "object" || c.$t !== "Chan") return this.trap("chan_send() expects a Chan from channel_new()", fn, ip);
+        let bytes: Uint8Array;
+        try { bytes = new TextEncoder().encode(JSON.stringify(chanEncode(args[1]))); }
+        catch (e: any) { return this.trap(String(e?.message ?? e), fn, ip); }
+        try { chanPush(c as ChanShared, bytes); } catch (e: any) { return this.trap(String(e?.message ?? e), fn, ip); }
+        return null;
+      }
+      case "chan_recv": {
+        const c = args[0];
+        if (!c || typeof c !== "object" || c.$t !== "Chan") return this.trap("chan_recv() expects a Chan from channel_new()", fn, ip);
+        const bytes = chanPop(c as ChanShared, -1);
+        if (!bytes) return this.trap("chan_recv on closed channel", fn, ip);
+        return chanDecode(JSON.parse(new TextDecoder().decode(bytes)));
+      }
+      case "chan_try_recv": {
+        const c = args[0];
+        if (!c || typeof c !== "object" || c.$t !== "Chan") return this.trap("chan_try_recv() expects a Chan from channel_new()", fn, ip);
+        const bytes = chanPop(c as ChanShared, 0);
+        return bytes ? makeVariant("Some", [chanDecode(JSON.parse(new TextDecoder().decode(bytes)))]) : makeVariant("None", []);
+      }
+      case "chan_recv_timeout": {
+        const c = args[0];
+        if (!c || typeof c !== "object" || c.$t !== "Chan") return this.trap("chan_recv_timeout() expects a Chan from channel_new()", fn, ip);
+        const bytes = chanPop(c as ChanShared, Math.max(0, Math.trunc(Number(args[1]) || 0)));
+        return bytes ? makeVariant("Some", [chanDecode(JSON.parse(new TextDecoder().decode(bytes)))]) : makeVariant("None", []);
+      }
+      case "chan_close": {
+        const c = args[0];
+        if (c && typeof c === "object" && c.$t === "Chan") {
+          Atomics.store((c as ChanShared).hdr, 1, 1);
+          Atomics.notify((c as ChanShared).hdr, 0);
+        }
+        return null;
+      }
+      case "spawn": {
+        const cal = args[0];
+        if (!cal || typeof cal !== "object" || !("$fn" in cal)) return this.trap("spawn() expects a closure", fn, ip);
+        try { return makeVariant("Ok", [this.spawnWorker(cal)]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "thread_join": {
+        const th = args[0];
+        if (!th || typeof th !== "object" || th.$t !== "Thread") return this.trap("thread_join() expects a Thread from spawn()", fn, ip);
+        const hdr: Int32Array = th.hdr;
+        while (Atomics.load(hdr, 0) === 0) Atomics.wait(hdr, 0, 0, 50);
+        const flag = Atomics.load(hdr, 0);
+        const text = new TextDecoder().decode(new Uint8Array(th.sab, 16, hdr[1]));
+        try { th.worker?.terminate?.(); } catch { /* ignore */ }
+        if (flag === 2) return makeVariant("Err", [text]);
+        try { return makeVariant("Ok", [chanDecode(JSON.parse(text))]); }
+        catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
       case "http_get": {
         try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }))]); }
         catch (e: any) { return makeVariant("Err", [e?.stdout ? String(e.stdout) : String(e?.message ?? e)]); }

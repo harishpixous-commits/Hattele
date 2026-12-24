@@ -68,6 +68,7 @@ export const NATIVES = [
   "style", "scoped",
   "route", "router", "link", "navigate", "route_path", "router_mode",
   "query_fetch", "query_json", "mount", "hydrate", "render_to_string",
+  "channel_new", "chan_send", "chan_recv", "chan_try_recv", "chan_recv_timeout", "chan_close", "spawn", "thread_join",
 ] as const;
 export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 

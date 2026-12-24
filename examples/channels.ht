@@ -1,0 +1,25 @@
+fn producer(c: Chan) {
+    let mut i: i64 = 1;
+    while i <= 100 {
+        chan_send(c, i);
+        i += 1;
+    }
+    chan_close(c);
+}
+
+fn main() {
+    let c = channel_new();
+    spawn(|| producer(c)).unwrap();
+    let mut total: i64 = 0;
+    loop {
+        match chan_recv_timeout(c, 5000) {
+            Some(v) => {
+                total += v;
+            },
+            None => {
+                break;
+            },
+        }
+    }
+    println!("{}", total);
+}

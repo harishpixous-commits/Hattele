@@ -55,7 +55,7 @@ export function typeArgsOf(t: string): string[] {
 export function isUnknown(t: string): boolean {
   return !t || t === "unknown" || /^[A-Z]$/.test(t) || /^[A-Z][A-Za-z0-9]*$/.test(t) && !KNOWN_TYPES.has(t);
 }
-const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool", "HashSet", "Tcp", "TcpListener", "Udp", "Pg", "My"]);
+const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool", "HashSet", "Tcp", "TcpListener", "Udp", "Pg", "My", "Chan", "Thread", "Signal", "View", "Effect", "Event", "Query"]);
 export function family(t: string): "int" | "float" | "bool" | "str" | "char" | "unit" | "other" | "unknown" {
   const b = baseType(t);
   if (isUnknown(t) || t === "unknown") return "unknown";
@@ -449,7 +449,7 @@ export class Checker {
     if (t.startsWith("&mut")) return false;
     if (t.startsWith("&")) return true;
     const bt0 = baseType(t);
-    if (bt0 === "Signal" || bt0 === "Query" || bt0 === "Effect" || bt0 === "View" || bt0 === "Route") return true;
+    if (bt0 === "Signal" || bt0 === "Query" || bt0 === "Effect" || bt0 === "View" || bt0 === "Route" || bt0 === "Chan") return true;
     const f = family(t);
     if (f === "int" || f === "float" || f === "bool" || f === "char" || f === "unit") return true;
     if (t === "range") return true;
@@ -1100,6 +1100,25 @@ export class Checker {
       if (e.args[1]) this.infer(e.args[1], "unknown", scopes, ctx);
       return e.args[2] ? this.infer(e.args[2], "unknown", scopes, ctx) : "unknown";
     }
+    if (name === "spawn") {
+      if (e.args[0]) this.inferLambdaWith(e.args[0], [], scopes, ctx);
+      return "Result<Thread, str>";
+    }
+    if (name === "chan_recv") {
+      if (e.args[0]) this.infer(e.args[0], "Chan", scopes, ctx);
+      return (expected && expected !== "unknown") ? expected : "unknown";
+    }
+    if (name === "chan_try_recv" || name === "chan_recv_timeout") {
+      if (e.args[0]) this.infer(e.args[0], "Chan", scopes, ctx);
+      if (e.args[1]) this.infer(e.args[1], "unknown", scopes, ctx);
+      const inner = (expected && baseType(expected) === "Option" ? typeArgsOf(expected)[0] : undefined) ?? "unknown";
+      return `Option<${inner}>`;
+    }
+    if (name === "thread_join") {
+      if (e.args[0]) this.infer(e.args[0], "Thread", scopes, ctx);
+      const inner = (expected && baseType(expected) === "Result" ? typeArgsOf(expected)[0] : undefined) ?? "unknown";
+      return `Result<${inner}, str>`;
+    }
     const builtinRet: Record<string, string> = {
       len: "usize", input: "str", read_line: "str", args: "Vec<str>",
       exit: "never", panic: "never",
@@ -1156,6 +1175,7 @@ export class Checker {
       ui_text: "str", ui_attr: "str", ui_el: "str", ui_doc: "str", ui_fragment: "str", ui_classes: "str",
       dom_mount: "()", dom_set: "()", dom_text: "()", dom_value: "str", dom_attr: "()", dom_on: "()", dom_remove: "()", dom_append: "()",
       web_fetch: "Future<Result<str, str>>",
+      channel_new: "Chan", chan_send: "()", chan_close: "()",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }

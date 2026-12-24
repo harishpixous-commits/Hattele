@@ -1488,6 +1488,27 @@ function __myRsaToken(password, scramble, pem) {
   for (let i = 0; i < pw.length; i++) xored[i] = pw[i] ^ (scramble.length ? scramble[i % scramble.length] : 0);
   return __rsaEncrypt(xored, parsed.n, parsed.e, parsed.k);
 }
+// ---- channels + spawn (tokio-style mpsc; JS spawn is eager/cooperative) ----
+function __chanNew() { return { $t: "Chan", q: [], closed: false }; }
+function __chanCheck(c, who) { if (!c || typeof c !== "object" || c.$t !== "Chan") throw new Error(who + "() expects a Chan from channel_new()"); return c; }
+function __chanSend(c, v) { __chanCheck(c, "chan_send"); if (c.closed) throw new Error("chan_send on closed channel"); c.q.push(v); return null; }
+function __chanRecv(c) {
+  __chanCheck(c, "chan_recv");
+  if (c.q.length) return c.q.shift();
+  throw new Error(c.closed ? "chan_recv on closed channel" : "chan_recv would block: the JS backend is single-threaded and spawn() runs eagerly - send values before receiving, or use chan_try_recv");
+}
+function __chanTryRecv(c) { __chanCheck(c, "chan_try_recv"); return c.q.length ? __variant("Some", c.q.shift()) : __variant("None"); }
+function __chanRecvTimeout(c, ms) { return __chanTryRecv(c); }
+function __chanClose(c) { if (c && typeof c === "object" && c.$t === "Chan") c.closed = true; return null; }
+function __spawn(fn) {
+  if (typeof fn !== "function") throw new Error("spawn() expects a closure");
+  try { return __variant("Ok", { $t: "Thread", result: fn() }); }
+  catch (e) { return __variant("Ok", { $t: "Thread", error: String((e && e.message) || e) }); }
+}
+function __threadJoin(th) {
+  if (!th || typeof th !== "object" || th.$t !== "Thread") throw new Error("thread_join() expects a Thread from spawn()");
+  return th.error !== undefined ? __variant("Err", th.error) : __variant("Ok", th.result);
+}
 // ---- math stdlib ----
 function __mathGcd(a, b) { var x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); while (y) { var t = x % y; x = y; y = t; } return x; }
 function __mathLcm(a, b) { var x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); if (!x || !y) return 0; return (x / __mathGcd(x, y)) * y; }
@@ -2933,6 +2954,9 @@ class Transpiler {
     }
     if (block.tail) {
       if (mode === "return") lines.push(...this.genReturnFromExpr(block.tail));
+      else if (block.tail.k === "match") lines.push(...this.genMatchLines(block.tail, "discard"));
+      else if (block.tail.k === "if") lines.push(...this.genIfLines(block.tail, "discard"));
+      else if (block.tail.k === "block") lines.push(...this.genBlock(block.tail, "discard"));
       else lines.push(`${this.genExpr(block.tail)};`);
     }
     this.popScope();
@@ -3655,6 +3679,14 @@ class Transpiler {
       case "pg_exec_p": return `__pgExecPSafe(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
       case "my_query_p": return `__myQueryPSafe(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
       case "my_exec_p": return `__myExecPSafe(${args[0] ?? "null"}, ${args[1] ?? '""'}, ${args[2] ?? "[]"})`;
+      case "channel_new": return `__chanNew()`;
+      case "chan_send": return `__chanSend(${args[0] ?? "null"}, ${args[1] ?? "null"})`;
+      case "chan_recv": return `__chanRecv(${args[0] ?? "null"})`;
+      case "chan_try_recv": return `__chanTryRecv(${args[0] ?? "null"})`;
+      case "chan_recv_timeout": return `__chanRecvTimeout(${args[0] ?? "null"}, ${args[1] ?? "0"})`;
+      case "chan_close": return `__chanClose(${args[0] ?? "null"})`;
+      case "spawn": return `__spawn(${args[0] ?? "null"})`;
+      case "thread_join": return `__threadJoin(${args[0] ?? "null"})`;
       case "gcd": return `__mathGcd(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
       case "lcm": return `__mathLcm(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
       case "is_prime": return `__mathIsPrime(${args[0] ?? "0"})`;

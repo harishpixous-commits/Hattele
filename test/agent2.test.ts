@@ -216,6 +216,83 @@ fn main() { boom!(); }
   }, 60000);
 });
 
+describe("threads + channels (spawn/mpsc)", () => {
+  test("VM producer/consumer via Worker thread sums 1..100", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const src = readFileSync(join(ROOT, "examples", "channels.ht"), "utf8");
+    expect(runSource(src).stdout).toBe("5050\n");
+  }, 60000);
+
+  test("VM thread_join returns the closure result; panics become Err", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const ok = runSource(`
+      fn main() {
+        let t = spawn(|| 40 + 2).unwrap();
+        println!("{}", thread_join(t).unwrap());
+      }`).stdout;
+    expect(ok).toBe("42\n");
+    const bad = runSource(`
+      fn main() {
+        let t = spawn(|| { panic!("boom"); 0 }).unwrap();
+        match thread_join(t) {
+          Ok(v) => println!("ok {}", v),
+          Err(e) => println!("err:{}", len(e) > 0),
+        }
+      }`).stdout;
+    expect(bad).toContain("err:true");
+  }, 60000);
+
+  test("try_recv/recv_timeout on empty channel are None on VM", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const out = runSource(`
+      fn main() {
+        let c = channel_new();
+        println!("{}", chan_try_recv(c).is_none());
+        println!("{}", chan_recv_timeout(c, 10).is_none());
+        chan_send(c, 7);
+        println!("{}", chan_recv(c));
+      }`).stdout;
+    expect(out).toBe("true\ntrue\n7\n");
+  }, 60000);
+
+  test("JS-native producer/consumer (eager spawn) agrees", async () => {
+    const { compileSource } = await import("../src/cli.ts");
+    const { transpile } = await import("../src/transpiler.ts");
+    const src = readFileSync(join(ROOT, "examples", "channels.ht"), "utf8");
+    const res = compileSource(src);
+    if (!res.ok || !res.program || !res.checker) throw new Error("compile failed: " + JSON.stringify(res.diagnostics));
+    const dir = tmpDir();
+    const f = join(dir, "ch.mjs");
+    writeFileSync(f, transpile(res.program, res.checker));
+    try {
+      const r = spawnSync(process.execPath, ["run", f], { encoding: "utf8", cwd: dir });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe("5050\n");
+    } finally { safeRm(dir); }
+  }, 60000);
+
+  test("AOT producer/consumer runs on a real OS thread", async () => {
+    const { readdirSync: rd } = await import("node:fs");
+    const { homedir: hd } = await import("node:os");
+    const exeName = process.platform === "win32" ? "rustc.exe" : "rustc";
+    const candidates = [join(hd(), ".cargo", "bin", exeName)];
+    try {
+      const tcDir = join(hd(), ".rustup", "toolchains");
+      for (const tc of rd(tcDir)) candidates.push(join(tcDir, tc, "bin", exeName));
+    } catch { /* no rustup */ }
+    if (!candidates.some((c) => existsSync(c))) return;
+    const dir = tmpDir();
+    const out = join(dir, process.platform === "win32" ? "channels.exe" : "channels");
+    try {
+      const build = spawnCli(["build", join(ROOT, "examples", "channels.ht"), "--aot", "-o", out], dir);
+      expect(build.status).toBe(0);
+      const r = spawnSync(out, [], { encoding: "utf8", cwd: dir });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe("5050\n");
+    } finally { safeRm(dir); }
+  }, 900000);
+});
+
 describe("hattele watch", () => {
   test("re-checks on change: ok -> FAILED -> ok", async () => {
     const dir = tmpDir();

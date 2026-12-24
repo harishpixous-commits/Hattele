@@ -215,48 +215,66 @@ fn __pbkdf2_sha256(password: &[u8], salt: &[u8], iter: i64) -> [u8; 32] {
     out
 }
 // ---- raw TCP/UDP + database wire protocols (std-only, AOT) ----
-thread_local! {
-    static __TCP_STREAMS: RefCell<HashMap<usize, TcpStream>> = RefCell::new(HashMap::new());
-    static __TCP_LISTENERS: RefCell<HashMap<usize, TcpListener>> = RefCell::new(HashMap::new());
-    static __UDP_SOCKS: RefCell<HashMap<usize, UdpSocket>> = RefCell::new(HashMap::new());
-    static __PG_CONNS: RefCell<HashMap<usize, PgConn>> = RefCell::new(HashMap::new());
-    static __MY_CONNS: RefCell<HashMap<usize, TcpStream>> = RefCell::new(HashMap::new());
-    static __WS_CONNS: RefCell<HashMap<usize, WsConn>> = RefCell::new(HashMap::new());
-    static __NEXT_ID: RefCell<usize> = RefCell::new(1);
+fn __tcp_streams() -> &'static std::sync::Mutex<HashMap<usize, TcpStream>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, TcpStream>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn __tcp_listeners() -> &'static std::sync::Mutex<HashMap<usize, TcpListener>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, TcpListener>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn __udp_socks() -> &'static std::sync::Mutex<HashMap<usize, UdpSocket>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, UdpSocket>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn __pg_conns() -> &'static std::sync::Mutex<HashMap<usize, PgConn>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, PgConn>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn __my_conns() -> &'static std::sync::Mutex<HashMap<usize, TcpStream>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, TcpStream>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn __ws_conns() -> &'static std::sync::Mutex<HashMap<usize, WsConn>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, WsConn>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 struct PgConn { stream: TcpStream }
 struct WsConn { stream: TcpStream, buf: Vec<u8> }
-fn __next_id() -> usize { __NEXT_ID.with(|n| { let mut n = n.borrow_mut(); let id = *n; *n += 1; id }) }
+fn __next_id() -> usize {
+    static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
 fn __handle_id(v: &V) -> usize { match __get_field(v, "id", 0) { V::Int(i) => i as usize, _ => 0 } }
 fn __handle_obj(kind: &str, id: usize) -> V { __objv(kind, vec![("id".to_string(), V::Int(id as i64))]) }
 fn __tcp_connect_v(host: &str, port: i64) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     match TcpStream::connect((host, port as u16)) {
-        Ok(s) => { let id = __next_id(); __TCP_STREAMS.with(|m| { m.borrow_mut().insert(id, s); }); __result_ok(__handle_obj("Tcp", id)) }
+        Ok(s) => { let id = __next_id(); __tcp_streams().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); __result_ok(__handle_obj("Tcp", id)) }
         Err(e) => __result_err(&format!("connect failed: {}:{} ({})", host, port, e)),
     }
 }
 fn __tcp_listen_v(port: i64) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     match TcpListener::bind(("0.0.0.0", port as u16)) {
-        Ok(l) => { let id = __next_id(); __TCP_LISTENERS.with(|m| { m.borrow_mut().insert(id, l); }); __result_ok(__handle_obj("TcpListener", id)) }
+        Ok(l) => { let id = __next_id(); __tcp_listeners().lock().unwrap_or_else(|e| e.into_inner()).insert(id, l); __result_ok(__handle_obj("TcpListener", id)) }
         Err(e) => __result_err(&format!("bind failed on port {} ({})", port, e)),
     }
 }
 fn __tcp_take(v: &V) -> Option<(usize, TcpStream)> {
     let id = __handle_id(v);
-    __TCP_STREAMS.with(|m| m.borrow_mut().remove(&id).map(|s| (id, s)))
+    __tcp_streams().lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|s| (id, s))
 }
-fn __tcp_put(id: usize, s: TcpStream) { __TCP_STREAMS.with(|m| { m.borrow_mut().insert(id, s); }); }
+fn __tcp_put(id: usize, s: TcpStream) { __tcp_streams().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); }
 fn __tcp_accept_v(lv: &V) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let lid = __handle_id(lv);
-    let listener = __TCP_LISTENERS.with(|m| m.borrow_mut().remove(&lid));
+    let listener = __tcp_listeners().lock().unwrap_or_else(|e| e.into_inner()).remove(&lid);
     let listener = match listener { Some(l) => l, None => return __result_err("accept on a closed TcpListener") };
     let res = listener.accept();
-    __TCP_LISTENERS.with(|m| { m.borrow_mut().insert(lid, listener); });
+    __tcp_listeners().lock().unwrap_or_else(|e| e.into_inner()).insert(lid, listener);
     match res {
-        Ok((s, _)) => { let id = __next_id(); __TCP_STREAMS.with(|m| { m.borrow_mut().insert(id, s); }); __result_ok(__handle_obj("Tcp", id)) }
+        Ok((s, _)) => { let id = __next_id(); __tcp_streams().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); __result_ok(__handle_obj("Tcp", id)) }
         Err(e) => __result_err(&e.to_string()),
     }
 }
@@ -283,26 +301,34 @@ fn __net_close_v(v: &V) -> V {
     let id = __handle_id(v);
     let kind = __type_name(v);
     match kind.as_str() {
-        "Tcp" => { __TCP_STREAMS.with(|m| { m.borrow_mut().remove(&id); }); }
-        "TcpListener" => { __TCP_LISTENERS.with(|m| { m.borrow_mut().remove(&id); }); }
-        "Udp" => { __UDP_SOCKS.with(|m| { m.borrow_mut().remove(&id); }); }
+        "Tcp" => { __tcp_streams().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
+        "TcpListener" => { __tcp_listeners().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
+        "Udp" => { __udp_socks().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
         "Pg" => {
-            __PG_CONNS.with(|m| {
-                if let Some(mut c) = m.borrow_mut().remove(&id) {
-                    let _ = c.stream.write_all(&[b'X', 0, 0, 0, 4]);
-                    let _ = c.stream.flush();
-                }
-            });
+            let conn = __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            if let Some(mut c) = conn {
+                let _ = c.stream.write_all(&[b'X', 0, 0, 0, 4]);
+                let _ = c.stream.flush();
+            }
         }
         "My" => {
-            __MY_CONNS.with(|m| {
-                if let Some(mut s) = m.borrow_mut().remove(&id) {
-                    let _ = s.write_all(&[1, 0, 0, 0, 1]);
-                    let _ = s.flush();
-                }
-            });
+            let stream = __my_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            if let Some(mut s) = stream {
+                let _ = s.write_all(&[1, 0, 0, 0, 1]);
+                let _ = s.flush();
+            }
         }
         "Ws" => { __ws_close_id(id); }
+        "Chan" => {
+            let arc = __chans().lock().unwrap().remove(&id);
+            if let Some(arc) = arc {
+                let (lock, cvar) = &*arc;
+                let mut st = lock.lock().unwrap();
+                st.closed = true;
+                cvar.notify_all();
+            }
+        }
+        "Thread" => { __threads().lock().unwrap().remove(&id); }
         _ => {}
     }
     V::Null
@@ -310,17 +336,17 @@ fn __net_close_v(v: &V) -> V {
 fn __udp_bind_v(port: i64) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     match UdpSocket::bind(("0.0.0.0", port as u16)) {
-        Ok(s) => { let id = __next_id(); __UDP_SOCKS.with(|m| { m.borrow_mut().insert(id, s); }); __result_ok(__handle_obj("Udp", id)) }
+        Ok(s) => { let id = __next_id(); __udp_socks().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); __result_ok(__handle_obj("Udp", id)) }
         Err(e) => __result_err(&format!("udp bind failed on port {} ({})", port, e)),
     }
 }
 fn __udp_send_v(v: &V, host: &str, port: i64, data: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let res = __UDP_SOCKS.with(|m| {
-        let map = m.borrow();
+    let res = {
+        let map = __udp_socks().lock().unwrap_or_else(|e| e.into_inner());
         match map.get(&id) { Some(s) => s.send_to(data.as_bytes(), (host, port as u16)).map(|n| n as i64), None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "udp_send on a closed Udp socket")) }
-    });
+    };
     match res { Ok(n) => __result_ok(V::Int(n)), Err(e) => __result_err(&e.to_string()) }
 }
 fn __udp_recv_from_v(v: &V, max: i64) -> V {
@@ -328,10 +354,10 @@ fn __udp_recv_from_v(v: &V, max: i64) -> V {
     let id = __handle_id(v);
     let cap = if max < 1 { 4096usize } else { max as usize };
     let mut buf = vec![0u8; cap];
-    let res = __UDP_SOCKS.with(|m| {
-        let map = m.borrow();
+    let res = {
+        let map = __udp_socks().lock().unwrap_or_else(|e| e.into_inner());
         match map.get(&id) { Some(s) => s.recv_from(&mut buf), None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "udp_recv on a closed Udp socket")) }
-    });
+    };
     match res {
         Ok((n, addr)) => {
             let m = __map_new();
@@ -503,7 +529,7 @@ fn __pg_connect_inner(p: &DbParams) -> Result<usize, String> {
             return Err(text);
         } else if ty == b'Z' {
             let id = __next_id();
-            __PG_CONNS.with(|m| { m.borrow_mut().insert(id, PgConn { stream }); });
+            __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, PgConn { stream });
             return Ok(id);
         }
     }
@@ -619,33 +645,33 @@ fn __pg_extended_query(stream: &mut TcpStream, sql: &str, params: &V) -> Result<
 fn __pg_query_v(v: &V, sql: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut conn = __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match conn.as_mut() { Some(c) => __pg_query_inner(&mut c.stream, sql), None => return __result_err("pg_query on a closed Pg connection") };
-    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    if let Some(c) = conn.take() { __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c); }
     match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
 }
 fn __pg_exec_v(v: &V, sql: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut conn = __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match conn.as_mut() { Some(c) => __pg_query_inner(&mut c.stream, sql), None => return __result_err("pg_exec on a closed Pg connection") };
-    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    if let Some(c) = conn.take() { __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c); }
     match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
 }
 fn __pg_query_p_v(v: &V, sql: &str, params: &V) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut conn = __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match conn.as_mut() { Some(c) => __pg_extended_query(&mut c.stream, sql, params), None => return __result_err("pg_query_p on a closed Pg connection") };
-    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    if let Some(c) = conn.take() { __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c); }
     match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
 }
 fn __pg_exec_p_v(v: &V, sql: &str, params: &V) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let mut conn = __PG_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut conn = __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match conn.as_mut() { Some(c) => __pg_extended_query(&mut c.stream, sql, params), None => return __result_err("pg_exec_p on a closed Pg connection") };
-    if let Some(c) = conn.take() { __PG_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    if let Some(c) = conn.take() { __pg_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c); }
     match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
 }
 fn __my_read_packet(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
@@ -774,7 +800,7 @@ fn __my_connect_inner(p: &DbParams) -> Result<usize, String> {
     loop {
         if resp.is_empty() { return Err("empty MySQL handshake response".to_string()); }
         match resp[0] {
-            0x00 => { let id = __next_id(); __MY_CONNS.with(|m| { m.borrow_mut().insert(id, stream); }); return Ok(id); }
+            0x00 => { let id = __next_id(); __my_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, stream); return Ok(id); }
             0xff => return Err(__my_err_text(&resp)),
             0xfe => {
                 let end = resp[1..].iter().position(|b| *b == 0).map(|x| x + 1).unwrap_or(resp.len());
@@ -1088,34 +1114,148 @@ fn __my_query_p_v(v: &V, sql: &str, params: &V) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let query = match __my_interpolate(sql, params) { Ok(q) => q, Err(e) => return __result_err(&e) };
     let id = __handle_id(v);
-    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut stream = __my_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match stream.as_mut() { Some(s) => __my_query_inner(s, &query), None => return __result_err("my_query_p on a closed My connection") };
-    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    if let Some(s) = stream.take() { __my_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); }
     match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
 }
 fn __my_exec_p_v(v: &V, sql: &str, params: &V) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let query = match __my_interpolate(sql, params) { Ok(q) => q, Err(e) => return __result_err(&e) };
     let id = __handle_id(v);
-    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut stream = __my_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match stream.as_mut() { Some(s) => __my_query_inner(s, &query), None => return __result_err("my_exec_p on a closed My connection") };
-    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    if let Some(s) = stream.take() { __my_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); }
     match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
+}
+// Values crossing thread/channel boundaries are always deep-cloned first
+// (fresh Rc graph, shared only via registry ids for handles), so the moved
+// graph is exclusively owned by the receiving thread.
+unsafe impl Send for V {}
+fn __v_deep_clone(v: &V) -> V {
+    match v {
+        V::Arr(a) => __arrv(a.borrow().iter().map(__v_deep_clone).collect()),
+        V::Map(m) => {
+            let nm = __map_new();
+            for (k, val) in m.borrow().iter() { __map_insert(&nm, __v_deep_clone(k), __v_deep_clone(val)); }
+            nm
+        }
+        V::Obj(o) => {
+            let (name, variant, fields, items) = {
+                let b = o.borrow();
+                (b.name.clone(), b.variant,
+                 b.fields.iter().map(|(k, val)| (k.clone(), __v_deep_clone(val))).collect::<Vec<(String, V)>>(),
+                 b.items.iter().map(__v_deep_clone).collect::<Vec<V>>())
+            };
+            V::Obj(Rc::new(RefCell::new(Obj { name, variant, fields, items })))
+        }
+        V::Closure(c) => {
+            let caps: Vec<V> = c.caps.iter().map(__v_deep_clone).collect();
+            V::Closure(Rc::new(Closure { id: c.id, caps }))
+        }
+        V::Cell(c) => V::Cell(Rc::new(RefCell::new(__v_deep_clone(&c.borrow())))),
+        other => other.clone(),
+    }
+}
+struct ChanState { queue: std::collections::VecDeque<V>, closed: bool }
+fn __chans() -> &'static std::sync::Mutex<HashMap<usize, std::sync::Arc<(std::sync::Mutex<ChanState>, std::sync::Condvar)>>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, std::sync::Arc<(std::sync::Mutex<ChanState>, std::sync::Condvar)>>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn __threads() -> &'static std::sync::Mutex<HashMap<usize, Option<std::thread::JoinHandle<V>>>> {
+    static ONCE: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, Option<std::thread::JoinHandle<V>>>>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+fn __chan_arc(v: &V) -> Option<std::sync::Arc<(std::sync::Mutex<ChanState>, std::sync::Condvar)>> {
+    let id = __handle_id(v);
+    __chans().lock().unwrap().get(&id).cloned()
+}
+fn __channel_new_v() -> V {
+    let id = __next_id();
+    let arc = std::sync::Arc::new((std::sync::Mutex::new(ChanState { queue: std::collections::VecDeque::new(), closed: false }), std::sync::Condvar::new()));
+    __chans().lock().unwrap().insert(id, arc);
+    __handle_obj("Chan", id)
+}
+fn __chan_send_v(v: &V, val: V) -> V {
+    let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_send() expects a Chan from channel_new()", 0) };
+    let cloned = __v_deep_clone(&val);
+    let (lock, cvar) = &*arc;
+    let mut st = lock.lock().unwrap();
+    if st.closed { __trap("chan_send on closed channel", 0); }
+    st.queue.push_back(cloned);
+    cvar.notify_one();
+    V::Null
+}
+fn __chan_pop_locked(st: &mut ChanState) -> Option<V> { st.queue.pop_front() }
+fn __chan_recv_v(v: &V) -> V {
+    let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_recv() expects a Chan from channel_new()", 0) };
+    let (lock, cvar) = &*arc;
+    let mut st = lock.lock().unwrap();
+    loop {
+        if let Some(x) = __chan_pop_locked(&mut st) { return x; }
+        if st.closed { __trap("chan_recv on closed channel", 0); }
+        st = cvar.wait(st).unwrap();
+    }
+}
+fn __chan_try_recv_v(v: &V) -> V {
+    let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_try_recv() expects a Chan from channel_new()", 0) };
+    let (lock, _cvar) = &*arc;
+    let mut st = lock.lock().unwrap();
+    match __chan_pop_locked(&mut st) { Some(x) => __opt_some(x), None => __opt_none() }
+}
+fn __chan_recv_timeout_v(v: &V, ms: i64) -> V {
+    let arc = match __chan_arc(v) { Some(a) => a, None => __trap("chan_recv_timeout() expects a Chan from channel_new()", 0) };
+    let (lock, cvar) = &*arc;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(if ms < 0 { 0 } else { ms as u64 });
+    let mut st = lock.lock().unwrap();
+    loop {
+        if let Some(x) = __chan_pop_locked(&mut st) { return __opt_some(x); }
+        if st.closed { return __opt_none(); }
+        let now = std::time::Instant::now();
+        if now >= deadline { return __opt_none(); }
+        let (next_st, _) = cvar.wait_timeout(st, deadline - now).unwrap();
+        st = next_st;
+    }
+}
+fn __chan_close_v(v: &V) -> V {
+    if let Some(arc) = __chan_arc(v) {
+        let (lock, cvar) = &*arc;
+        let mut st = lock.lock().unwrap();
+        st.closed = true;
+        cvar.notify_all();
+    }
+    V::Null
+}
+fn __spawn_v(closure: V) -> V {
+    let cloned = __v_deep_clone(&closure);
+    let handle = std::thread::spawn(move || __call_value(&cloned, vec![]));
+    let id = __next_id();
+    __threads().lock().unwrap().insert(id, Some(handle));
+    __result_ok(__handle_obj("Thread", id))
+}
+fn __thread_join_v(v: &V) -> V {
+    let id = __handle_id(v);
+    let handle = __threads().lock().unwrap().remove(&id).flatten();
+    let handle = match handle { Some(h) => h, None => return __result_err("thread_join on an unknown or already-joined Thread") };
+    match handle.join() {
+        Ok(val) => __result_ok(val),
+        Err(_) => __result_err("thread panicked"),
+    }
 }
 fn __my_query_v(v: &V, sql: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut stream = __my_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match stream.as_mut() { Some(s) => __my_query_inner(s, sql), None => return __result_err("my_query on a closed My connection") };
-    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    if let Some(s) = stream.take() { __my_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); }
     match res { Ok((rows, _)) => __result_ok(__arrv(rows)), Err(e) => __result_err(&e) }
 }
 fn __my_exec_v(v: &V, sql: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let mut stream = __MY_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut stream = __my_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match stream.as_mut() { Some(s) => __my_query_inner(s, sql), None => return __result_err("my_exec on a closed My connection") };
-    if let Some(s) = stream.take() { __MY_CONNS.with(|m| { m.borrow_mut().insert(id, s); }); }
+    if let Some(s) = stream.take() { __my_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, s); }
     match res { Ok((_, n)) => __result_ok(V::Int(n)), Err(e) => __result_err(&e) }
 }
 // ---- math stdlib ----
@@ -2034,11 +2174,11 @@ fn __ws_connect_v(url: &str) -> V {
     }
     if !headers.starts_with("HTTP/1.1 101") { return __future(__result_err("websocket upgrade rejected")); }
     let id = __next_id();
-    __WS_CONNS.with(|m| { m.borrow_mut().insert(id, conn); });
+    __ws_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, conn);
     __future(__result_ok(__handle_obj("Ws", id)))
 }
 fn __ws_close_id(id: usize) {
-    let mut conn = __WS_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut conn = __ws_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     if let Some(c) = conn.as_mut() {
         let _ = __ws_write_frame(c, 8, &[], true);
     }
@@ -2046,15 +2186,15 @@ fn __ws_close_id(id: usize) {
 fn __ws_send_v(v: &V, msg: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
-    let mut conn = __WS_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut conn = __ws_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let res = match conn.as_mut() { Some(c) => __ws_write_frame(c, 1, msg.as_bytes(), true), None => return __result_err("ws_send on a closed Ws") };
-    if let Some(c) = conn.take() { __WS_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    if let Some(c) = conn.take() { __ws_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c); }
     match res { Ok(()) => __result_ok(V::Null), Err(e) => __result_err(&e) }
 }
 fn __ws_recv_async_v(v: &V) -> V {
     if __denied("NET") { return __future(__result_err("capability denied: network access blocked")); }
     let id = __handle_id(v);
-    let mut conn = __WS_CONNS.with(|m| m.borrow_mut().remove(&id));
+    let mut conn = __ws_conns().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let result: V = match conn.as_mut() {
         None => __future(__result_err("ws_recv_async on a closed Ws")),
         Some(c) => {
@@ -2073,7 +2213,7 @@ fn __ws_recv_async_v(v: &V) -> V {
             out.unwrap()
         }
     };
-    if let Some(c) = conn.take() { __WS_CONNS.with(|m| { m.borrow_mut().insert(id, c); }); }
+    if let Some(c) = conn.take() { __ws_conns().lock().unwrap_or_else(|e| e.into_inner()).insert(id, c); }
     result
 }
 // ---- completeness-round helpers (mirrored in VM + JS backends) ----
@@ -5446,6 +5586,14 @@ class RustTranspiler {
       case "pg_exec_p": return `__pg_exec_p_v(&(${a[0] ?? "V::Null"}), &${s(1)}, &(${a[2] ?? "V::Null"}))`;
       case "my_query_p": return `__my_query_p_v(&(${a[0] ?? "V::Null"}), &${s(1)}, &(${a[2] ?? "V::Null"}))`;
       case "my_exec_p": return `__my_exec_p_v(&(${a[0] ?? "V::Null"}), &${s(1)}, &(${a[2] ?? "V::Null"}))`;
+      case "channel_new": return `__channel_new_v()`;
+      case "chan_send": return `__chan_send_v(&(${a[0] ?? "V::Null"}), ${a[1] ?? "V::Null"})`;
+      case "chan_recv": return `__chan_recv_v(&(${a[0] ?? "V::Null"}))`;
+      case "chan_try_recv": return `__chan_try_recv_v(&(${a[0] ?? "V::Null"}))`;
+      case "chan_recv_timeout": return `__chan_recv_timeout_v(&(${a[0] ?? "V::Null"}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line}))`;
+      case "chan_close": return `__chan_close_v(&(${a[0] ?? "V::Null"}))`;
+      case "spawn": return `__spawn_v(${a[0] ?? "V::Null"})`;
+      case "thread_join": return `__thread_join_v(&(${a[0] ?? "V::Null"}))`;
       case "gcd": return `V::Int(__math_gcd(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line})))`;
       case "lcm": return `V::Int(__math_lcm(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line})))`;
       case "is_prime": return `V::Bool(__math_is_prime(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line})))`;
