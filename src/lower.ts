@@ -126,7 +126,48 @@ function without(boxed: Set<string>, names: string[]): Set<string> {
   return s;
 }
 
+/** `e` as a value of integer type `ty`; traps when it does not fit, in every build mode. */
+const checkedFit = (e: any, ty: string) => ({ k: "cast", expr: e, ty: { k: "tname", name: ty, args: [] }, sp: e.sp, _ty: ty, _checked: true });
+/** The integer type a checked conversion ends in: `u8` for `u8`, `Vec<u8>` and `Option<[u8]>`. */
+export const fitTarget = (ty: string): string => (/([iu](?:8|16|32|64|size))\W*$/.exec(ty)?.[1] ?? ty);
+const unsigned64 = (ty: unknown): string | null => {
+  const t = typeof ty === "string" ? stripRef(ty) : "";
+  return t === "u64" || t === "usize" ? t : null;
+};
+
 function rewrite(e: any, boxed: Set<string>, resolve: Resolve): any {
+  if (!e || typeof e !== "object" || Array.isArray(e)) return rewriteExpr(e, boxed, resolve);
+  const fit = e._fit;
+  delete e._fit;
+  let out = rewriteExpr(e, boxed, resolve);
+  // Subtraction and negation are the operators that take u64/usize below zero.
+  const u = (out.k === "binary" && out.op === "-") || (out.k === "unary" && out.op === "-") ? unsigned64(out._ty) : null;
+  if (u) out = checkedFit(out, u);
+  // Built-ins whose result can leave the type they are given: `x.pow(9)`, `v.iter().sum()`.
+  const callee = out._sig ? "" : out.k === "method" ? out.name : out.k === "call" && out.f?.k === "name" ? out.f.name : "";
+  const m = /^(pow|abs|sum|product|fold|reduce|clamp|unwrap_or|unwrap_or_else)$/.test(callee) ? narrowInt(out._ty) ?? unsigned64(out._ty) : null;
+  if (m) out = checkedFit(out, m);
+  return fit && !(out._checked && out._ty === fit) ? checkedFit(out, fit) : out;
+}
+
+/** `place -= v` on u64/usize becomes `place = place - v`, with the parts of the place evaluated once. */
+function unsignedSubAssign(e: any, boxed: Set<string>, resolve: Resolve): any {
+  const sp = e.sp, id = ++uid, before: any[] = [];
+  const pin = (x: any, tag: string): any => {
+    if (x.k === "lit" || x.k === "name") return x;
+    const n = `__sub_${tag}${id}`;
+    before.push(letStmt(n, x, sp));
+    return name(n, sp, x._ty);
+  };
+  let t = e.target;
+  if (t.k === "field") t = { ...t, obj: pin(t.obj, "o") };
+  else if (t.k === "index") t = { ...t, obj: pin(t.obj, "o"), idx: pin(t.idx, "i") };
+  const set = { ...e, op: "=", target: t, value: { k: "binary", op: "-", l: { ...t }, r: e.value, sp, _ty: t._ty } };
+  if (!before.length) return rewriteExpr(set, boxed, resolve);
+  return rewriteExpr({ k: "block", stmts: [...before, { k: "exprstmt", expr: set, sp }], tail: null, sp, _ty: "()" }, boxed, resolve);
+}
+
+function rewriteExpr(e: any, boxed: Set<string>, resolve: Resolve): any {
   if (!e || typeof e !== "object") return e;
   if (Array.isArray(e)) return e.map((x) => rewrite(x, boxed, resolve));
   const go = (x: any) => rewrite(x, boxed, resolve);
@@ -161,6 +202,7 @@ function rewrite(e: any, boxed: Set<string>, resolve: Resolve): any {
       return e;
     }
     case "call": case "method": return rewriteCall(e, boxed, resolve);
+    case "assign": if (e.op === "-=" && unsigned64(e.target?._ty)) return unsignedSubAssign(e, boxed, resolve); break;
   }
   for (const key of Object.keys(e)) {
     if (key === "sp" || key === "pat" || key.charCodeAt(0) === 95) continue;

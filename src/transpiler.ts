@@ -7,8 +7,8 @@
 // `hattele build --exe` bundles it into a standalone binary via Bun.
 
 import { FOREIGN, foreignCommands } from "./foreign.ts";
-import { lowerMutRefs, narrowInt } from "./lower.ts";
-import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
+import { fitTarget, lowerMutRefs, narrowInt } from "./lower.ts";
+import { INT_RANGES, typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const PRELUDE = String.raw`
 const __proc = typeof process !== "undefined" ? process : null;
@@ -2540,6 +2540,11 @@ function __repeat(e, n) {
   for (let i = 0; i < n; i++) out[i] = (e && typeof e === "object") ? (Array.isArray(e) ? [...e] : { ...e }) : e;
   return out;
 }
+function __fit(v, lo, hi, ty) {
+  if (v < lo || v > hi) { if (typeof v === "number") throw new Error("overflow: " + v + " does not fit in " + ty); }
+  if (typeof v === "object" && v !== null) for (const x of Array.isArray(v) ? v : v.$v === "Some" ? v.a : []) __fit(x, lo, hi, ty);
+  return v;
+}
 function __div(a, b) {
   if (typeof a !== "number" || typeof b !== "number") throw new Error("division on non-numbers");
   if (b === 0) { if (Number.isInteger(a) && Number.isInteger(b)) throw new Error("division by zero"); return a / b; }
@@ -3240,7 +3245,7 @@ class Transpiler {
       case "lit": case "name": return true;
       case "field": return this.isSimple(e.obj);
       case "index": return this.isSimple(e.obj) && this.isSimple(e.idx);
-      case "unary": case "ref": case "cast": case "try": return this.isSimple(e.expr);
+      case "unary": case "ref": case "cast": case "try": return !e._checked && this.isSimple(e.expr);
       default: return false;
     }
   }
@@ -3275,6 +3280,7 @@ class Transpiler {
       }
       case "ref": return this.genExpr(e.expr);
       case "cast": {
+        if (e._checked) { const t = fitTarget(typeStr(e.ty)), r = INT_RANGES[t]; return `__fit(${this.genExpr(e.expr)}, ${r.lo}, ${r.hi}, ${JSON.stringify(t)})`; }
         // Bit operators are exact on the whole ±2^53 range and stay in the JIT's integer path.
         const to = family(e.expr?._ty ?? "unknown") === "int" ? narrowInt(typeStr(e.ty)) : null;
         const suffix = ({ i32: " | 0", u32: " >>> 0", i16: " << 16 >> 16", u16: " & 65535", i8: " << 24 >> 24", u8: " & 255" } as Record<string, string>)[to ?? ""];

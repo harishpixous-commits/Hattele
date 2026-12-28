@@ -91,6 +91,8 @@ Agent programmatic access (prefer these over scraping stderr):
   and macro arguments borrow. Copy: ints, floats, bool, char, `&T`.
 - Integers are exact within ±(2⁵³−1); debug arithmetic traps on overflow,
   release wraps. `i8`/`i16`/`i32`/`u8`/`u16`/`u32` results are held to their width.
+  Using an integer where a narrower type is declared is range-checked in every mode
+  (`narrowing` obligation), as is `u64`/`usize` going below zero; `as` truncates.
 - `&mut` to a scalar works as a call argument (`f(&mut x)`, `&mut v[i]`, `&mut p.n`);
   storing or returning one is a compile error. Float integral division is float division (typed, `DivF`).
 - Stdlib highlights: `Vec`/`Map`/`Option`/`Result` methods,

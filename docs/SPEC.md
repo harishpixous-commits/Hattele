@@ -233,6 +233,13 @@ variant that is known to stay non-negative; without a lower bound the result is 
   tuples/arrays of Copy elements, ranges. Borrowing never moves: `&`-typed parameters,
   method receivers, `clone()`, indexing/field reads, and macro arguments.
 - `?` unwraps `Option`/`Result`, returning `None`/`Err` from the enclosing function.
+- An integer may be used where a narrower integer type is declared (an `i64` for a `u8` binding,
+  parameter, field, element or return value). The verifier states a `narrowing` obligation and the
+  value is range-checked at run time in every build mode, `--release` included, so a `u8` always holds
+  0..=255. `u64`/`usize` subtraction that goes below zero traps in every mode too. An owned `Vec`,
+  array or `Option` of a wider integer is checked element by element; through a reference, a `Map`
+  or a tuple it is a type error. `&mut` arguments need exactly the parameter's integer type. Mixed
+  arithmetic, `min` and `max` have the wider type. Use `as` to truncate on purpose.
 - Integer `as` casts truncate/wrap to the target width (i64/usize wrap in the ±2⁵³ envelope);
   float→int truncates; char↔int uses codepoints; anything→`str` uses display formatting.
 - Closures capture by value, except variables declared `mut` or assigned, which are

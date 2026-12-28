@@ -450,6 +450,16 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
 
   const walk = (e: any, s: State): void => {
     if (!e || typeof e !== "object") return;
+    walkExpr(e, s);
+    if (e._fit && emit && !s.dead && e._ty !== "unknown") {
+      const range = INT_RANGES[e._fit];
+      if (!range) { if (!/unknown/.test(e._ty)) report("narrowing", `elements of ${e._ty} may not fit in ${e._fit}`, e.sp, "unknown"); return; }
+      const v = evalIv({ ...e, _fit: undefined }, s);
+      const st: Obligation["status"] = v.lo >= range.lo && v.hi <= range.hi ? "proved" : v.lo > range.hi || v.hi < range.lo ? "failed" : "unknown";
+      report("narrowing", `${e._ty} value ${st === "proved" ? "fits in" : st === "failed" ? "does not fit in" : "may not fit in"} ${e._fit}`, e.sp, st);
+    }
+  };
+  const walkExpr = (e: any, s: State): void => {
     switch (e.k) {
       case "lit": case "name": case "path": return;
       case "binary": {

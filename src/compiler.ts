@@ -4,7 +4,7 @@
 // closure captures via values-or-cells, pattern compilation, contract chunks
 // for runtime checking in debug builds.
 
-import { lowerMutRefs, narrowInt } from "./lower.ts";
+import { fitTarget, lowerMutRefs, narrowInt } from "./lower.ts";
 export const OP = {
   Const: 0, Load: 1, Store: 2, Pop: 3, Dup: 4,
   Add: 5, Sub: 6, Mul: 7, Div: 8, Mod: 9, Neg: 10, Not: 11,
@@ -18,7 +18,7 @@ export const OP = {
   Assert2: 40, TryOp: 41, TailCall: 42, CallValue: 43,
   AddW: 44, SubW: 45, MulW: 46, DivW: 47, ModW: 48, NegW: 49,
   BitAnd: 50, BitOr: 51, BitXor: 52, Shl: 53, Shr: 54,
-  Cast: 55, MethodCall: 56, LoadElem: 57, BuildVariantFields: 58,
+  Cast: 55, CheckFit: 90, MethodCall: 56, LoadElem: 57, BuildVariantFields: 58,
   LoadUpCell: 59, StoreUpCell: 60, Dup2: 61, MakeRepeat: 62, MakeCell: 63, DivF: 64, ModF: 65, Await: 66, MakeFuture: 67,
   Fit: 68,
 } as const;
@@ -686,7 +686,7 @@ export class Compiler {
       case "ref": this.compileExpr(e.expr, false); break;
       case "cast": {
         this.compileExpr(e.expr, false);
-        this.emitU16(OP.Cast, e.sp, this.constIdx(typeNameOf(e.ty)));
+        this.emitU16(e._checked ? OP.CheckFit : OP.Cast, e.sp, this.constIdx(e._checked ? fitTarget(typeNameOf(e.ty)) : typeNameOf(e.ty)));
         break;
       }
       case "binary": this.compileBinary(e); break;
@@ -1451,7 +1451,7 @@ export class Compiler {
           case OP.Closure: { const f = u16(); const nc = code[ip++]; extra = `fn ${f} caps ${nc}`; ip += nc * 3; break; }
           case OP.MakeArray: case OP.MakeTuple: { extra = String(u16()); break; }
           case OP.MakeStruct: { const s = u16(); const n = code[ip] | (code[ip + 1] << 8); ip += 2; extra = `struct ${s} fields ${n}`; break; }
-          case OP.LoadField: case OP.StoreField: case OP.IsVariant: case OP.Assert2: case OP.Cast: { const i = u16(); extra = JSON.stringify(fn.consts[i]); break; }
+          case OP.LoadField: case OP.StoreField: case OP.IsVariant: case OP.Assert2: case OP.Cast: case OP.CheckFit: { const i = u16(); extra = JSON.stringify(fn.consts[i]); break; }
           case OP.Fit: { const i = u16(); extra = `${OP_NAMES[code[ip++] & 0x7f]} ${fn.consts[i]}`; break; }
           case OP.Range: { extra = String(code[ip++]); break; }
           case OP.BuildVariant: case OP.BuildVariantFields: { const n = u16(); const argc = code[ip++]; extra = `${JSON.stringify(fn.consts[n])} argc ${argc}`; break; }

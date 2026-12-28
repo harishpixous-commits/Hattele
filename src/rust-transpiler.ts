@@ -53,6 +53,20 @@ fn __ht_call(id: usize, args: Vec<V>, caps: Vec<V>) -> V {
     match __HT_HOOKS.get() { Some(h) => (h.call)(id, args, caps), None => __trap("runtime hook not installed", 0) }
 }
 
+#[cold]
+#[inline(never)]
+fn __fit_fail(v: i64, ty: &str, line: i64) -> ! { __trap(&format!("overflow: {} does not fit in {}", v, ty), line) }
+#[inline(always)]
+fn __fit_raw(v: i64, lo: i64, hi: i64, ty: &str, line: i64) -> i64 { if v < lo || v > hi { __fit_fail(v, ty, line) } v }
+fn __fit(v: V, lo: i64, hi: i64, ty: &str, line: i64) -> V { __fit_all(&v, lo, hi, ty, line); v }
+fn __fit_all(v: &V, lo: i64, hi: i64, ty: &str, line: i64) {
+    match v {
+        V::Int(i) => { __fit_raw(*i, lo, hi, ty, line); }
+        V::Arr(a) => for x in a.borrow().iter() { __fit_all(x, lo, hi, ty, line); },
+        V::Obj(o) if o.borrow().variant && o.borrow().name == "Some" => for x in o.borrow().items.iter() { __fit_all(x, lo, hi, ty, line); },
+        _ => {}
+    }
+}
 fn __trap(msg: &str, line: i64) -> ! {
     let _ = writeln!(std::io::stderr(), "error: {} (line {})", msg, line);
     // Inside a request only that request fails (needs an unwinding build).
@@ -4740,8 +4754,8 @@ fn __call_value(cal: &V, args: Vec<V>) -> V {
 `;
 
 import { FOREIGN, foreignCommands } from "./foreign.ts";
-import { lowerMutRefs, narrowInt } from "./lower.ts";
-import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
+import { fitTarget, lowerMutRefs, narrowInt } from "./lower.ts";
+import { INT_RANGES, typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const sanitize = (s: string) => s.replace(/[^A-Za-z0-9_]/g, "_");
 const ind = (lines: string[], n: number) => lines.map((l) => (l.length ? "  ".repeat(n) + l : l));
@@ -5319,6 +5333,10 @@ class RustTranspiler {
         return rep === "f" ? `(-(${this.genAs(e.expr, "f")}))` : this.fitRaw(e._ty, `(${this.genAs(e.expr, "i")}).wrapping_neg()`);
       case "cast": {
         const from = this.valueRep(e.expr)!;
+        if (e._checked && from === "i") {
+          const r = INT_RANGES[typeStr(e.ty)], v = `__fit_raw(${this.genAs(e.expr, "i")}, ${r.lo}, ${r.hi}, ${rustStr(typeStr(e.ty))}, ${line})`;
+          return rep === "f" ? `(${v} as f64)` : v;
+        }
         if (rep !== "i") return from === "b" && rep === "f" ? `((${this.genAs(e.expr, "b")}) as i64 as f64)` : this.genAs(e.expr, rep);
         const ty = typeStr(e.ty), v = `((${this.genAs(e.expr, from)}) as i64)`;
         if (narrowInt(ty)) return this.fitRaw(ty, v);
@@ -5613,7 +5631,9 @@ class RustTranspiler {
         return this.fitInt(e._ty, `__arith("-", &V::Int(0), &(${this.genExpr(e.expr)}), ${line})`, line);
       }
       case "ref": return this.genExpr(e.expr);
-      case "cast": return `__cast(&(${this.genExpr(e.expr)}), ${rustStr(typeStr(e.ty))}, ${line})`;
+      case "cast":
+        if (e._checked) { const t = fitTarget(typeStr(e.ty)), r = INT_RANGES[t]; return `__fit(${this.genExpr(e.expr)}, ${r.lo}, ${r.hi}, ${rustStr(t)}, ${line})`; }
+        return `__cast(&(${this.genExpr(e.expr)}), ${rustStr(typeStr(e.ty))}, ${line})`;
       case "binary": {
         const l = this.genExpr(e.l), r = this.genExpr(e.r); // scalars and comparisons went through genRaw
         switch (e.op) {

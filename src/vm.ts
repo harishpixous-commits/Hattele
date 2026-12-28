@@ -10,6 +10,7 @@ import { gzipSync, gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
+import { INT_RANGES } from "./checker.ts";
 import { HtRuntime } from "./ht-runtime.ts";
 
 export class VmTrap extends Error {
@@ -63,6 +64,13 @@ export function toJsonValue(v: any): any {
 // JSON text of any value. `Json` variants stand for themselves; `Some(x)` is x and
 // `None` is null; a struct or Map is an object, a HashSet or tuple an array; any
 // other enum value is "Name", {"Name": x} or {"Name": [x, y]}.
+/** The first integer inside nested arrays and options that is outside `r`. */
+function misfit(v: any, r: { lo: number; hi: number }): number | null {
+  if (typeof v === "number") return v < r.lo || v > r.hi ? v : null;
+  const items = Array.isArray(v) ? v : v && v.$v === "Some" ? v.a : [];
+  for (const x of items) { const bad = misfit(x, r); if (bad !== null) return bad; }
+  return null;
+}
 export function jsonText(v: any): string {
   if (v === null || v === undefined || typeof v === "function") return "null";
   if (typeof v === "bigint") return String(v);
@@ -2028,6 +2036,13 @@ export class VM {
               if (v.$v === "Some" || v.$v === "Ok") { stack.push(v.a?.[0] ?? null); break; }
             }
             return this.trap("`?` operator used on a value that is not Option/Result", fn, ip0);
+          }
+          case OP.CheckFit: {
+            const ty = consts[code[ip] | (code[ip + 1] << 8)] as string; ip += 2;
+            const v = stack[stack.length - 1], r = INT_RANGES[ty];
+            const bad = typeof v === "number" ? (v < r.lo || v > r.hi ? v : null) : typeof v === "object" ? misfit(v, r) : null;
+            if (bad !== null) return this.trap(`overflow: ${bad} does not fit in ${ty}`, fn, ip0);
+            break;
           }
           case OP.Cast: {
             const ni = code[ip] | (code[ip + 1] << 8); ip += 2;

@@ -13,7 +13,7 @@ import { checkMutRefs } from "./lower.ts";
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
 // version so a verifier fix is never masked by stale "proved" entries.
-export const VERIFY_CACHE_VERSION = 4;
+export const VERIFY_CACHE_VERSION = 5;
 
 export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; status: "proved" | "failed" | "unknown" }
 
@@ -338,6 +338,12 @@ export class Checker {
     for (const item of this.program.items) if (item.k === "const") {
       const t = this.infer(item.value, item.ty ? typeStr(item.ty) : "unknown", [new Map()], this.fnCtx(item, "unknown", ""));
       item.value._ty = t;
+      if (item.ty) {
+        const want = this.resolveAlias(typeStr(item.ty)), range = INT_RANGES[want], v = this.constEval(item.value);
+        this.expectType(want, t, item.value, `constant \`${item.name}\``);
+        delete item.value._fit;
+        if (range && v !== null && (v < range.lo || v > range.hi) && item.value.k !== "lit") this.error(`constant \`${item.name}\` is ${v}, which does not fit in ${want}`, item.value.sp ?? item.sp, "literal-range");
+      }
     }
     this.computeEffects();
     this.enforceEffects();
@@ -429,6 +435,7 @@ export class Checker {
     }
     const bodyTy = this.infer(node.body, ctx.retTy, [env], ctx);
     node._bodyTy = bodyTy;
+    if (node.ret) this.fitValue(node.body, ctx.retTy);
     if (node.ret && family(ctx.retTy) !== "unknown" && family(bodyTy) !== "unknown" && !this.typesCompatible(ctx.retTy, bodyTy)) {
       this.error(`mismatched return types (expected ${ctx.retTy}, found ${bodyTy}) in \`${node.name}\``, node.body.sp, "return-type");
     }
@@ -479,9 +486,63 @@ export class Checker {
   }
 
   /** Report a definite mismatch between the declared type of a slot and the value put into it. */
-  private expectType(expected: string, actual: string, sp: any, what: string, generics: string[] = []) {
+  /** The integer element type an array literal is written into, if that is known. */
+  private intElem(expected: string): string | null {
+    const t = this.resolveAlias(expected.trim());
+    const el = t.startsWith("[") ? t.slice(1, -1).split(";")[0].trim() : baseType(t) === "Vec" ? typeArgsOf(t)[0] ?? "" : "";
+    return INT_RANGES[el] ? el : null;
+  }
+  private expectType(expected: string, actual: string, value: any, what: string, generics: string[] = []) {
     if (generics.some((g) => new RegExp(`\\b${g}\\b`).test(expected))) return;
-    if (!this.typesCompatible(expected, actual)) this.error(`mismatched types: ${what} expects ${expected}, found ${actual}`, sp, "type-mismatch");
+    if (!this.typesCompatible(expected, actual)) this.error(`mismatched types: ${what} expects ${expected}, found ${actual}`, value.sp, "type-mismatch");
+    else this.fitValue(value, expected);
+  }
+  /**
+   * An integer going into a type that cannot hold every value of its own type is range-checked:
+   * `_fit` makes the verifier state an obligation and every backend check it, in release too.
+   * Without this a `u8` could hold 300 while proofs rely on it being at most 255.
+   */
+  private fitValue(e: any, expected: string) {
+    if (!e || typeof e !== "object") return;
+    if (e.k === "block") return this.fitValue(e.tail, expected);
+    if (e.k === "if") { this.fitValue(e.then, expected); return this.fitValue(e.els, expected); }
+    if (e.k === "match") { for (const arm of e.arms ?? []) this.fitValue(arm.body, expected); return; }
+    delete e._fit;
+    this.fitContainer(e, expected);
+    const bare = (t: string) => baseType(this.resolveAlias(String(t).trim().replace(/^&\s*(?!mut\b)/, "").trim()));
+    const to = bare(expected), from = bare(e._ty ?? "unknown");
+    const want = INT_RANGES[to], have = INT_RANGES[from === "int" ? "i64" : from];
+    if (!want || e.k === "lit" || e._ty === "never" || (want.lo <= I64_MIN && want.hi >= I64_MAX)) return;
+    if (have ? have.lo < want.lo || have.hi > want.hi : from === "unknown") e._fit = to;
+  }
+  /** Containers: an owned one is checked element by element, once; anything else is a mismatch. */
+  private fitContainer(e: any, expected: string) {
+    const strip = (t: string) => this.resolveAlias(t.trim().replace(/^(&mut\s+|&)+/, "").trim());
+    const actual = String(e._ty ?? "unknown");
+    const x = strip(expected), a = strip(actual);
+    const args = (t: string) => (t.startsWith("[") ? [t.slice(1, -1).split(";")[0].trim()] : t.startsWith("(") ? (t === "()" ? [] : this.splitTuple(t)) : typeArgsOf(t));
+    let guess = false; // an element type nobody knows goes into a narrower one: check, but never reject
+    // null: nothing narrows; otherwise whether every narrowed integer sits under plain sequences and options
+    const narrows = (p: string, q: string, plain: boolean): boolean | null => {
+      const P = strip(p), Q = strip(q), want = INT_RANGES[P], have = INT_RANGES[Q === "int" ? "i64" : Q];
+      if (want && have) return have.lo < want.lo || have.hi > want.hi ? plain : null;
+      if (want && Q === "unknown" && (want.lo > I64_MIN || want.hi < I64_MAX)) { guess = true; return null; }
+      const ps = args(P), qs = args(Q);
+      const found = ps.map((t, i) => narrows(t, qs[i] ?? "unknown", plain && (P.startsWith("[") || ["Vec", "Option"].includes(baseType(P))))).filter((r) => r !== null);
+      return found.length ? found.every(Boolean) : null;
+    };
+    // Through `&mut` values travel both ways, so the integer types have to agree exactly.
+    if (/^&mut\b/.test(expected.trim()) && /^&mut\b/.test(actual.trim()) && (narrows(x, a, true) !== null || narrows(a, x, true) !== null)) {
+      this.error(`mismatched types: expected ${expected}, found ${actual}; a \`&mut\` argument must have exactly the parameter's integer type`, e.sp, "type-mismatch");
+      return;
+    }
+    guess = false;
+    if (INT_RANGES[x] || INT_RANGES[a]) return;
+    const r = narrows(x, a, true), owned = !expected.trim().startsWith("&") && !actual.trim().startsWith("&");
+    if (r === null && !guess) return;
+    if (owned && r !== false && (r || /^(\[|Vec<|Option<)/.test(x))) { e._fit = x; return; }
+    if (r === null) return;
+    this.error(`mismatched types: expected ${expected}, found ${actual}, whose integers may not fit; declare the value with the type ${x}`, e.sp, "type-mismatch");
   }
   private genericsOf(owner: string | undefined): string[] {
     return this.structs.get(owner ?? "")?.node?.generics ?? this.enumGenerics.get(owner ?? "") ?? [];
@@ -692,12 +753,22 @@ export class Checker {
         break;
       }
       case "tuple": {
-        const elems = e.elems.map((x: any) => { const t = this.infer(x, "unknown", scopes, ctx); this.markMoved(x, scopes); return t; });
+        const slots = /^\(.+\)$/.test(expected) ? this.splitTuple(expected) : [];
+        const elems = e.elems.map((x: any, i: number) => {
+          const slot = INT_RANGES[baseType(slots[i] ?? "")] ? slots[i] : null;
+          let t = this.infer(x, slot ?? "unknown", scopes, ctx);
+          if (slot) { this.expectType(slot, t, x, "this element"); t = slot; } this.markMoved(x, scopes); return t; });
         ty = `(${elems.join(", ")})`;
         break;
       }
       case "array": {
         let elem = "unknown";
+        const slot = this.intElem(expected);
+        if (slot) {
+          for (const x of e.elems) { this.expectType(slot, this.infer(x, slot, scopes, ctx), x, "this element"); }
+          ty = baseType(expected) === "Vec" ? `Vec<${slot}>` : `[${slot}]`;
+          break;
+        }
         for (const x of e.elems) { const t = this.infer(x, elem === "unknown" ? "unknown" : elem, scopes, ctx); if (elem === "unknown") elem = t; this.markMoved(x, scopes); }
         const expBase = baseType(expected);
         if (elem === "unknown" && expBase === "Vec") elem = typeArgsOf(expected)[0] ?? elem;
@@ -705,7 +776,9 @@ export class Checker {
         break;
       }
       case "arrayrepeat": {
-        const et = this.infer(e.elem, "unknown", scopes, ctx);
+        const slot = this.intElem(expected);
+        let et = this.infer(e.elem, slot ?? "unknown", scopes, ctx);
+        if (slot) { this.expectType(slot, et, e.elem, "this element"); et = slot; }
         this.infer(e.count, "unknown", scopes, ctx);
         ty = e.vec ? `Vec<${et}>` : `[${et}]`;
         break;
@@ -791,6 +864,7 @@ export class Checker {
       case "return": {
         const t = e.value ? this.infer(e.value, ctx.retTy, scopes, ctx) : "()";
         if (e.value?.k === "name") this.markMoved(e.value, scopes);
+        if (e.value) this.fitValue(e.value, ctx.retTy);
         ctx.returns.push(t);
         ty = "never";
         break;
@@ -817,6 +891,19 @@ export class Checker {
     return false;
   }
 
+  /** The type both integers fit in. A literal takes the other side's type when it fits there. */
+  private commonInt(lt: string, rt: string, l: any, r: any): string {
+    const strip = (t: string) => baseType(this.resolveAlias(t.replace(/^(&mut\s+|&)+/, "").trim()));
+    const L = INT_RANGES[strip(lt)], R = INT_RANGES[strip(rt)];
+    if (!L || !R) return l?.k === "lit" ? rt : lt;
+    const fits = (x: any, t: Interval) => x?.k === "lit" && x.litKind === "int" && x.v >= t.lo && x.v <= t.hi;
+    if (fits(l, R)) return rt;
+    if (fits(r, L)) return lt;
+    return L.lo <= R.lo && L.hi >= R.hi ? lt : R.lo <= L.lo && R.hi >= L.hi ? rt : "i64";
+  }
+  private joinInt(a: string, b: string, x: any, y: any): string {
+    return family(a) === "int" && family(b) === "int" ? this.commonInt(a, b, x, y) : a;
+  }
   binaryType(op: string, lt: string, rt: string, e: any): string {
     if (["==", "!=", "<", "<=", ">", ">="].includes(op)) return "bool";
     if (op === "&&" || op === "||") {
@@ -831,7 +918,7 @@ export class Checker {
     if ((fl === "float" || fr === "float") && (fl === "unknown" || fr === "unknown" || fl === "float" || fr === "float")) {
       return fl === "float" ? lt : fr === "float" ? rt : "f64";
     }
-    if (fl === "int" && fr === "int") return e.l?.k === "lit" ? rt : lt;
+    if (fl === "int" && fr === "int") return op === "<<" || op === ">>" ? lt : this.commonInt(lt, rt, e.l, e.r);
     if (fl === "int" || fr === "int") return fl === "int" ? lt : rt;
     if (fl === "float" || fr === "float") return fl === "float" ? lt : rt;
     if (fl === "str" || fr === "str") return "str";
@@ -922,7 +1009,7 @@ export class Checker {
       this.error("invalid assignment target", tgt.sp, "assign-target");
     }
     const vt = this.infer(e.value, targetTy, scopes, ctx);
-    if (e.op === "=") this.expectType(targetTy, vt, e.value?.sp ?? e.sp, "this assignment", ctx.generics);
+    if (e.op === "=") this.expectType(targetTy, vt, e.value ?? e, "this assignment", ctx.generics);
     if (e.value?.k === "name" && !(tgt.k === "name" && tgt.name === e.value.name)) this.markMoved(e.value, scopes);
     if (tgt.k === "name") {
       const tv = this.lookup(scopes, tgt.name);
@@ -1003,7 +1090,15 @@ export class Checker {
     }
     // enum variant constructors (Some/Ok/Err, Enum::Variant)
     if (variantName && (variantName === "Some" || variantName === "Ok" || variantName === "Err" || variantName === "None")) {
-      const argTys = e.args.map((a: any) => { const t = this.infer(a, "unknown", scopes, ctx); this.markMoved(a, scopes); return t; });
+      const wrapper = variantName === "Some" ? "Option" : "Result";
+      const slotTy = this.resolveAlias((expected && baseType(expected) === wrapper && typeArgsOf(expected)[variantName === "Err" ? 1 : 0]) || "unknown");
+      const slot = INT_RANGES[slotTy] || (slotTy !== "unknown" && this.intElem(slotTy)) ? slotTy : null;
+      const argTys = e.args.map((a: any) => {
+        const t = this.infer(a, slot ?? "unknown", scopes, ctx);
+        if (slot) this.expectType(slot, t, a, `\`${variantName}\``);
+        this.markMoved(a, scopes);
+        return slot ?? t;
+      });
       if (variantName === "Some") return `Option<${(expected && baseType(expected) === "Option" && typeArgsOf(expected)[0]) || argTys[0] || "unknown"}>`;
       if (variantName === "None") return (expected && baseType(expected) === "Option") ? expected : "Option<unknown>";
       if (variantName === "Ok") return `Result<${argTys[0] ?? "unknown"}, unknown>`;
@@ -1012,7 +1107,7 @@ export class Checker {
     if (variantName && variantPrefix && this.enums.has(variantPrefix) && this.enums.get(variantPrefix)!.has(variantName)) {
       e.args.forEach((a: any, i: number) => {
         const ft = this.enums.get(variantPrefix!)!.get(variantName!)?.fields?.[i] ?? "unknown";
-        this.expectType(ft, this.infer(a, ft, scopes, ctx), a.sp ?? e.sp, `variant \`${variantName}\``, this.genericsOf(variantPrefix!));
+        this.expectType(ft, this.infer(a, ft, scopes, ctx), a, `variant \`${variantName}\``, this.genericsOf(variantPrefix!));
       });
       return variantPrefix;
     }
@@ -1021,7 +1116,7 @@ export class Checker {
       const fields = found.def.fields ?? [];
       e.args.forEach((a: any, i: number) => {
         const ft = fields[i] ?? "unknown";
-        this.expectType(ft, this.infer(a, ft, scopes, ctx), a.sp ?? e.sp, `variant \`${variantName}\``, this.genericsOf(found.enumName));
+        this.expectType(ft, this.infer(a, ft, scopes, ctx), a, `variant \`${variantName}\``, this.genericsOf(found.enumName));
       });
       return found.enumName === "Option" ? "Option<unknown>" : found.enumName === "Result" ? "Result<unknown, unknown>" : found.enumName;
     }
@@ -1048,7 +1143,7 @@ export class Checker {
         if (!a) return "unknown";
         const pt = p.ty ? this.resolveAlias(typeStr(p.ty)) : "unknown";
         const at = this.infer(a, pt, scopes, ctx);
-        this.expectType(pt, at, a.sp ?? e.sp, `parameter \`${p.selfKind ? "self" : p.name}\` of \`${calleeName}\``, [...sig.generics, ...this.genericsOf(sig.owner)]);
+        this.expectType(pt, at, a, `parameter \`${p.selfKind ? "self" : p.name}\` of \`${calleeName}\``, [...sig.generics, ...this.genericsOf(sig.owner)]);
         if (!pt.startsWith("&")) this.markMoved(a, scopes);
         return at;
       });
@@ -1244,8 +1339,9 @@ export class Checker {
     }
     if (name === "min" || name === "max") {
       const t = e.args[0] ? this.infer(e.args[0], "unknown", scopes, ctx) : "unknown";
-      e.args.slice(1).forEach((a: any) => this.infer(a, t, scopes, ctx));
-      return t;
+      let ty = t;
+      e.args.slice(1).forEach((a: any, i: number) => { ty = this.joinInt(ty, this.infer(a, t, scopes, ctx), i === 0 ? e.args[0] : null, a); });
+      return ty;
     }
     if (name === "pow") {
       const a = e.args[0] ? this.infer(e.args[0], "unknown", scopes, ctx) : "unknown";
@@ -1453,7 +1549,7 @@ export class Checker {
         const p = sig.params.filter((p: any) => !p.selfKind)[i];
         const pt2 = p?.ty ? typeStr(p.ty) : "unknown";
         const at = this.infer(a, pt2, scopes, ctx);
-        if (p) this.expectType(pt2, at, a.sp ?? e.sp, `parameter \`${p.name}\` of \`${name}\``, [...sig!.generics, ...this.genericsOf(b), "Self"]);
+        if (p) this.expectType(pt2, at, a, `parameter \`${p.name}\` of \`${name}\``, [...sig!.generics, ...this.genericsOf(b), "Self"]);
         if (!pt2.startsWith("&")) this.markMoved(a, scopes);
         return at;
       });
@@ -1516,7 +1612,7 @@ export class Checker {
       const elem = typeArgsOf(ot)[0] ?? "unknown";
       const inferArgsS = () => args.map((a: any) => this.infer(a, elem, scopes, ctx));
       switch (name) {
-        case "insert": inferArgsS(); return "bool";
+        case "insert": inferArgsS(); if (args[0]) this.fitValue(args[0], elem); return "bool";
         case "contains": inferArgsS(); return "bool";
         case "remove": inferArgsS(); return "bool";
         case "len": case "count": inferArgsS(); return "usize";
@@ -1533,7 +1629,7 @@ export class Checker {
       const inferArgs2 = () => args.map((a: any, i: number) => this.infer(a, i === 0 ? (mk ?? "unknown") : i === 1 ? (mv ?? "unknown") : "unknown", scopes, ctx));
       switch (name) {
         case "new": inferArgs2(); return ot;
-        case "insert": inferArgs2(); return `Option<${mv ?? "unknown"}>`;
+        case "insert": inferArgs2(); if (args[0]) this.fitValue(args[0], mk ?? "unknown"); if (args[1]) this.fitValue(args[1], mv ?? "unknown"); return `Option<${mv ?? "unknown"}>`;
         case "get": inferArgs2(); return `Option<${mv ?? "unknown"}>`;
         case "remove": inferArgs2(); return `Option<${mv ?? "unknown"}>`;
         case "contains_key": inferArgs2(); return "bool";
@@ -1562,7 +1658,7 @@ export class Checker {
       case "starts_with": case "ends_with": case "contains": case "any": case "all": inferArgs(); return "bool";
       case "push": {
         const at = args[0] ? this.infer(args[0], b === "Vec" ? elem : "unknown", scopes, ctx) : "unknown";
-        if (b === "Vec" && args[0]) this.expectType(elem, at, args[0].sp ?? e.sp, `\`push\` on ${ot}`, ctx.generics);
+        if (b === "Vec" && args[0]) this.expectType(elem, at, args[0], `\`push\` on ${ot}`, ctx.generics);
         return "()";
       }
       case "capacity": inferArgs(); return "usize";
@@ -1571,10 +1667,10 @@ export class Checker {
       case "dedup": inferArgs(); return "()";
       case "bytes": inferArgs(); return "Vec<i64>";
       case "pop": inferArgs(); return `Option<${elem}>`;
-      case "insert": inferArgs(); return "()";
+      case "insert": inferArgs(); if (args[1]) { this.infer(args[1], elem, scopes, ctx); this.fitValue(args[1], elem); } return "()";
       case "get": case "first": case "last": inferArgs(); return `Option<${elem}>`;
       case "iter": case "iter_mut": case "into_iter": case "cloned": case "copied": inferArgs(); return ot;
-      case "collect": inferArgs(); return (e.turbo?.[0] ? this.resolveAlias(typeStr(e.turbo[0])) : ot);
+      case "collect": inferArgs(); return (e.turbo?.[0] ? this.resolveAlias(typeStr(e.turbo[0])) : ot === "range" ? "Vec<i64>" : ot);
       case "chars": inferArgs(); return "Vec<char>";
       case "split": case "split_whitespace": case "lines": inferArgs("str"); return "Vec<str>";
       case "trim": case "to_lowercase": case "to_uppercase": case "replace": case "repeat": case "to_string": case "as_str":
@@ -1597,7 +1693,8 @@ export class Checker {
       case "find": inferLambda(0, [elem]); return `Option<${elem}>`;
       case "min": case "max": {
         if (b === "Vec" || ot.startsWith("[")) { inferArgs(); return elem; }
-        inferArgs(ot); return ot;
+        const at = inferArgs(ot)[0];
+        return at === undefined ? ot : this.joinInt(ot, at, e.obj, args[0]);
       }
       case "sort": case "sort_by": case "reverse": case "retain": {
         if (args[0]) inferLambda(0, [elem, elem]);
@@ -1648,7 +1745,7 @@ export class Checker {
           this.infer(f.value, "unknown", scopes, ctx);
         } else {
         const vt = this.infer(f.value, ft, scopes, ctx);
-        this.expectType(ft, vt, f.value?.sp ?? f.sp, `field \`${f.name}\` of \`${name}\``, [...this.genericsOf(name), ...this.genericsOf(e.path[e.path.length - 2])]);
+        this.expectType(ft, vt, f.value ?? f, `field \`${f.name}\` of \`${name}\``, [...this.genericsOf(name), ...this.genericsOf(e.path[e.path.length - 2])]);
         this.markMoved(f.value, scopes);
       }
       }
@@ -1677,7 +1774,7 @@ export class Checker {
         }
       } else {
         const vt = this.infer(f.value, ft, scopes, ctx);
-        this.expectType(ft, vt, f.value?.sp ?? f.sp, `field \`${f.name}\` of \`${name}\``, [...this.genericsOf(name), ...this.genericsOf(e.path[e.path.length - 2])]);
+        this.expectType(ft, vt, f.value ?? f, `field \`${f.name}\` of \`${name}\``, [...this.genericsOf(name), ...this.genericsOf(e.path[e.path.length - 2])]);
         this.markMoved(f.value, scopes);
       }
     }
@@ -1704,7 +1801,7 @@ export class Checker {
       if (st.k === "let") {
         const annot = st.ty ? this.resolveAlias(typeStr(st.ty)) : "unknown";
         const it = st.init ? this.infer(st.init, annot, scopes, ctx) : annot;
-        if (st.init && annot !== "unknown") this.expectType(annot, it, st.init.sp ?? st.sp, "this binding", ctx.generics);
+        if (st.init && annot !== "unknown") this.expectType(annot, it, st.init, "this binding", ctx.generics);
         if (st.init?.k === "name") this.markMoved(st.init, scopes);
         const bindTy = annot !== "unknown" ? annot : it;
         this.bindPattern(st.pat, bindTy, scopes, st.sp, st.init ? this.taintOf(st.init, scopes) : false);
@@ -1869,8 +1966,13 @@ export class Checker {
       return "never";
     }
     if (name === "vec") {
-      let elem = "unknown";
-      for (const a of e.args) { const t = this.infer(a, elem, scopes, ctx); if (elem === "unknown") elem = t; }
+      let elem = this.intElem(expected) ?? "unknown";
+      for (const a of e.args) {
+        const t = this.infer(a, elem, scopes, ctx);
+        if (elem === "unknown") elem = t;
+        else if (family(t) === "int" || t === "unknown") this.fitValue(a, elem);
+        else if (this.intElem(expected)) this.expectType(elem, t, a, "this element");
+      }
       return `Vec<${elem}>`;
     }
     if (name === "format") {
@@ -1937,6 +2039,14 @@ export class Checker {
 
   /** Interval of `e`; values of integer type never leave the checked i64 envelope. */
   evalInterval(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
+    const iv = this.evalIntervalOf(e, env, lenMap, excl);
+    const fit = e?._fit ? INT_RANGES[e._fit] : null;
+    if (!fit) return iv;
+    // The value was range-checked, so execution only continues inside the range.
+    const lo = Math.max(iv.lo, fit.lo), hi = Math.min(iv.hi, fit.hi);
+    return lo <= hi ? { lo, hi } : { ...fit };
+  }
+  private evalIntervalOf(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
     const v = this.rawInterval(e, env, lenMap, excl);
     const isValue = e && e.k !== "binary" && e.k !== "unary" && e.k !== "lit";
     if (!isValue || typeof e._ty !== "string" || !INT_FAMILY.has(baseType(e._ty.replace(/^&mut\s+|^&/, "")))) return v;

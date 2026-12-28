@@ -1,0 +1,31 @@
+struct Q { b: u8, c: usize }
+fn big(a: i64) -> u8 { let x: u8 = a; x }
+fn sub(a: u64, b: u64) -> u64 { a - b }
+fn ret(a: i64) -> u8 { if a > 0 { a } else { 0 } }
+fn take(a: u8) -> i64 { 1000 - (a as i64) }
+fn id(x: i64) -> i64 { if x > 1000000 { 0 } else { x } }
+fn main() {
+    let k = int(args()[0]); let w = id(0 - 1);
+    let mut u: usize = id(3); let mut q = Q { b: 1, c: 2 }; let mut v: Vec<u8> = vec![1, 2]; let mut z: Vec<usize> = vec![1, 2];
+    if k == 0 { println!("{} {} {} {}", big(255), sub(5, 3), ret(7), take(3)); u -= 3; q.c -= 2; z[k + 1] -= 2; q.b = u; v.push(u); println!("{} {:?} {:?}", u, q, z); println!("{:?}", v); }
+    if k == 1 { println!("{}", big(300)); }
+    if k == 2 { println!("{}", sub(3, 5)); }
+    if k == 3 { println!("{}", ret(256)); }
+    if k == 4 { println!("{}", take(id(k * 100))); }
+    if k == 5 { q.b = id(k * 100); }
+    if k == 6 { u -= 4; }
+    if k == 7 { q.c -= 3; }
+    if k == 8 { z[k - 7] -= 3; }
+    if k == 9 { v.push(id(k * 100)); }
+    if k == 10 { v = vec![id(k * 100)]; }
+    if k == 11 { let _t = Q { b: 0, c: k * w }; }
+    if k == 12 { let r: usize = k * w; println!("{}", r); }
+    if k == 13 { let y: u8 = 200; println!("{}", y.pow(2)); }
+    if k == 14 { let g: Vec<u8> = mk(id(k * 100)); println!("{:?}", g); }
+    if k == 15 { let o: Option<u8> = Some(id(k * 100)); println!("{:?}", o); }
+    if k == 16 { let r: Vec<usize> = (w..4).collect(); println!("{:?}", r); }
+    if k == 17 { let nums = vec![1, 2, 3]; let r: Vec<usize> = (0..4).collect(); println!("{} {:?}", total(nums), r); }
+    println!("end {} {:?}", u, q);
+}
+fn mk(a: i64) -> Vec<i64> { vec![a] }
+fn total(v: Vec<u32>) -> u32 { let mut t: u32 = 0; for x in v { t += x; } t }
