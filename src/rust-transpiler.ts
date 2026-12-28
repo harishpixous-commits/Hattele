@@ -4243,6 +4243,14 @@ fn __setix(v: &V, i: i64, val: V, line: i64) {
     if let V::Arr(a) = v { if let Some(slot) = a.borrow_mut().get_mut(i as usize) { *slot = val; return; } }
     __set_idx(v, &V::Int(i), V::Null, line);
 }
+#[cold]
+fn __oob(len: usize, i: i64, line: i64) -> ! { __trap(&format!("index out of bounds: the len is {} but the index is {}", len, i), line) }
+#[inline]
+fn __nat_len(n: i64, line: i64) -> usize { if n < 0 { __trap("repeat count must be non-negative", line); } n as usize }
+#[inline]
+fn __nat_get<T: Copy>(v: &[T], i: i64, line: i64) -> T { match v.get(i as usize) { Some(x) => *x, None => __oob(v.len(), i, line) } }
+#[inline]
+fn __nat_slot<T>(v: &mut [T], i: i64, line: i64) -> &mut T { let n = v.len(); match v.get_mut(i as usize) { Some(x) => x, None => __oob(n, i, line) } }
 fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
     if let Some(v) = __ht_dispatch(recv, name, args.clone()) { return v; }
     if matches!(recv, V::Map(_)) { return __map_method(recv, name, args, line); }
@@ -4783,7 +4791,8 @@ const scalarRep = (ty: unknown): Rep | null => {
 };
 const isVecTy = (ty: unknown) => typeof ty === "string" && /^(&mut\s+|&)?(Vec<|\[)/.test(ty);
 
-interface RVar { rust: string; cell: boolean; ty: string; rep?: Rep | null }
+/** `vec` marks a local array held as a native `Vec` of that scalar. */
+interface RVar { rust: string; cell: boolean; ty: string; rep?: Rep | null; vec?: Rep | null }
 interface RCap { kind: string; idx: number; rust: string; cell: boolean; rep?: Rep | null }
 interface RFnCtx {
   node: any; rustName: string; topName: string | null;
@@ -4792,9 +4801,10 @@ interface RFnCtx {
   captures: RCap[]; capMap: Map<string, number>;
   cellVars: Set<string>; paramVars: RVar[];
   ret?: Rep | null;
+  vecs?: Set<any>;
 }
 interface RLoop { label: string; resValue: boolean; incVar?: string }
-type Resolved = { kind: "local"; rust: string; cell: boolean; ty: string; rep?: Rep | null } | { kind: "cap"; idx: number; cell: boolean };
+type Resolved = { kind: "local"; rust: string; cell: boolean; ty: string; rep?: Rep | null; vec?: Rep | null } | { kind: "cap"; idx: number; cell: boolean };
 
 export interface RustTranspileOptions { ssrServe?: { title: string; port: number } }
 
@@ -4907,7 +4917,7 @@ class RustTranspiler {
     const ctx = this.fnCtxs[ci];
     for (let i = ctx.frames.length - 1; i >= 0; i--) {
       const v = ctx.frames[i].get(name);
-      if (v) return { kind: "local", rust: v.rust, cell: v.cell, ty: v.ty, rep: v.rep };
+      if (v) return { kind: "local", rust: v.rust, cell: v.cell, ty: v.ty, rep: v.rep, vec: v.vec };
     }
     if (ci === 0) return null;
     const sub = this.resolveInCtx(ci - 1, name);
@@ -4937,7 +4947,7 @@ class RustTranspiler {
   loadName(name: string): string | null {
     const r = this.resolve(name);
     if (!r) return null;
-    if (r.kind === "local") return r.cell ? `(*${r.rust}.borrow()).clone()` : r.rep ? boxed(r.rust, r.rep) : `${r.rust}.clone()`;
+    if (r.kind === "local") return r.cell ? `(*${r.rust}.borrow()).clone()` : r.vec ? `__arrv(${r.rust}.iter().map(|x| ${boxed("*x", r.vec)}).collect())` : r.rep ? boxed(r.rust, r.rep) : `${r.rust}.clone()`;
     return r.cell ? `__cap_cell_get(&caps, ${r.idx})` : `caps[${r.idx}].clone()`;
   }
 
@@ -5016,6 +5026,7 @@ class RustTranspiler {
     this.fnCtxs.push(ctx);
     const sig = this.nativeSig(node);
     ctx.ret = sig.ret;
+    ctx.vecs = this.nativeVecs(node);
     const paramLines: string[] = [], decls: string[] = [];
     (node.params ?? []).forEach((p: any, i: number) => {
       const nm = p.selfKind ? "self" : p.name === "_" ? `_${i}` : p.name;
@@ -5069,6 +5080,78 @@ class RustTranspiler {
       this.nativeSigs.set(node, sig);
     }
     return sig;
+  }
+  /** The scalar an array type holds, or null. */
+  elemRep(ty: unknown): Rep | null {
+    const m = typeof ty === "string" ? /^(?:Vec<(.*)>|\[([^;]*)(?:;.*)?\])$/.exec(ty) : null;
+    return m ? scalarRep((m[1] ?? m[2]).trim()) : null;
+  }
+  isEmptyVecCall(e: any): boolean {
+    return e?.k === "call" && e.f?.k === "path" && e.f.parts.length === 2 && e.f.parts[0] === "Vec" && e.f.parts[1] === "new";
+  }
+  /**
+   * `let` statements whose array can be a native `Vec<i64|f64|bool>`: every use
+   * of the variable indexes it, measures it, pushes to it, loops over it, prints
+   * it or returns it. Anything that could alias it keeps the shared boxed form.
+   */
+  nativeVecs(node: any): Set<any> {
+    const lets = new Map<string, any>(), declared = new Map<string, number>(), bad = new Set<string>();
+    const target = (e: any): string | null => {
+      while (e?.k === "ref" || (e?.k === "unary" && e.op === "*")) e = e.expr;
+      return e?.k === "name" ? e.name : null;
+    };
+    const isInt = (e: any) => (e?.k === "lit" ? e.litKind === "int" : scalarRep(e?._ty) === "i");
+    const walk = (x: any, closed: boolean): void => {
+      if (!x || typeof x !== "object") return;
+      if (Array.isArray(x)) { for (const y of x) walk(y, closed); return; }
+      const go = (y: any) => walk(y, closed);
+      switch (x.k) {
+        case "name": bad.add(x.name); return;
+        case "pname": case "pname_or_variant": declared.set(x.name, (declared.get(x.name) ?? 0) + 1); return;
+        case "closure": case "asyncblock":
+          for (const p of x.params ?? []) if (p.name) declared.set(p.name, (declared.get(p.name) ?? 0) + 1);
+          walk(x.body, true); return;
+        case "let": {
+          go(x.pat); go(x.init);
+          const i = x.init, name = x.pat?.k === "pname" || x.pat?.k === "pname_or_variant" ? x.pat.name : null;
+          const fresh = i && (i.k === "arrayrepeat" || i.k === "array" || (i.k === "macro" && i.name === "vec") || this.isEmptyVecCall(i));
+          if (name && fresh && !closed && this.elemRep(x._ty)) lets.set(name, x);
+          return;
+        }
+      }
+      if (!closed) {
+        if (x.k === "index" && target(x.obj) !== null && scalarRep(x._ty) && isInt(x.idx)) { go(x.idx); return; }
+        if (x.k === "assign" && x.op !== "=" && x.target?.k === "index" && scalarRep(x.target._ty) === "b") { const n = target(x.target.obj); if (n) bad.add(n); }
+        if (x.k === "call" && x.f?.k === "name" && x.f.name === "len" && x.args?.length === 1 && target(x.args[0]) !== null) return;
+        if (x.k === "method" && !x._sig?.node && target(x.obj) !== null) {
+          if ((x.name === "len" || x.name === "is_empty") && !x.args?.length) return;
+          if (x.name === "push" && x.args?.length === 1) { go(x.args[0]); return; }
+        }
+        if (x.k === "for" && target(x.iter) !== null) { go(x.pat); go(x.body); return; }
+        if (x.k === "macro" && ["println", "print", "eprintln", "eprint", "format"].includes(x.name)) { for (const a of x.args ?? []) if (target(a) === null) go(a); return; }
+        if (x.k === "return" && target(x.value) !== null) return;
+      }
+      for (const k in x) if (k !== "sp" && k[0] !== "_") go(x[k]);
+    };
+    for (const p of node.params ?? []) if (p.name) declared.set(p.name, 1);
+    const body = node.body;
+    if (body.k === "block") { walk(body.stmts, false); if (target(body.tail) === null) walk(body.tail, false); } else walk(body, false);
+    return new Set([...lets].filter(([n]) => !bad.has(n) && declared.get(n) === 1).map(([, st]) => st));
+  }
+  nativeVec(e: any): RVar | null {
+    while (e?.k === "ref" || (e?.k === "unary" && e.op === "*")) e = e.expr;
+    const v = e?.k === "name" ? this.localVar(e.name) : null;
+    return v?.vec ? v : null;
+  }
+  /** `let` of a native array. */
+  genNativeVec(st: any): string[] {
+    const rep = this.elemRep(st._ty)!, i = st.init, line = st.sp?.line ?? 0;
+    let init: string;
+    if (i.k === "arrayrepeat") init = `{ let __e = ${this.genAs(i.elem, rep)}; let __n = ${this.genAs(i.count, "i")}; vec![__e; __nat_len(__n, ${line})] }`;
+    else init = `vec![${(i.k === "array" ? i.elems : i.k === "macro" ? i.args : []).map((x: any) => this.genAs(x, rep)).join(", ")}]`;
+    const v = this.declareVar(st.pat.name, false, st._ty);
+    v.vec = rep;
+    return [`let mut ${v.rust}: Vec<${REP_TYPE[rep]}> = ${init};`];
   }
   /** Stands where a function or block has no value to give. */
   noValue(ret = this.ctx?.ret): string { return ret ? `__trap("missing return value", 0)` : `V::Null`; }
@@ -5124,11 +5207,12 @@ class RustTranspiler {
         if (l === "i" && r === "i") return "i";
         return ["+", "-", "*", "/", "%"].includes(e.op) ? "f" : null;
       }
-      case "index": return isVecTy(e.obj?._ty) && this.valueRep(e.idx) === "i" ? scalarRep(e._ty) : null;
+      case "index": return this.nativeVec(e.obj)?.vec ?? (isVecTy(e.obj?._ty) && this.valueRep(e.idx) === "i" ? scalarRep(e._ty) : null);
       case "field": return ["old", "new", "now"].includes(e.name) ? null : scalarRep(e._ty);
       case "call": case "method": {
         const node = this.directCallee(e);
         if (node) return node.async ? null : this.nativeSig(node).ret;
+        if (e.k === "method" && this.nativeVec(e.obj)) return e.name === "len" ? "i" : e.name === "is_empty" ? "b" : null;
         if (e.k === "call") return e.f?.k === "name" && e.f.name === "len" && (e.args ?? []).length === 1 && !this.localVar("len") ? "i" : null;
         if (e._sig?.node) return null;
         if (e.name === "len" && isVecTy(e.obj?._ty)) return "i";
@@ -5157,7 +5241,7 @@ class RustTranspiler {
     let x = e;
     while (x?.k === "ref" || (x?.k === "unary" && x.op === "*")) x = x.expr;
     const v = x?.k === "name" ? this.localVar(x.name) : null;
-    return v && !v.cell && !v.rep ? `&${v.rust}` : `&(${this.genExpr(e)})`;
+    return v && !v.cell && !v.rep && !v.vec ? `&${v.rust}` : `&(${this.genExpr(e)})`;
   }
   fitRaw(ty: unknown, code: string): string {
     const narrow = narrowInt(ty);
@@ -5212,6 +5296,8 @@ class RustTranspiler {
       case "index": {
         const t = this.temp();
         const idx = this.genAs(e.idx, "i");
+        const nat = this.nativeVec(e.obj);
+        if (nat) return `{ let ${t} = ${idx}; ${nat.vec === rep ? "" : "("}__nat_get(&${nat.rust}, ${t}, ${line})${nat.vec === rep ? "" : ") as f64"} }`;
         return `{ let ${t} = ${idx}; __ix${rep}(${this.genRef(e.obj)}, ${t}, ${line}) }`;
       }
       case "field": return unboxed(/^\d+$/.test(e.name)
@@ -5220,6 +5306,8 @@ class RustTranspiler {
       case "call": case "method": {
         const node = this.directCallee(e);
         if (node) return this.directCall(e, node);
+        const nat = this.nativeVec(e.k === "call" ? e.args[0] : e.obj);
+        if (nat) return e.name === "is_empty" ? `${nat.rust}.is_empty()` : `(${nat.rust}.len() as i64)`;
         if (e.k === "call") return `__len(${this.genRef(e.args[0])}, ${line})`;
         if (e.name === "len") return `__len(${this.genRef(e.obj)}, ${line})`;
         return `(${this.genAs(e.obj, "i")}).${e.name}(${this.genAs(e.args[0], "i")})`;
@@ -5285,6 +5373,7 @@ class RustTranspiler {
     switch (st.k) {
       case "let": {
         const pat = st.pat;
+        if (this.ctx.vecs?.has(st)) return this.genNativeVec(st);
         if (st.init && this.isPlainVar(pat)) {
           const has = this.repOf(st.init), want = scalarRep((st as any)._ty);
           const rep = has && (!want || want === has) ? has : has === "i" && want === "f" ? "f" : null;
@@ -5367,6 +5456,17 @@ class RustTranspiler {
       lines.push(`}`);
     } else {
       const arrT = this.temp(), iT = this.temp(), tT = this.temp();
+      const nat = this.nativeVec(e.iter);
+      if (nat) {
+        const raw = `${nat.rust}[${iT}]`;
+        lines.push(`let mut ${iT}: usize = 0;`, `'${label}: while ${iT} < ${nat.rust}.len() {`);
+        if (this.isPlainVar(e.pat)) lines.push(`  let mut ${this.declareVar(e.pat.name, false, (e as any)._elemTy ?? "unknown", nat.vec).rust}: ${REP_TYPE[nat.vec!]} = ${raw};`);
+        else lines.push(`  let ${tT} = ${boxed(raw, nat.vec)};`, ...ind(this.bindPattern(e.pat, tT, e.sp, (e as any)._elemTy ?? "unknown"), 1));
+        lines.push(`  ${iT} += 1;`, ...ind(this.genBlock(e.body, "stmt"), 1), `}`);
+        this.loops.pop();
+        ctx.frames.pop();
+        return lines;
+      }
       lines.push(`let ${arrT} = ${this.genExpr(e.iter)};`);
       lines.push(`let mut ${iT}: i64 = 0;`);
       this.loops[this.loops.length - 1].incVar = iT;
@@ -5740,6 +5840,13 @@ class RustTranspiler {
       const next = plain ? tv : local.rep === "b" ? unboxed(`&__arith(${rustStr(binop)}, &${boxed(local.rust, "b")}, &${boxed(tv, "b")}, ${line})`, "b", line)
         : this.rawArith(binop, local.rust, tv, local.rep, t._ty ?? local.ty, line);
       return `{ let ${tv} = ${val}; ${local.rust} = ${next}; V::Null }`;
+    }
+    const nat = t.k === "index" ? this.nativeVec(t.obj) : null;
+    if (nat) {
+      const iT = this.temp(), vT = this.temp(), r = nat.vec!;
+      const idx = this.genAs(t.idx, "i"), val = this.genAs(e.value, r);
+      const next = plain ? vT : this.rawArith(binop, "*__p", vT, r, t._ty, line);
+      return `{ let ${iT} = ${idx}; let ${vT} = ${val}; let __p = __nat_slot(&mut ${nat.rust}, ${iT}, ${line}); *__p = ${next}; V::Null }`;
     }
     const elem = t.k === "index" && isVecTy(t.obj?._ty) && this.valueRep(t.idx) === "i" ? scalarRep(t._ty) : null;
     if (elem && (plain || elem !== "b") && this.valueRep(e.value)) {
@@ -6195,6 +6302,8 @@ class RustTranspiler {
   }
 
   genMethod(e: any): string {
+    const nat = this.nativeVec(e.obj);
+    if (nat && e.name === "push") { const t = this.temp(); return `{ let ${t} = ${this.genAs(e.args[0], nat.vec)}; ${nat.rust}.push(${t}); V::Null }`; }
     const direct = this.directCallee(e);
     if (direct) {
       const call = boxed(this.directCall(e, direct), this.nativeSig(direct).ret);

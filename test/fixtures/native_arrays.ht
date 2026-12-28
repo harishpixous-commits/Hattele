@@ -1,0 +1,41 @@
+fn sieve(n: i64) -> Vec<i64> {
+    let mut s = vec![true; n + 1];
+    let mut out: Vec<i64> = vec![];
+    let mut i = 2;
+    while i <= n {
+        if s[i] { out.push(i); let mut j = i * i; while j <= n { s[j] = false; j += i; } }
+        i += 1;
+    }
+    out
+}
+fn early(n: i64) -> Vec<i64> { let mut a = [0; 3]; a[1] = n; if n > 2 { return a; } a[2] = 9; a }
+fn total(v: &Vec<i64>) -> i64 { let mut t = 0; for x in v { t += x; } t }
+fn touch(v: &mut Vec<i64>) { v.push(100); v[0] = -1; }
+fn bump(d: &mut i64) { *d += 5; }
+fn matmul(n: i64) -> f64 {
+    let mut a = vec![0.0; n * n]; let mut b = vec![0.0; n * n]; let mut c = vec![0.0; n * n];
+    for i in 0..n * n { a[i] = (i % 7) as f64; b[i] = (i % 5) as f64 * 0.5; }
+    for i in 0..n { for j in 0..n { let mut t = 0.0; for k in 0..n { t += a[i * n + k] * b[k * n + j]; } c[i * n + j] = t; } }
+    let mut t = 0.0; for x in c { t += x; } t
+}
+fn main() {
+    println!("{:?} {:?} {:?}", sieve(40), early(1), early(7));
+    println!("{}", matmul(12));
+    let mut local = vec![5, 6, 7];
+    local[1] += 10; local[2] *= -2; local[0] <<= 3; local.push(local[1] + 1);
+    println!("{:?} {} {} {}", local, len(local), local.len(), local.is_empty());
+    for (i, x) in vec![1, 2].iter().enumerate() { local[i] = x * 100; }
+    let mut seen = 0; for x in &local { if x < 0 { continue; } seen += x; if seen > 250 { break; } }
+    println!("{} {:?}", seen, local);
+    let mut grow = vec![1]; for x in grow { if len(grow) < 5 { grow.push(x + 1); } } println!("{:?}", grow);
+    let mut shared = vec![1, 2, 3]; touch(&mut shared); println!("{:?} {}", shared, total(&shared));
+    let mut one = vec![1, 2]; bump(&mut one[1]); println!("{:?}", one);
+    let mut cap = vec![1, 2]; let mut add = |x: i64| { cap.push(x); }; add(3); add(4); println!("{:?}", cap);
+    let mut aliased = vec![1, 2]; let other = aliased.clone(); aliased[0] = 9; println!("{:?} {:?}", aliased, other);
+    let f: Vec<f64> = vec![1, 2.5]; println!("{:?} {}", f, f[0] / 2.0);
+    let mut bytes: Vec<u8> = vec![250, 1]; bytes[0] += 10; println!("{:?}", bytes);
+    let mut flags = [false; 3]; flags[1] = !flags[0]; println!("{:?} {}", flags, flags[1] && !flags[2]);
+    let empty: Vec<i64> = Vec::new(); println!("{:?} {}", empty, empty.is_empty());
+    let shadow = vec![1, 2]; let shadow = shadow[0] + shadow[1]; println!("{}", shadow);
+    let mut last = 0; let small = vec![4, 5]; let ix = 1; last = small[ix]; println!("{}", last);
+}
