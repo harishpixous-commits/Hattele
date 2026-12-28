@@ -6,6 +6,7 @@
 // `hattele build --release` on the VM. Output runs under bun or node, and
 // `hattele build --exe` bundles it into a standalone binary via Bun.
 
+import { lowerMutRefs, narrowInt } from "./lower.ts";
 import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const PRELUDE = String.raw`
@@ -45,7 +46,21 @@ function __eq(a, b) {
   if (a === null || b === null || typeof a !== "object") return false;
   if (a instanceof Map || b instanceof Map) {
     if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
-    for (const [k, v] of a) { if (!b.has(k) || !__eq(v, b.get(k))) return false; }
+    for (const [k, v] of a) {
+      if (b.has(k) && __eq(v, b.get(k))) continue;
+      let found = false;
+      for (const [k2, v2] of b) if (__eq(k, k2) && __eq(v, v2)) { found = true; break; }
+      if (!found) return false;
+    }
+    return true;
+  }
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set && b instanceof Set) || a.size !== b.size) return false;
+    for (const x of a) {
+      let found = false;
+      for (const y of b) if (__eq(x, y)) { found = true; break; }
+      if (!found) return false;
+    }
     return true;
   }
   const aa = Array.isArray(a), bb = Array.isArray(b);
@@ -2811,6 +2826,7 @@ class Transpiler {
   }
 
   emit(): string {
+    lowerMutRefs(this.program, this.checker);
     const parts: string[] = [PRELUDE.trimEnd()];
     for (const f of this.fnList) parts.push(this.genFn(f.node, f.jsName, f.owner));
     for (const f of this.fnList) {
@@ -3196,6 +3212,22 @@ class Transpiler {
     }
   }
 
+  /** `l op r`, wrapped to the declared width for i8..u32 (the native backend has release semantics). */
+  fitInt(ty: unknown, op: string, l: string, r: string): string {
+    const narrow = narrowInt(ty);
+    if (!narrow || !["+", "-", "*"].includes(op)) return `(${l} ${op} ${r})`;
+    // Math.imul keeps the low 32 bits exact where a double product would round.
+    const v = op === "*" ? `Math.imul(${l}, ${r})` : `(${l} ${op} ${r})`;
+    switch (narrow) {
+      case "i32": return `(${v} | 0)`;
+      case "u32": return `(${v} >>> 0)`;
+      case "i16": return `(${v} << 16 >> 16)`;
+      case "u16": return `(${v} & 65535)`;
+      case "i8": return `(${v} << 24 >> 24)`;
+      default: return `(${v} & 255)`;
+    }
+  }
+
   genExpr(e: any): string {
     if (!e) return "null";
     switch (e.k) {
@@ -3205,6 +3237,7 @@ class Transpiler {
       case "unary": {
         if (e.op === "*") return this.genExpr(e.expr);
         if (e.op === "~") return `__bxor(${this.genExpr(e.expr)}, -1)`;
+        if (e.op === "-" && e.expr?.k !== "lit" && narrowInt(e._ty)) return this.fitInt(e._ty, "-", "0", this.genExpr(e.expr));
         return `(${e.op}${this.genExpr(e.expr)})`;
       }
       case "ref": return this.genExpr(e.expr);
@@ -3234,7 +3267,7 @@ class Transpiler {
           case "^": return `__bxor(${l}, ${r})`;
           case "<<": return `__shl(${l}, ${r})`;
           case ">>": return `__shr(${l}, ${r})`;
-          default: return `(${l} ${e.op} ${r})`;
+          default: return bothInt ? this.fitInt(e._ty, e.op, l, r) : `(${l} ${e.op} ${r})`;
         }
       }
       case "assign": return this.genAssign(e);
@@ -3426,9 +3459,8 @@ class Transpiler {
     const arith = (cur: string, val: string): string => {
       switch (e.op) {
         case "=": return val;
-        case "+=": return `(${cur} + ${val})`;
-        case "-=": return `(${cur} - ${val})`;
-        case "*=": return `(${cur} * ${val})`;
+        case "+=": case "-=": case "*=":
+          return family(e.value?._ty ?? "unknown") === "int" ? this.fitInt(t._ty, e.op[0], cur, val) : `(${cur} ${e.op[0]} ${val})`;
         case "/=": return `__div(${cur}, ${val})`;
         case "%=": return `__mod(${cur}, ${val})`;
         case "<<=": return `__shl(${cur}, ${val})`;

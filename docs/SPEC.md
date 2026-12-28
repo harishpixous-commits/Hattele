@@ -82,13 +82,24 @@ Match exhaustiveness is checked for enums and `bool`.
 `while c invariant { P } decreases { m } { ... }`, `loop invariant { P } decreases { m } { ... }`,
 `for x in iter invariant { P } { ... }`. Bounded `for` over ranges/collections
 terminates by construction; `while`/`loop` in `#[total]` functions need a decreasing
-variant (syntactic check: `m -= k` / `m = m - k` shapes).
+variant that is known to stay non-negative; without a lower bound the result is unknown.
 
 ## 4. Semantics notes
 
 - Integers are exact in the JS safe range ±(2⁵³−1). Debug arithmetic traps on overflow,
   division/remainder by zero, bad shifts, out-of-bounds indexing. `--release` wraps
   (`wrapping_*` methods always wrap; `saturating_*` clamp).
+- `i8 i16 i32 u8 u16 u32` arithmetic is held to the declared width: a result outside it
+  traps in debug and wraps in release, on every backend. `wrapping_*`/`saturating_*` use the
+  declared width too. A literal outside its declared type is a compile error (`literal-range`).
+- Declared types are enforced (`type-mismatch`) at `let`, assignment, arguments, struct
+  fields, enum payloads and `Vec::push`.
+- `&mut` to a scalar (`int`, float, `bool`, `char`, `str`) is allowed as a call argument, on
+  a variable, field or element; writes are visible to the caller when the call returns.
+  Binding, storing or returning one, or replacing a whole `Vec`/struct through `&mut`, is
+  rejected (`mut-ref-unsupported`), as are borrowing an immutable variable
+  (`borrow-immutable`), borrowing one variable twice in a call (`double-mut-borrow`) and
+  writing through `&T` (`assign-shared-ref`).
 - Float division by zero yields ±∞ (IEEE), as in Rust.
 - Strings are immutable; `+` concatenates; indexing yields `char` (codepoint);
   `s[i]` bounds are codepoint indices.
@@ -214,6 +225,12 @@ variant (syntactic check: `m -= k` / `m = m - k` shapes).
 - Tail-recursive self calls are optimized to loops.
 
 ## 5. Verification (normative-ish)
+
+The verifier follows control flow: facts about a variable are dropped when it is assigned,
+borrowed mutably or captured by a closure that writes it; branches are joined; loops are
+analysed to a fixpoint, so a fact holds inside a loop only if every iteration keeps it.
+A call to a function with `requires` creates a `requires` obligation in the caller; a call
+that breaks it is reported as unknown (and traps in debug), so `--strict` rejects it.
 
 The verifier computes intervals for program variables. `requires` clauses seed
 intervals (`x > c`, `x <= c`, `x == c`, `len(v) > c`, `i < len(v)` relations,
@@ -463,7 +480,7 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   is a WebSocket echo server (native backend) and `ws_connect/ws_send/ws_recv_async/
   ws_close` the matching client.
 - Daemon/MCP incremental verification: `serve`/`mcp` keep a per-function obligation
-  cache keyed by function content + registry fingerprint — unchanged functions skip
+  cache keyed by function content + layout + a hash of all signatures, contracts and types — unchanged functions skip
   re-verification across edits in a long-lived session.
 - Namespaces: `mod foo;` file items are also reachable as `foo::name(...)` (bare names
   still resolve; collisions prefer the qualified form). Types resolve by short name.

@@ -70,7 +70,8 @@ fn main() {
   `{:.2}`, `{:>8}`, `{:<8}`.
 - Ownership: non-Copy values move on pass/let/assign/construction;
   use-after-move errors. Receivers, `&` params, `clone()`, macro args borrow.
-- Integers exact within ±(2⁵³−1); debug traps overflow, release wraps.
+- Integers exact within ±(2⁵³−1); debug traps overflow, release wraps; `i8`..`u32`
+  results are held to their width. `&mut` to a scalar: call arguments only.
 - Stdlib: `len str int float abs min max sqrt pow input() args()
   env env_or time_ms sleep_ms random_i64 exit`, plus rich `Vec`/`Map`/
   string/numeric/Option/Result methods (see docs/SPEC.md).

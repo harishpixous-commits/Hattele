@@ -31,7 +31,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
 import { formatProgram, formatExpr } from "./formatter.ts";
 import { cpSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve, extname, relative, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { pathToFileURL, fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
@@ -411,7 +411,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; ssr: boolean; noSsr: boolean; registry: string | null; watchInterval: number; watchRun: boolean }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; ssr: boolean; noSsr: boolean; registry: string | null; watchInterval: number; watchRun: boolean; certOut: string | null; certCheck: string | null; registryUrl: string | null }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -450,7 +450,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, ssr: false, noSsr: false, registry: null, watchInterval: 0, watchRun: false };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, ssr: false, noSsr: false, registry: null, watchInterval: 0, watchRun: false, certOut: null, certCheck: null, registryUrl: null };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -486,6 +486,12 @@ function parseFlags(argv: string[]): Flags {
     else if (a.startsWith("--registry=")) f.registry = a.slice("--registry=".length);
     else if (a === "--interval") f.watchInterval = parseInt(argv[++i] ?? "", 10) || 0;
     else if (a === "--run") f.watchRun = true;
+    else if (a === "--cert-out") f.certOut = argv[++i] ?? null;
+    else if (a.startsWith("--cert-out=")) f.certOut = a.slice("--cert-out=".length);
+    else if (a === "--check-cert") f.certCheck = argv[++i] ?? null;
+    else if (a.startsWith("--check-cert=")) f.certCheck = a.slice("--check-cert=".length);
+    else if (a === "--registry-url") f.registryUrl = argv[++i] ?? null;
+    else if (a.startsWith("--registry-url=")) f.registryUrl = a.slice("--registry-url=".length);
     else if (a === "--port") f.port = parseInt(argv[++i] ?? "", 10) || null;
     else if (a === "--host") f.host = argv[++i] ?? null;
     else if (a === "--ssr") f.ssr = true;
@@ -658,7 +664,8 @@ function cmdFmt(flags: Flags, files: string[]): number {
     return 1;
   }
   if (flags.check) {
-    if (formatted !== source) { process.stderr.write(`${file}: not formatted\n`); return 1; }
+    // Git may check files out with CRLF on Windows; line endings are not formatting.
+    if (formatted !== source.replace(/\r\n/g, "\n")) { process.stderr.write(`${file}: not formatted\n`); return 1; }
     return 0;
   }
   if (file === "-") process.stdout.write(formatted);
@@ -3258,8 +3265,8 @@ async function cmdBenchJson(): Promise<number> {
     for (let i = 0; i < iters; i++) compileSource(src);
     return (performance.now() - t0) / iters;
   };
-  const cliPath = new URL("./cli.ts", import.meta.url).pathname.replace(/^\//, "");
-  const helloPath = new URL("../examples/hello.ht", import.meta.url).pathname.replace(/^\//, "");
+  const cliPath = fileURLToPath(new URL("./cli.ts", import.meta.url));
+  const helloPath = fileURLToPath(new URL("../examples/hello.ht", import.meta.url));
   const tc = performance.now();
   const cold = spawnSync(process.execPath, ["run", cliPath, "check", helloPath, "--json"], { encoding: "utf8" });
   const coldCliMs = performance.now() - tc;

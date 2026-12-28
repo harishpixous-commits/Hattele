@@ -125,7 +125,7 @@ Every function may carry contracts; every dangerous operation creates an obligat
 | `a + b`, `a - b`, `a * b`, `-a` | result fits the integer type |
 | `a << n`, `a >> n` | `0 ≤ n < 64` |
 | `v[i]` | `0 ≤ i < len(v)` (incl. relational `i < len(v)` from `requires`) |
-| `requires { P }` | assumed at entry; interval bounds feed all other proofs |
+| `requires { P }` | assumed at entry; every caller owes a `requires` obligation at the call |
 | `ensures { Q }` | checked at every return point (branch-sensitive, `result` substituted) |
 | `ghost` struct fields | invariant re-checked at every construction |
 | `#[total]` + `decreases { m }` | recursive calls / loops must decrease `m` |
@@ -154,7 +154,9 @@ with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
 .HT source
   └─ lexer.ts      single pass, interned symbols, spans
   └─ parser.ts     recursive descent + Pratt expressions, Rust-like grammar
-  └─ checker.ts    type checker (inference) + verifier (interval/relational obligations)
+  └─ checker.ts    type checker (inference)
+  └─ flow.ts       verifier: flow-sensitive interval/relational analysis of obligations
+  └─ lower.ts      `&mut` scalar lowering + integer-width rules shared by all backends
   └─ compiler.ts   one-pass AST → flat bytecode (constant folding, tail calls, closures)
   └─ vm.ts         stack VM: frames as arrays, cells for mutable captures,
                    native-method dispatch, checked arithmetic, runtime contracts
@@ -182,7 +184,7 @@ directly; `hattele build --target js` emits the `.mjs`.
 ## Status
 
 Research-grade v1.0: single-file programs and simple `mod` files; generics are erased
-(no monomorphization); integers are exact within ±(2⁵³−1) (overflow traps in debug);
+(no monomorphization); integers are exact within ±(2⁵³−1) (overflow traps in debug, and `i8`…`u32` are held to their width);
 strings are UTF-8-ish JS strings with codepoint indexing for `chars()`/indexing;
 async functions/blocks/`.await` work (eager futures on the VM, real Promises on
 the native backend); no unsafe pointers or general FFI. AOT (Rust) has a subset of

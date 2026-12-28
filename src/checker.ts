@@ -6,15 +6,21 @@
 //   operator creates a proof obligation; obligations are decided by interval
 //   arithmetic in microseconds instead of proof search.
 
+import { createHash } from "node:crypto";
+import { verifyFlow } from "./flow.ts";
+import { checkMutRefs } from "./lower.ts";
+
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
 // version so a verifier fix is never masked by stale "proved" entries.
-export const VERIFY_CACHE_VERSION = 2;
+export const VERIFY_CACHE_VERSION = 4;
 
 export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; status: "proved" | "failed" | "unknown" }
 
 export const INT_FAMILY = new Set(["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"]);
 export const FLOAT_FAMILY = new Set(["f32", "f64", "float"]);
+/** Built-in non-scalar types that never unify with anything but themselves. */
+const BUILTIN_TYPES = new Set(["Vec", "Map", "HashSet", "Option", "Result", "closure"]);
 export const NUM_FAMILY = new Set([...INT_FAMILY, ...FLOAT_FAMILY]);
 
 export function typeStr(ty: any): string {
@@ -85,6 +91,7 @@ export class Checker {
   diags: Diag[] = [];
   obligations: Obligation[] = [];
   structs = new Map<string, any>(); // name -> {fields: Map, tupleFields: string[]|null, ghost: [{name,expr}], node}
+  private enumGenerics = new Map<string, string[]>();
   enums = new Map<string, Map<string, any>>(); // enum -> variant -> {fields: string[]|null, structFields: Map|null}
   aliases = new Map<string, string>();
   traits = new Map<string, Map<string, Sig>>();
@@ -109,28 +116,36 @@ export class Checker {
     for (const f of collectCheckableFns(this.program)) this.verifyFnCached(f.node, f.owner);
     this._verifyOnly = false;
   }
+  /** Hash of everything outside a function's own body that its proofs may rely on:
+   *  signatures, contracts, type definitions, ghost invariants, constants. */
   registryFingerprint(): string {
     if (this._registryFp !== null) return this._registryFp;
     const parts: string[] = [];
-    for (const [k, sig] of this.fns) parts.push("fn:" + k + "(" + sig.params.map((p: any) => typeStr(p.ty)).join(",") + ")->" + sig.ret);
-    for (const [k, v] of this.structs) parts.push("st:" + k + "[" + [...v.fields.entries()].map(([a, b]) => a + ":" + b).join(",") + "]");
-    for (const [k, vars] of this.enums) parts.push("en:" + k + "[" + [...vars.keys()].join(",") + "]");
-    for (const [k, c] of this.consts) parts.push("co:" + k + "=" + (this.constEval(c.value) ?? "?"));
-    this._registryFp = parts.join(";");
+    const visit = (items: any[]) => {
+      for (const item of items ?? []) {
+        if (item.k === "fn") parts.push(exprSig({ ...item, body: null }));
+        else if (item.k === "impl") { parts.push(exprSig({ ...item, items: null })); visit(item.items); }
+        else if (item.k === "mod") { parts.push("mod " + item.name + "{"); visit(item.inline); parts.push("}"); }
+        else parts.push(exprSig(item));
+      }
+    };
+    visit(this.program?.items);
+    this._registryFp = createHash("sha256").update(parts.join("\n")).digest("hex");
     return this._registryFp;
   }
   verifyFnCached(node: any, owner: string) {
     if (this._deferVerify && !this._verifyOnly) return;
     if (!this.verifyCache || !node.body) { this.verifyFn(node, owner); return; }
-    const key = "v" + VERIFY_CACHE_VERSION + "|" + this.registryFingerprint() + "\n" + exprSig(node);
+    const key = "v" + VERIFY_CACHE_VERSION + "|" + this.registryFingerprint() + "|" + owner + "|" + layoutHash(node) + "\n" + exprSig(node);
     const hit = this.verifyCache.get(key);
     if (hit) {
-      for (const o of hit) this.obligations.push({ ...o });
+      // Lines are stored relative to the function so edits above it keep the entry valid.
+      for (const o of hit) this.obligations.push({ ...o, line: o.line + (node.sp?.line ?? 0) });
       return;
     }
     const before = this.obligations.length;
     this.verifyFn(node, owner);
-    this.verifyCache.set(key, this.obligations.slice(before).map((o) => ({ ...o })));
+    this.verifyCache.set(key, this.obligations.slice(before).map((o) => ({ ...o, line: o.line - (node.sp?.line ?? 0) })));
   }
 
   error(msg: string, sp: any, code?: string) {
@@ -188,6 +203,7 @@ export class Checker {
           });
         }
         this.enums.set(item.name, vars);
+        this.enumGenerics.set(item.name, item.generics ?? []);
       }
     };
     for (const item of prog.items) regType(item);
@@ -385,7 +401,7 @@ export class Checker {
   }
 
   fnCtx(node: any, retTy: string, owner = ""): any {
-    return { node, retTy, owner, loopDepth: 0, returns: [] as string[], fnName: node?.name ?? "<const>" };
+    return { node, retTy, owner, generics: [...(node?.generics ?? []), ...this.genericsOf(owner)], loopDepth: 0, returns: [] as string[], fnName: node?.name ?? "<const>" };
   }
 
   checkFn(node: any, owner: string) {
@@ -422,30 +438,53 @@ export class Checker {
         break;
       }
     }
+    checkMutRefs(node, (t) => this.resolveAlias(t), (n) => {
+      const fn = this.fns.get(n)?.node;
+      return !!fn && (fn.params ?? []).some((p: any) => p.ty?.k === "tref" && p.ty.mut && !["other", "unknown"].includes(family(this.resolveAlias(typeStr(p.ty.inner)))));
+    }, (msg, sp, code) => this.error(msg, sp, code));
     this.warnUnused(env);
     // verification pass for this function (per-function obligation cache)
     this.verifyFnCached(node, owner);
   }
 
+  /** Is `t` a type this program can say something about? Generic names (`T`) and traits are not. */
+  private isConcrete(b: string): boolean {
+    return family(b) !== "other" || BUILTIN_TYPES.has(b) || ((this.structs.has(b) || this.enums.has(b)) && !this.traits.has(b));
+  }
+
+  /** Structural compatibility. Anything not fully known is accepted; a definite mismatch is not. */
   typesCompatible(expected: string, actual: string): boolean {
-    if (expected === actual) return true;
-    if (actual === "never" || expected === "never") return true;
-    const fe = family(expected), fa = family(actual);
-    if (fe === "unknown" || fa === "unknown") return true;
-    if (fe === fa) {
-      if (fe === "int" || fe === "float") return true;
-      if (fe === "other") {
-        // generics / containers: use base compatibility
-        if (baseType(expected) === baseType(actual)) return true;
-        const ea = expected.match(/<(.+)>$/), aa = actual.match(/<(.+)>$/);
-        if (ea && aa) return this.typesCompatible(ea[1], aa[1]);
-        return false;
-      }
-      return true;
+    const norm = (t: string) => this.resolveAlias(t.trim().replace(/^(&mut\s+|&)+/, "").trim());
+    const x = norm(expected), a = norm(actual);
+    if (x === a) return true;
+    if (["unknown", "never", ""].includes(x) || ["unknown", "never", ""].includes(a)) return true;
+    const isList = (t: string) => t.startsWith("[") || baseType(t) === "Vec";
+    const elemOf = (t: string) => (t.startsWith("[") ? t.slice(1, -1).split(";")[0].trim() : typeArgsOf(t)[0] ?? "unknown");
+    if (isList(x) && isList(a)) return this.typesCompatible(elemOf(x), elemOf(a));
+    if (x.startsWith("(") && a.startsWith("(")) {
+      const xs = x === "()" ? [] : this.splitTuple(x), as = a === "()" ? [] : this.splitTuple(a);
+      return xs.length === as.length && xs.every((t, i) => this.typesCompatible(t, as[i]));
     }
-    // int literal default i64 can stand in for other int/float types
-    if (fe === "float" && fa === "int" && actual === "i64") return true;
-    return false;
+    const bx = x.startsWith("(") ? "(" : isList(x) ? "Vec" : baseType(x), ba = a.startsWith("(") ? "(" : isList(a) ? "Vec" : baseType(a);
+    const fx = family(x), fa = family(a);
+    if (fx !== "other" && fx === fa) return true;
+    // an integer expression may initialise a float
+    if (fx === "float" && fa === "int") return true;
+    if (bx === ba) {
+      const xs = typeArgsOf(x), as = typeArgsOf(a);
+      return xs.every((t, i) => as[i] === undefined || this.typesCompatible(t, as[i]));
+    }
+    const known = (b: string) => b === "(" || this.isConcrete(b);
+    return !(known(bx) && known(ba));
+  }
+
+  /** Report a definite mismatch between the declared type of a slot and the value put into it. */
+  private expectType(expected: string, actual: string, sp: any, what: string, generics: string[] = []) {
+    if (generics.some((g) => new RegExp(`\\b${g}\\b`).test(expected))) return;
+    if (!this.typesCompatible(expected, actual)) this.error(`mismatched types: ${what} expects ${expected}, found ${actual}`, sp, "type-mismatch");
+  }
+  private genericsOf(owner: string | undefined): string[] {
+    return this.structs.get(owner ?? "")?.node?.generics ?? this.enumGenerics.get(owner ?? "") ?? [];
   }
 
   isCopyType(ty: string): boolean {
@@ -564,7 +603,11 @@ export class Checker {
     let ty = "unknown";
     switch (e.k) {
       case "lit": {
-        if (e.litKind === "int") ty = INT_FAMILY.has(baseType(expected)) ? baseType(expected) : "i64";
+        if (e.litKind === "int") {
+          ty = INT_FAMILY.has(baseType(expected)) ? baseType(expected) : "i64";
+          const r = INT_RANGES[ty];
+          if (r && (e.v < r.lo || e.v > r.hi)) this.error(`literal ${e.v} does not fit in ${ty} (${r.lo}..=${r.hi})`, e.sp, "literal-range");
+        }
         else if (e.litKind === "float") ty = FLOAT_FAMILY.has(baseType(expected)) ? baseType(expected) : "f64";
         else if (e.litKind === "str") ty = "str";
         else if (e.litKind === "char") ty = "char";
@@ -613,6 +656,10 @@ export class Checker {
       }
       case "ref": {
         const inner = this.infer(e.expr, "unknown", scopes, ctx);
+        if (e.mut && e.expr.k === "name" && !["other", "unknown", "unit"].includes(family(inner.replace(/^&mut\s+|^&/, "")))) {
+          const v = this.lookup(scopes, e.expr.name);
+          if (v && !v.mut && !inner.startsWith("&mut")) this.error(`cannot borrow \`${e.expr.name}\` as mutable: declare it with \`let mut\``, e.sp, "borrow-immutable");
+        }
         ty = (e.mut ? "&mut " : "&") + inner;
         break;
       }
@@ -653,7 +700,7 @@ export class Checker {
         let elem = "unknown";
         for (const x of e.elems) { const t = this.infer(x, elem === "unknown" ? "unknown" : elem, scopes, ctx); if (elem === "unknown") elem = t; this.markMoved(x, scopes); }
         const expBase = baseType(expected);
-        if (expBase === "Vec") elem = typeArgsOf(expected)[0] ?? elem;
+        if (elem === "unknown" && expBase === "Vec") elem = typeArgsOf(expected)[0] ?? elem;
         ty = (expBase === "Vec" ? `Vec<${elem}>` : `[${elem}]`);
         break;
       }
@@ -784,7 +831,7 @@ export class Checker {
     if ((fl === "float" || fr === "float") && (fl === "unknown" || fr === "unknown" || fl === "float" || fr === "float")) {
       return fl === "float" ? lt : fr === "float" ? rt : "f64";
     }
-    if (fl === "int" && fr === "int") return lt;
+    if (fl === "int" && fr === "int") return e.l?.k === "lit" ? rt : lt;
     if (fl === "int" || fr === "int") return fl === "int" ? lt : rt;
     if (fl === "float" || fr === "float") return fl === "float" ? lt : rt;
     if (fl === "str" || fr === "str") return "str";
@@ -875,13 +922,11 @@ export class Checker {
       this.error("invalid assignment target", tgt.sp, "assign-target");
     }
     const vt = this.infer(e.value, targetTy, scopes, ctx);
+    if (e.op === "=") this.expectType(targetTy, vt, e.value?.sp ?? e.sp, "this assignment", ctx.generics);
     if (e.value?.k === "name" && !(tgt.k === "name" && tgt.name === e.value.name)) this.markMoved(e.value, scopes);
     if (tgt.k === "name") {
       const tv = this.lookup(scopes, tgt.name);
       if (tv) { tv.tainted = this.taintOf(e.value, scopes); tv.secret = this.secretOf(e.value, scopes); }
-    }
-    if (e.op !== "=" && family(targetTy) !== "unknown" && family(targetTy) !== family(vt) && !(family(targetTy) === "int" && family(vt) === "int")) {
-      // lenient: int family mixes are fine
     }
     return "()";
   }
@@ -965,13 +1010,19 @@ export class Checker {
       if (variantName === "Err") return `Result<unknown, ${argTys[0] ?? "unknown"}>`;
     }
     if (variantName && variantPrefix && this.enums.has(variantPrefix) && this.enums.get(variantPrefix)!.has(variantName)) {
-      e.args.forEach((a: any, i: number) => this.infer(a, this.enums.get(variantPrefix!)!.get(variantName!)?.fields?.[i] ?? "unknown", scopes, ctx));
+      e.args.forEach((a: any, i: number) => {
+        const ft = this.enums.get(variantPrefix!)!.get(variantName!)?.fields?.[i] ?? "unknown";
+        this.expectType(ft, this.infer(a, ft, scopes, ctx), a.sp ?? e.sp, `variant \`${variantName}\``, this.genericsOf(variantPrefix!));
+      });
       return variantPrefix;
     }
     if (variantName && !this.consts.has(calleeName ?? "") && this.findVariant(variantName) && /^[A-Z]/.test(variantName) && !this.fns.has(calleeName ?? "") && !this.fns.has(variantName)) {
       const found = this.findVariant(variantName)!;
       const fields = found.def.fields ?? [];
-      e.args.forEach((a: any, i: number) => this.infer(a, fields[i] ?? "unknown", scopes, ctx));
+      e.args.forEach((a: any, i: number) => {
+        const ft = fields[i] ?? "unknown";
+        this.expectType(ft, this.infer(a, ft, scopes, ctx), a.sp ?? e.sp, `variant \`${variantName}\``, this.genericsOf(found.enumName));
+      });
       return found.enumName === "Option" ? "Option<unknown>" : found.enumName === "Result" ? "Result<unknown, unknown>" : found.enumName;
     }
     // taint sinks: dangerous builtins must not receive tainted data in sink positions
@@ -997,6 +1048,7 @@ export class Checker {
         if (!a) return "unknown";
         const pt = p.ty ? this.resolveAlias(typeStr(p.ty)) : "unknown";
         const at = this.infer(a, pt, scopes, ctx);
+        this.expectType(pt, at, a.sp ?? e.sp, `parameter \`${p.selfKind ? "self" : p.name}\` of \`${calleeName}\``, [...sig.generics, ...this.genericsOf(sig.owner)]);
         if (!pt.startsWith("&")) this.markMoved(a, scopes);
         return at;
       });
@@ -1398,6 +1450,7 @@ export class Checker {
         const p = sig.params.filter((p: any) => !p.selfKind)[i];
         const pt2 = p?.ty ? typeStr(p.ty) : "unknown";
         const at = this.infer(a, pt2, scopes, ctx);
+        if (p) this.expectType(pt2, at, a.sp ?? e.sp, `parameter \`${p.name}\` of \`${name}\``, [...sig!.generics, ...this.genericsOf(b), "Self"]);
         if (!pt2.startsWith("&")) this.markMoved(a, scopes);
         return at;
       });
@@ -1504,7 +1557,11 @@ export class Checker {
       case "len": case "count": inferArgs(); return "usize";
       case "is_empty": case "is_alphabetic": case "is_numeric": case "is_whitespace": case "is_ascii":
       case "starts_with": case "ends_with": case "contains": case "any": case "all": inferArgs(); return "bool";
-      case "push": inferArgs(b === "Vec" ? elem : "unknown"); return "()";
+      case "push": {
+        const at = args[0] ? this.infer(args[0], b === "Vec" ? elem : "unknown", scopes, ctx) : "unknown";
+        if (b === "Vec" && args[0]) this.expectType(elem, at, args[0].sp ?? e.sp, `\`push\` on ${ot}`, ctx.generics);
+        return "()";
+      }
       case "capacity": inferArgs(); return "usize";
       case "reserve": inferArgs("usize"); return "()";
       case "shrink_to_fit": case "clear": inferArgs(); return "()";
@@ -1586,7 +1643,11 @@ export class Checker {
         if (ft === undefined) {
           this.error(`unknown field \`${f.name}\` for variant \`${prefix0}::${name}\``, f.sp, "unknown-field");
           this.infer(f.value, "unknown", scopes, ctx);
-        } else { this.infer(f.value, ft, scopes, ctx); this.markMoved(f.value, scopes); }
+        } else {
+        const vt = this.infer(f.value, ft, scopes, ctx);
+        this.expectType(ft, vt, f.value?.sp ?? f.sp, `field \`${f.name}\` of \`${name}\``, [...this.genericsOf(name), ...this.genericsOf(e.path[e.path.length - 2])]);
+        this.markMoved(f.value, scopes);
+      }
       }
       for (const fname of def.structFields?.keys() ?? []) {
         if (!seen0.has(fname)) this.error(`missing field \`${fname}\` in \`${prefix0}::${name}\` literal`, e.sp, "missing-field");
@@ -1611,7 +1672,11 @@ export class Checker {
           this.error(`unknown field \`${f.name}\` for struct \`${name}\``, f.sp, "unknown-field");
           this.infer(f.value, "unknown", scopes, ctx);
         }
-      } else { this.infer(f.value, ft, scopes, ctx); this.markMoved(f.value, scopes); }
+      } else {
+        const vt = this.infer(f.value, ft, scopes, ctx);
+        this.expectType(ft, vt, f.value?.sp ?? f.sp, `field \`${f.name}\` of \`${name}\``, [...this.genericsOf(name), ...this.genericsOf(e.path[e.path.length - 2])]);
+        this.markMoved(f.value, scopes);
+      }
     }
     for (const fname of sdef.fields.keys()) {
       if (!seen.has(fname)) this.error(`missing field \`${fname}\` in \`${name}\` literal`, e.sp, "missing-field");
@@ -1636,6 +1701,7 @@ export class Checker {
       if (st.k === "let") {
         const annot = st.ty ? this.resolveAlias(typeStr(st.ty)) : "unknown";
         const it = st.init ? this.infer(st.init, annot, scopes, ctx) : annot;
+        if (st.init && annot !== "unknown") this.expectType(annot, it, st.init.sp ?? st.sp, "this binding", ctx.generics);
         if (st.init?.k === "name") this.markMoved(st.init, scopes);
         const bindTy = annot !== "unknown" ? annot : it;
         this.bindPattern(st.pat, bindTy, scopes, st.sp, st.init ? this.taintOf(st.init, scopes) : false);
@@ -1847,71 +1913,6 @@ export class Checker {
     return null;
   }
 
-  intervalsFromRequires(fn: any): { vars: Map<string, Interval>; lens: Map<string, Interval>; excl: Map<string, Set<number>>; rels: { a: string; op: string; b: string }[] } {
-    const vars = new Map<string, Interval>();
-    const lens = new Map<string, Interval>();
-    const excl = new Map<string, Set<number>>();
-    const rels: { a: string; op: string; b: string }[] = [];
-    const iv = (n: string) => {
-      let v = vars.get(n);
-      if (!v) { v = { lo: -Infinity, hi: Infinity }; vars.set(n, v); }
-      return v;
-    };
-    const visit = (e: any) => {
-      if (!e) return;
-      if (e.k === "binary" && e.op === "&&") { visit(e.l); visit(e.r); return; }
-      if (e.k !== "binary") return;
-      const cmp = e.op;
-      if (!["<", "<=", ">", ">=", "==", "!="].includes(cmp)) return;
-      // len(x) comparisons
-      const lenOf = (x: any): string | null => x?.k === "call" && x.f.k === "name" && x.f.name === "len" ? exprLenKey(x.args[0])
-        : x?.k === "method" && x.name === "len" ? exprLenKey(x.obj) : null;
-      const lname = lenOf(e.l), rname = lenOf(e.r);
-      if (lname || rname) {
-        const subject = lname ?? rname!;
-        const other = lname ? e.r : e.l;
-        const c = this.constEval(other);
-        if (c !== null) {
-          let li = lens.get(subject);
-          if (!li) { li = { lo: 0, hi: Infinity }; lens.set(subject, li); }
-          const flip = !lname; // len on right: flip operator meaning for subject
-          const op = flip ? flipCmp(cmp) : cmp;
-          applyBound(li, op, c);
-        } else {
-          // relational bound: var < len(collection) etc.
-          const otherName = other?.k === "name" ? other.name : null;
-          if (otherName) {
-            // normalize to (var op lenKey)
-            if (lname) rels.push({ a: otherName, op: flipCmp(cmp), b: subject });
-            else rels.push({ a: otherName, op: cmp, b: subject });
-          }
-        }
-        return;
-      }
-      // plain var vs const
-      const varName = (x: any): string | null => x?.k === "name" ? x.name : null;
-      let vn = varName(e.l), side: "l" | "r" | null = vn ? "l" : null;
-      if (!vn) { vn = varName(e.r); side = "r"; }
-      if (!vn) return;
-      const other = side === "l" ? e.r : e.l;
-      const c = this.constEval(other);
-      if (c === null) {
-        // var vs var inequality: record ordering hint on left var only if other is bounded
-        return;
-      }
-      const target = iv(vn);
-      const op = side === "l" ? cmp : flipCmp(cmp);
-      if (op === "!=") {
-        let s = excl.get(vn); if (!s) { s = new Set(); excl.set(vn, s); }
-        s.add(c);
-        return;
-      }
-      applyBound(target, op, c);
-    };
-    for (const r of fn.contracts?.requires ?? []) visit(r);
-    return { vars, lens, excl, rels };
-  }
-
   verifyFn(node: any, owner: string) {
     const fnName = node.name;
     const attrs: string[] = node.attrs ?? [];
@@ -1922,380 +1923,7 @@ export class Checker {
       this.obligations.push({ kind, fn: fnName, msg, line: sp?.line ?? 1, col: sp?.col ?? 1, status });
     };
     if (!node.body) return;
-    const { vars, lens, excl, rels } = this.intervalsFromRequires(node);
-    const env: Map<string, Interval> = new Map(vars);
-    // float params wide-open; int params default full i64 range in strictness terms:
-    // keep ±Infinity beyond requires bounds (unknown obligations result).
-    const lenMap = new Map(lens);
-    const evalIv = (e: any, env: Map<string, Interval>): Interval => this.evalInterval(e, env, lenMap, excl);
-    const evalB = (e: any, env: Map<string, Interval>): Tri => this.evalBoolInterval(e, env, lenMap, excl);
-    const returns: { expr: any; env: Map<string, Interval>; assumptions: any[] }[] = [];
-    const baseAssumptions: any[] = [...(node.contracts?.requires ?? [])];
-    const reqRels = assumptionsFromExprs(baseAssumptions);
-    const refineEnv = (envIn: Map<string, Interval>, cond: any, polarity: boolean): Map<string, Interval> => {
-      const env2 = new Map<string, Interval>();
-      for (const [k, v] of envIn) env2.set(k, { ...v });
-      const apply = (c: any, pol: boolean): void => {
-        if (!c) return;
-        if (c.k === "unary" && c.op === "!") { apply(c.expr, !pol); return; }
-        if (c.k === "binary" && c.op === "&&") { if (pol) { apply(c.l, true); apply(c.r, true); } return; }
-        if (c.k !== "binary" || !["<", "<=", ">", ">=", "=="].includes(c.op)) return;
-        let op = c.op;
-        if (!pol) op = op === "<" ? ">=" : op === "<=" ? ">" : op === ">" ? "<=" : op === ">=" ? "<" : op;
-        const lc = this.constEval(c.l), rc = this.constEval(c.r);
-        if (c.l.k === "name" && rc !== null) {
-          let iv = env2.get(c.l.name); if (!iv) { iv = { lo: -Infinity, hi: Infinity }; env2.set(c.l.name, iv); }
-          applyBound(iv, op, rc);
-        } else if (c.r.k === "name" && lc !== null) {
-          let iv = env2.get(c.r.name); if (!iv) { iv = { lo: -Infinity, hi: Infinity }; env2.set(c.r.name, iv); }
-          applyBound(iv, flipCmpLocal(op), lc);
-        } else if (c.l.k === "name" && c.r.k === "name") {
-          const a = env2.get(c.l.name) ?? { lo: -Infinity, hi: Infinity };
-          const b = env2.get(c.r.name) ?? { lo: -Infinity, hi: Infinity };
-          env2.set(c.l.name, a); env2.set(c.r.name, b);
-          if (op === "<" || op === "<=") {
-            const d = op === "<" ? 1 : 0;
-            if (isFinite(b.hi)) a.hi = Math.min(a.hi, b.hi - d);
-            if (isFinite(a.lo)) b.lo = Math.max(b.lo, a.lo + d);
-          } else if (op === ">" || op === ">=") {
-            const d = op === ">" ? 1 : 0;
-            if (isFinite(b.lo)) a.lo = Math.max(a.lo, b.lo + d);
-            if (isFinite(a.hi)) b.hi = Math.min(b.hi, a.hi - d);
-          } else if (op === "==") {
-            const lo = Math.max(a.lo, b.lo), hi = Math.min(a.hi, b.hi);
-            a.lo = lo; a.hi = hi; b.lo = lo; b.hi = hi;
-          }
-        }
-      };
-      apply(cond, polarity);
-      return env2;
-    };
-
-    const lenKeyOf = (x: any): string | null => {
-      if (!x) return null;
-      if (x.k === "call" && x.f.k === "name" && x.f.name === "len" && x.args[0]) return exprLenKey(x.args[0]);
-      if (x.k === "method" && x.name === "len") return exprLenKey(x.obj);
-      return null;
-    };
-    const condRels = (cond: any): { a: string; op: string; b: string }[] => {
-      if (!cond) return [];
-      if (cond.k === "binary" && cond.op === "&&") return [...condRels(cond.l), ...condRels(cond.r)];
-      if (cond.k !== "binary" || !["<", "<=", ">", ">="].includes(cond.op)) return [];
-      const rk = lenKeyOf(cond.r);
-      if (cond.l.k === "name" && rk) return [{ a: cond.l.name, op: cond.op, b: rk }];
-      const lk = lenKeyOf(cond.l);
-      if (cond.r.k === "name" && lk) return [{ a: cond.r.name, op: flipCmpLocal(cond.op), b: lk }];
-      return [];
-    };
-    const cloneEnv2 = (envIn: Map<string, Interval>): Map<string, Interval> => {
-      const m = new Map<string, Interval>();
-      for (const [k, v] of envIn) m.set(k, { ...v });
-      return m;
-    };
-    const applyBodyAssignments = (block: any, env2: Map<string, Interval>): void => {
-      const visitExpr = (x: any): void => {
-        if (!x || typeof x !== "object") return;
-        if (Array.isArray(x)) { x.forEach(visitExpr); return; }
-        if (x.k === "assign") applyAssignInterval(x, env2, evalIv, this);
-        for (const k in x) {
-          if (k === "sp" || k.startsWith("_")) continue;
-          const v = x[k];
-          if (Array.isArray(v)) v.forEach(visitExpr);
-          else if (v && typeof v === "object") visitExpr(v);
-        }
-      };
-      const visitBlock = (b: any): void => {
-        for (const st of b?.stmts ?? []) {
-          if (!st) continue;
-          if (st.k === "let") {
-            if (st.init) { visitExpr(st.init); bindIntervalPattern(st.pat, evalIv(st.init, env2), env2); }
-          } else if (st.k === "exprstmt") visitExpr(st.expr);
-          else if (st.k === "return") { if (st.value) visitExpr(st.value); }
-          else visitExpr(st);
-        }
-        if (b?.tail) visitExpr(b.tail);
-      };
-      visitBlock(block);
-    };
-    const walkExpr = (e: any, env: Map<string, Interval>, extraRels: { a: string; op: string; b: string }[] = []): void => {
-      if (!e || typeof e !== "object") return;
-      // operator obligations use _ty from checker when available
-      if (e.k === "binary") {
-        if (e.op === "/" || e.op === "%") {
-          const d = evalIv(e.r, env);
-          let st: Obligation["status"] = d.lo > 0 || d.hi < 0 ? "proved" : (d.lo === 0 && d.hi === 0) ? "failed" : this.constEval(e.r) !== null && this.constEval(e.r) !== 0 ? "proved" : "unknown";
-          if (st === "unknown" && e.r.k === "name") {
-            const excluded = excl.get(e.r.name);
-            if (excluded?.has(0) && !(d.lo === 0 && d.hi === 0)) st = "proved";
-          }
-          add(e.op === "/" ? "division" : "remainder", `divisor ${st === "proved" ? "is provably non-zero" : st === "failed" ? "is provably zero" : "may be zero"}`, e.sp, st);
-        }
-        if (e.op === "<<" || e.op === ">>") {
-          const s = evalIv(e.r, env);
-          const st: Obligation["status"] = s.lo >= 0 && s.hi < 64 ? "proved" : s.hi < 0 || s.lo >= 64 ? "failed" : "unknown";
-          add("shift", `shift amount ${st === "proved" ? "is in [0,64)" : "may be out of [0,64)"}`, e.sp, st);
-        }
-        if (["+", "-", "*"].includes(e.op)) {
-          const ty = e._ty ?? "unknown";
-          if (INT_FAMILY.has(baseType(ty))) {
-            const r = evalIv(e, env);
-            const st: Obligation["status"] = r.lo >= I64_MIN && r.hi <= I64_MAX ? "proved" : (r.lo < I64_MIN || r.hi > I64_MAX) && isFinite(r.lo) && isFinite(r.hi) ? "failed" : "unknown";
-            add("overflow", `\`${e.op}\` result ${st === "proved" ? "fits in " + baseType(ty) : st === "failed" ? "overflows " + baseType(ty) : "may overflow " + baseType(ty)}`, e.sp, st);
-          }
-        }
-      }
-      if (e.k === "index") {
-        const idx = evalIv(e.idx, env);
-        let lenIv: Interval = { lo: 0, hi: Infinity };
-        if (e.obj.k === "array") lenIv = { lo: e.obj.elems.length, hi: e.obj.elems.length };
-        else if (exprLenKey(e.obj) !== null) lenIv = lenMap.get(exprLenKey(e.obj)!) ?? { lo: 0, hi: Infinity };
-        else if (e.obj.k === "lit" && e.obj.litKind === "str") lenIv = { lo: e.obj.v.length, hi: e.obj.v.length };
-        else if (e.obj.k === "method" && e.obj.name === "to_vec") lenIv = { lo: 0, hi: Infinity };
-        else if (e.obj.k === "call" && e.obj.f.k === "name" && e.obj.f.name === "vec") lenIv = { lo: e.obj.args.length, hi: e.obj.args.length };
-        let st: Obligation["status"] = idx.lo >= 0 && idx.hi < lenIv.lo ? "proved" : (idx.hi < 0 || (isFinite(lenIv.hi) && idx.lo >= lenIv.hi)) ? "failed" : "unknown";
-        if (st === "unknown" && e.idx.k === "name") {
-          const objKey = exprLenKey(e.obj);
-          if (objKey) {
-            for (const rel of (extraRels.length ? [...rels, ...extraRels] : rels)) {
-              if (rel.a === e.idx.name && rel.b === objKey && idx.lo >= 0 && (rel.op === "<" || rel.op === "<=")) {
-                st = rel.op === "<" ? "proved" : idx.hi >= 0 ? "unknown" : "proved";
-                if (rel.op === "<") st = "proved";
-                break;
-              }
-            }
-          }
-        }
-        add("index", `index ${st === "proved" ? "is provably in bounds" : st === "failed" ? "is provably out of bounds" : "may be out of bounds"}`, e.sp, st);
-      }
-      if (e.k === "structlit") {
-        const sdef = this.structs.get(e.path[e.path.length - 1]);
-        if (sdef && sdef.ghost.length) {
-          const fenv = new Map<string, Interval>();
-          for (const f of e.fields) fenv.set(f.name, evalIv(f.value, env));
-          for (const g of sdef.ghost) {
-            const t = this.evalBoolInterval(g.expr, fenv, lenMap, excl);
-            add("ghost-invariant", `invariant \`${g.name}\` of \`${e.path[e.path.length - 1]}\` ${t === true ? "holds" : t === false ? "is violated" : "cannot be shown to hold"}`, e.sp, t === true ? "proved" : t === false ? "failed" : "unknown");
-          }
-        }
-      }
-      // recursive-call termination for #[total]
-      if (isTotal && e.k === "call" && e.f.k === "name" && e.f.name === fnName) {
-        const dec = node.contracts?.decreases;
-        const varsDec = dec ? collectNames(dec) : (node.params.find((p: any) => !p.selfKind && p.name !== "_") ? [node.params.find((p: any) => !p.selfKind && p.name !== "_").name] : []);
-        let ok = false, bad = false;
-        const paramIdx = node.params.findIndex((p: any) => p.name !== "self" && varsDec.includes(p.name));
-        if (paramIdx >= 0 && e.args[paramIdx]) {
-          const arg = e.args[paramIdx];
-          if (arg.k === "binary" && arg.op === "-" && arg.l.k === "name" && arg.l.name === varsDec[0]) {
-            const k = this.constEval(arg.r);
-            if (k !== null && k > 0) ok = true;
-            else if (evalIv(arg.r, env).lo > 0) ok = true;
-          } else if (arg.k === "name" && varsDec.includes(arg.name)) {
-            // env tracked decrease: arg interval hi < param's initial hi
-            const cur = env.get(arg.name);
-            const init = vars.get(arg.name);
-            if (cur && init && cur.hi < init.hi) ok = true;
-          }
-          if (!ok) bad = true;
-        }
-        add("termination", ok ? "recursive call provably decreases the measure" : "recursive call termination not established (add `decreases { ... }` and step by a positive amount)", e.sp, ok ? "proved" : bad ? "unknown" : "unknown");
-      }
-      if ((e.k === "call" || e.k === "method") && e._sig?.node?.contracts?.ensures?.length) {
-        const sigNode = e._sig.node;
-        const env2 = cloneEnv2(env);
-        const sigParams: any[] = sigNode.params ?? [];
-        const offset = e.k === "method" ? 1 : 0;
-        sigParams.forEach((p: any, i: number) => {
-          if (p.selfKind) return;
-          const a = (e.args ?? [])[i - offset];
-          if (a) env2.set(p.name, evalIv(a, env));
-        });
-        env2.set("result", evalIv(e, env));
-        for (const ens of sigNode.contracts.ensures) {
-          const t = this.evalBoolInterval(ens, env2, lenMap, excl, reqRels);
-          if (t === false) add("ensures", "call to " + sigNode.name + " may violate its ensures postcondition", e.sp, "failed");
-        }
-      }
-      if (e.k === "for") {
-        walkExpr(e.iter, env, extraRels);
-        const bodyEnv = cloneEnv2(env);
-        const rels2 = [...extraRels];
-        if (e.iter.k === "range") {
-          const loIv = e.iter.lo ? evalIv(e.iter.lo, env) : { lo: 0, hi: 0 };
-          const hiIv = e.iter.hi ? evalIv(e.iter.hi, env) : { lo: -Infinity, hi: Infinity };
-          const hiBound = isFinite(hiIv.hi) ? (e.iter.incl ? hiIv.hi : hiIv.hi - 1) : e.iter.hi ? Infinity : Infinity;
-          const iv: Interval = { lo: loIv.lo, hi: hiBound };
-          bindIntervalPattern(e.pat, iv, bodyEnv);
-          const patName = e.pat.k === "pname" ? e.pat.name : e.pat.k === "pname_or_variant" ? e.pat.name : null;
-          const lk = e.iter.hi ? lenKeyOf(e.iter.hi) : null;
-          if (patName && lk) rels2.push({ a: patName, op: e.iter.incl ? "<=" : "<", b: lk });
-        }
-        walkExpr(e.body, bodyEnv, rels2);
-        add("termination", "bounded `for` loop terminates", e.sp, "proved");
-        if (e.invariant) {
-          walkExpr(e.invariant, env, extraRels);
-          const t = this.evalBoolInterval(e.invariant, seedEnv, lenMap, excl);
-          add("loop-invariant", t === true ? "invariant provably holds initially" : t === false ? "invariant is false initially" : "invariant cannot be shown to hold initially", e.invariant.sp ?? e.sp, t === true ? "proved" : t === false ? "failed" : "unknown");
-          const envAfter = cloneEnv2(bodyEnv);
-          applyBodyAssignments(e.body, envAfter);
-          const t2 = this.evalBoolInterval(e.invariant, envAfter, lenMap, excl);
-          if (t2 === true) add("loop-invariant", "invariant preserved by one body step (induction step)", e.invariant.sp ?? e.sp, "proved");
-          else if (t2 === false) add("loop-invariant", "invariant may be broken by the loop body", e.invariant.sp ?? e.sp, "failed");
-        }
-        return;
-      }
-      if (e.k === "while" || e.k === "loop") {
-        if (e.k === "while") walkExpr(e.cond, env, extraRels);
-        walkExpr(e.body, e.k === "while" ? refineEnv(env, e.cond, true) : env, e.k === "while" ? [...extraRels, ...condRels(e.cond)] : extraRels);
-        if (isTotal) {
-          let ok = false;
-          const dec: any = e.decreases;
-          if (dec) {
-            const decVars = collectNames(dec);
-            let found = false;
-            const scan = (x: any): void => {
-              if (!x || typeof x !== "object") return;
-              if (x.k === "assign" && x.target.k === "name" && decVars.includes(x.target.name)) {
-                if (x.op === "-=") found = true;
-                if (x.op === "=" && x.value.k === "binary" && x.value.op === "-" && x.value.l.k === "name" && x.value.l.name === x.target.name) found = true;
-              }
-              for (const kk in x) { const v = x[kk]; if (Array.isArray(v)) v.forEach(scan); else if (v && typeof v === "object") scan(v); }
-            };
-            scan(e.body);
-            ok = found;
-          }
-          add("termination", ok ? "loop provably decreases its variant" : "loop termination not established (add `decreases { ... }` with a decreasing assignment)", e.sp, ok ? "proved" : "unknown");
-        }
-        if (e.invariant) {
-          walkExpr(e.invariant, env, extraRels);
-          const t = this.evalBoolInterval(e.invariant, seedEnv, lenMap, excl);
-          add("loop-invariant", t === true ? "invariant provably holds initially" : t === false ? "invariant is false initially" : "invariant cannot be shown to hold initially", e.invariant.sp ?? e.sp, t === true ? "proved" : t === false ? "failed" : "unknown");
-          const envAfter = cloneEnv2(seedEnv);
-          applyBodyAssignments(e.body, envAfter);
-          const t2 = this.evalBoolInterval(e.invariant, envAfter, lenMap, excl);
-          if (t2 === true) add("loop-invariant", "invariant preserved by one body step (induction step)", e.invariant.sp ?? e.sp, "proved");
-          else if (t2 === false) add("loop-invariant", "invariant may be broken by the loop body", e.invariant.sp ?? e.sp, "failed");
-        }
-        if (e.decreases) walkExpr(e.decreases, env, extraRels);
-        return;
-      }
-      if (e.k === "if") {
-        walkExpr(e.cond, env, extraRels);
-        const cr = condRels(e.cond);
-        walkExpr(e.then, refineEnv(env, e.cond, true), [...extraRels, ...cr]);
-        if (e.els) walkExpr(e.els, refineEnv(env, e.cond, false), extraRels);
-        return;
-      }
-      for (const key in e) {
-        if (key === "sp" || key === "_ty" || key === "_sig" || key === "_structName" || key === "_bodyTy" || key === "_retTy" || key === "_elemTy") continue;
-        const v = (e as any)[key];
-        if (Array.isArray(v)) { for (const x of v) if (x && typeof x === "object") walkAny(x, env, extraRels); }
-        else if (v && typeof v === "object" && v.k) walkExpr(v, env, extraRels);
-      }
-    };
-    const walkAny = (x: any, env: Map<string, Interval>, extraRels: { a: string; op: string; b: string }[] = []) => {
-      if (!x || typeof x !== "object") return;
-      if (x.k) walkExpr(x, env, extraRels);
-      else for (const v of Object.values(x)) { if (Array.isArray(v)) v.forEach((y) => walkAny(y, env, extraRels)); else if (v && typeof v === "object") walkAny(v, env, extraRels); }
-    };
-
-    const collectPoints = (e: any, env: Map<string, Interval>, assumptions: any[]): void => {
-      if (!e) { returns.push({ expr: null, env: new Map(env), assumptions: [...assumptions] }); return; }
-      if (e.k === "if") {
-        const envT = refineEnv(env, e.cond, true);
-        collectPointsFromBlock(e.then, envT, [...assumptions, e.cond]);
-        const envF = refineEnv(env, e.cond, false);
-        const neg = { k: "unary", op: "!", expr: e.cond, sp: e.sp };
-        if (!e.els) returns.push({ expr: null, env: envF, assumptions: [...assumptions, neg] });
-        else if (e.els.k === "if") collectPoints(e.els, envF, [...assumptions, neg]);
-        else collectPointsFromBlock(e.els, envF, [...assumptions, neg]);
-        return;
-      }
-      if (e.k === "block") { collectPointsFromBlock(e, env, assumptions); return; }
-      if (e.k === "match") {
-        for (const arm of e.arms) collectPoints(arm.body, env, assumptions);
-        if (!e.arms.length) returns.push({ expr: e, env: new Map(env), assumptions: [...assumptions] });
-        return;
-      }
-      returns.push({ expr: e, env: new Map(env), assumptions: [...assumptions] });
-    };
-    const collectPointsFromBlock = (block: any, envIn: Map<string, Interval>, assumptions: any[]): void => {
-      const env2 = new Map<string, Interval>();
-      for (const [k, v] of envIn) env2.set(k, { ...v });
-      for (const st of block.stmts ?? []) {
-        if (!st) continue;
-        if (st.k === "let") {
-          const iv = st.init ? evalIv(st.init, env2) : { lo: -Infinity, hi: Infinity };
-          bindIntervalPattern(st.pat, iv, env2);
-        } else if (st.k === "return") {
-          returns.push({ expr: st.value ?? null, env: new Map(env2), assumptions: [...assumptions] });
-        } else if (st.k === "exprstmt") {
-          if (st.expr.k === "if" || st.expr.k === "match" || st.expr.k === "block") collectPoints(st.expr, env2, assumptions);
-          applyAssignInterval(st.expr, env2, evalIv, this);
-        } else if (st.k === "assign") {
-          applyAssignInterval(st, env2, evalIv, this);
-        }
-      }
-      if (block.tail) collectPoints(block.tail, env2, assumptions);
-      else returns.push({ expr: null, env: env2, assumptions: [...assumptions] });
-    };
-
-    const walkBlock = (block: any, env: Map<string, Interval>) => {
-      for (const st of block.stmts ?? []) {
-        if (!st) continue;
-        if (st.k === "let") {
-          if (st.init) walkExpr(st.init, env);
-          const iv = st.init ? evalIv(st.init, env) : { lo: -Infinity, hi: Infinity };
-          bindIntervalPattern(st.pat, iv, env);
-        } else if (st.k === "return") {
-          if (st.value) walkExpr(st.value, env);
-          returns.push({ expr: st.value ?? null, env: new Map(env), assumptions: [...baseAssumptions] });
-        } else if (st.k === "exprstmt") {
-          walkExpr(st.expr, env);
-          if (st.expr.k === "if" || st.expr.k === "match" || st.expr.k === "block") collectPoints(st.expr, env, baseAssumptions);
-          applyAssignInterval(st.expr, env, evalIv, this);
-        } else {
-          walkExpr(st, env);
-          // straight-line assignment tracking inside expressions (x = ..., x += ...)
-          if (st.k === "assign") applyAssignInterval(st, env, evalIv, this);
-        }
-      }
-      if (block.tail) {
-        walkExpr(block.tail, env);
-        collectPoints(block.tail, env, baseAssumptions);
-      }
-    };
-
-    // seed env with param intervals from requires
-    const seedEnv = new Map(env);
-    walkBlock(node.body, seedEnv);
-
-    // (loop obligations are folded into walkExpr above — single traversal)
-
-    // ensures at return points
-    const ensuresList: any[] = node.contracts?.ensures ?? [];
-    if (ensuresList.length) {
-      const points = returns.length ? returns : [{ expr: null, env: seedEnv, assumptions: baseAssumptions }];
-      // use the widest (least precise) env across points for soundness-ish results,
-      // but evaluate per point and report worst status.
-      for (const ens of ensuresList) {
-        let worst: Obligation["status"] = "proved";
-        let anyPoint = false;
-        for (const pt of points) {
-          const env2 = new Map(pt.env);
-          env2.set("result", pt.expr ? evalIv(pt.expr, pt.env) : { lo: -Infinity, hi: Infinity });
-          const ensSub = pt.expr ? substituteResult(ens, pt.expr) : ens;
-          const rels = assumptionsFromExprs(pt.assumptions ?? []);
-          const t = this.evalBoolInterval(ensSub, env2, lenMap, excl, rels);
-          anyPoint = true;
-          const st = t === true ? "proved" : t === false ? "failed" : "unknown";
-          if (st === "failed") worst = "failed";
-          else if (st === "unknown" && worst !== "failed") worst = "unknown";
-        }
-        if (anyPoint) add("ensures", `postcondition ${worst === "proved" ? "provably holds on return" : worst === "failed" ? "is violated on some return path" : "cannot be shown to hold on all return paths"}`, ens.sp, worst);
-      }
-    }
-    // requires of total functions don't need checking here (callers discharge).
+    verifyFlow(this, node, { isTotal, add });
     if (neverPanics) {
       const mine = this.obligations.filter((o) => o.fn === fnName);
       const bad = mine.some((o) => o.status === "failed");
@@ -2304,57 +1932,15 @@ export class Checker {
     }
   }
 
-  verifyLoops(body: any, node: any, fnName: string, add: (k: string, m: string, sp: any, s: Obligation["status"]) => void,
-    evalIv: (e: any, env: Map<string, Interval>) => Interval, seedEnv: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>, initEnv: Map<string, Interval>) {
-    const isTotal = (node.attrs ?? []).some((a: string) => a.startsWith("total")) || (this.program.crateAttrs ?? []).some((a: string) => a.includes("total"));
-    const visit = (e: any): void => {
-      if (!e || typeof e !== "object") return;
-      if (e.k === "for") {
-        // range loops terminate; record binding interval for indices
-        if (e.iter.k === "range") {
-          const lo = e.iter.lo ? this.constEval(e.iter.lo) ?? 0 : 0;
-          const hiE = e.iter.hi ? this.constEval(e.iter.hi) : null;
-          const hi = hiE === null ? Infinity : e.iter.incl ? hiE : hiE - 1;
-          if (e.pat.k === "pname") seedEnv.set(e.pat.name, { lo, hi });
-          else if (e.pat.k === "pname_or_variant") seedEnv.set(e.pat.name, { lo, hi });
-        }
-        add("termination", "bounded `for` loop terminates", e.sp, "proved");
-      }
-      if ((e.k === "while" || e.k === "loop") && isTotal) {
-        const dec: any = e.decreases;
-        let ok = false;
-        if (dec) {
-          const decVars = collectNames(dec);
-          // syntactic: assignments `v -= k` / `v = v - k` / `v = v - expr` inside body
-          let found = false;
-          const scan = (x: any): void => {
-            if (!x || typeof x !== "object") return;
-            if (x.k === "assign" && x.target.k === "name" && decVars.includes(x.target.name)) {
-              if (x.op === "-=") found = true;
-              if (x.op === "=" && x.value.k === "binary" && (x.value.op === "-" || x.value.op === "-") && x.value.l.k === "name" && x.value.l.name === x.target.name) found = true;
-            }
-            for (const v of Object.values(x)) { if (Array.isArray(v)) v.forEach(scan); else if (v && typeof v === "object") scan(v); }
-          };
-          scan(e.body);
-          ok = found;
-        }
-        add("termination", ok ? "loop provably decreases its variant" : "loop termination not established (add `decreases { ... }` with a decreasing assignment)", e.sp, ok ? "proved" : "unknown");
-      }
-      if (e.k === "while" || e.k === "loop") {
-        if (e.invariant) {
-          const t = this.evalBoolInterval(e.invariant, seedEnv, lenMap, excl);
-          add("loop-invariant", t === true ? "invariant provably holds initially" : t === false ? "invariant is false initially" : "invariant cannot be shown to hold initially", e.invariant.sp ?? e.sp, t === true ? "proved" : t === false ? "failed" : "unknown");
-        }
-      }
-      for (const v of Object.values(e)) {
-        if (Array.isArray(v)) v.forEach(visit);
-        else if (v && typeof v === "object" && (v as any).k) visit(v);
-      }
-    };
-    visit(body);
+  /** Interval of `e`; values of integer type never leave the checked i64 envelope. */
+  evalInterval(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
+    const v = this.rawInterval(e, env, lenMap, excl);
+    const isValue = e && e.k !== "binary" && e.k !== "unary" && e.k !== "lit";
+    if (!isValue || typeof e._ty !== "string" || !INT_FAMILY.has(baseType(e._ty.replace(/^&mut\s+|^&/, "")))) return v;
+    return { lo: Math.max(v.lo, I64_MIN), hi: Math.min(v.hi, I64_MAX) };
   }
 
-  evalInterval(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
+  private rawInterval(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
     const W: Interval = { lo: -Infinity, hi: Infinity };
     if (!e) return W;
     switch (e.k) {
@@ -2365,10 +1951,11 @@ export class Checker {
       }
       case "name": {
         if (e.name === "result") return env.get("result") ?? W;
-        // const evaluation
+        // locals shadow constants
+        const local = env.get(e.name);
+        if (local) return local;
         const cv = this.constEval(e);
-        if (cv !== null) return { lo: cv, hi: cv };
-        return env.get(e.name) ?? { ...W };
+        return cv !== null ? { lo: cv, hi: cv } : W;
       }
       case "unary": {
         const x = this.evalInterval(e.expr, env, lenMap, excl);
@@ -2381,8 +1968,10 @@ export class Checker {
         const x = this.evalInterval(e.expr, env, lenMap, excl);
         const tname = baseType(typeStr(e.ty));
         const range = INT_RANGES[tname];
-        if (range) return { lo: Math.max(x.lo, range.lo), hi: Math.min(x.hi, range.hi) };
-        return x;
+        if (!range) return x;
+        // int casts truncate, then wrap: outside the target range nothing is known but the range itself
+        const lo = Math.trunc(x.lo), hi = Math.trunc(x.hi);
+        return lo >= range.lo && hi <= range.hi ? { lo, hi } : { ...range };
       }
       case "binary": {
         const a = this.evalInterval(e.l, env, lenMap, excl);
@@ -2479,6 +2068,8 @@ export class Checker {
       }
       case "tuple": return W;
       case "if": {
+        // branches with statements may shadow or change what the tail reads
+        if (e.then?.stmts?.length || e.els?.stmts?.length) return W;
         const a = this.evalInterval(e.then?.tail ?? e.then, env, lenMap, excl);
         const b = e.els ? this.evalInterval(e.els.k === "if" ? e.els : (e.els.tail ?? e.els), env, lenMap, excl) : W;
         return { lo: Math.min(a.lo, b.lo), hi: Math.max(a.hi, b.hi) };
@@ -2733,18 +2324,6 @@ export const INT_RANGES: Record<string, Interval> = {
   u32: { lo: 0, hi: 2 ** 32 - 1 }, u64: { lo: 0, hi: I64_MAX }, usize: { lo: 0, hi: I64_MAX }, isize: { lo: I64_MIN, hi: I64_MAX },
 };
 
-function applyBound(iv: Interval, op: string, c: number) {
-  switch (op) {
-    case "<": iv.hi = Math.min(iv.hi, c - 1); break;
-    case "<=": iv.hi = Math.min(iv.hi, c); break;
-    case ">": iv.lo = Math.max(iv.lo, c + 1); break;
-    case ">=": iv.lo = Math.max(iv.lo, c); break;
-    case "==": iv.lo = c; iv.hi = c; break;
-  }
-}
-function flipCmp(op: string): string {
-  return { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!=" }[op] ?? op;
-}
 function cmpInterval(op: string, a: Interval, b: Interval, le: any, re: any, excl: Map<string, Set<number>>, checker: Checker): Tri {
   switch (op) {
     case "<": return a.hi < b.lo ? true : a.lo >= b.hi ? false : null;
@@ -2832,6 +2411,20 @@ export function exprLenKey(e: any): string | null {
     return base === null ? null : `${base}.${e.name}`;
   }
   return null;
+}
+
+/** Where each node sits relative to its function, so cached positions are never stale. */
+function layoutHash(fn: any): number {
+  const base = fn.sp?.line ?? 0;
+  let h = 17;
+  const visit = (x: any): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { for (const y of x) visit(y); return; }
+    if (x.sp) h = (Math.imul(Math.imul(h, 31) + ((x.sp.line ?? 0) - base), 31) + (x.sp.col ?? 0)) | 0;
+    for (const k in x) if (k !== "sp" && k.charCodeAt(0) !== 95) visit(x[k]);
+  };
+  visit(fn);
+  return h;
 }
 
 const _sigCache = new WeakMap<any, string>();
@@ -2944,24 +2537,7 @@ export function relationalEntails(op: string, l: any, r: any, rels: RelAssumptio
 function flipCmpLocal(op: string): string {
   return { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!=" }[op] ?? op;
 }
-export function assumptionsFromExprs(exprs: any[]): RelAssumption[] {
-  const out: RelAssumption[] = [];
-  const visit = (e: any, neg: boolean) => {
-    if (!e) return;
-    if (e.k === "unary" && e.op === "!") { visit(e.expr, !neg); return; }
-    if (e.k === "binary" && e.op === "&&" && !neg) { visit(e.l, false); visit(e.r, false); return; }
-    if (e.k === "binary" && ["<", "<=", ">", ">=", "==", "!="].includes(e.op)) {
-      // Only pure expressions can be carried from requires to ensures.
-      if (!exprDeterministic(e.l) || !exprDeterministic(e.r)) return;
-      let op = e.op;
-      if (neg) op = op === "<" ? ">=" : op === "<=" ? ">" : op === ">" ? "<=" : op === ">=" ? "<" : op;
-      out.push({ lk: exprSig(e.l), op, rk: exprSig(e.r) });
-    }
-  };
-  for (const e of exprs) visit(e, false);
-  return out;
-}
-function collectNames(e: any): string[] {
+export function collectNames(e: any): string[] {
   const out = new Set<string>();
   const visit = (x: any) => {
     if (!x || typeof x !== "object") return;
@@ -2970,28 +2546,4 @@ function collectNames(e: any): string[] {
   };
   visit(e);
   return [...out];
-}
-function bindIntervalPattern(pat: any, iv: Interval, env: Map<string, Interval>) {
-  if (!pat) return;
-  if (pat.k === "pname") env.set(pat.name, iv);
-  else if (pat.k === "pname_or_variant") env.set(pat.name, iv);
-  else if (pat.k === "ptuple") pat.elems.forEach((e: any) => bindIntervalPattern(e, { lo: -Infinity, hi: Infinity }, env));
-  else if (pat.k === "pref") bindIntervalPattern(pat.inner, iv, env);
-  else if (pat.k === "pvariant") (pat.args ?? []).forEach((e: any) => bindIntervalPattern(e, iv, env));
-  else if (pat.k === "pstruct") pat.fields.forEach((f: any) => bindIntervalPattern(f.pat, iv, env));
-}
-function applyAssignInterval(target: any, env: Map<string, Interval>, evalIv: (e: any, env: Map<string, Interval>) => Interval, checker: Checker) {
-  if (!target || target.k !== "assign") return;
-  const name = target.target.k === "name" ? target.target.name : null;
-  if (!name) return;
-  if (target.op === "=") env.set(name, evalIv(target.value, env));
-  else if (target.op === "+=") {
-    const cur = env.get(name) ?? { lo: -Infinity, hi: Infinity };
-    const v = evalIv(target.value, env);
-    env.set(name, { lo: cur.lo + v.lo, hi: cur.hi + v.hi });
-  } else if (target.op === "-=") {
-    const cur = env.get(name) ?? { lo: -Infinity, hi: Infinity };
-    const v = evalIv(target.value, env);
-    env.set(name, { lo: cur.lo - v.hi, hi: cur.hi - v.lo });
-  } else env.set(name, { lo: -Infinity, hi: Infinity });
 }

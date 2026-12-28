@@ -2783,6 +2783,10 @@ fn __eq(a: &V, b: &V) -> bool {
         }
         (V::Obj(x), V::Obj(y)) => {
             let x = x.borrow(); let y = y.borrow();
+            if x.name == "HashSet" && y.name == "HashSet" {
+                return x.items.len() == y.items.len()
+                    && x.items.iter().all(|p| y.items.iter().any(|q| __eq(p, q)));
+            }
             x.name == y.name && x.variant == y.variant && x.items.len() == y.items.len()
                 && x.items.iter().zip(y.items.iter()).all(|(p, q)| __eq(p, q))
                 && x.fields.len() == y.fields.len()
@@ -4476,6 +4480,7 @@ fn __call_value(cal: &V, args: Vec<V>) -> V {
 }
 `;
 
+import { lowerMutRefs, narrowInt } from "./lower.ts";
 import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const sanitize = (s: string) => s.replace(/[^A-Za-z0-9_]/g, "_");
@@ -4643,6 +4648,7 @@ class RustTranspiler {
   }
 
   emit(): string {
+    lowerMutRefs(this.program, this.checker);
     const parts: string[] = [RUST_PRELUDE.trimEnd(), RUST_PRELUDE_MARKER];
     for (const f of this.fnList) parts.push(this.genFn(f.node, f.rustName, f.owner));
     const closureIds = [...this.closureFns.keys()].sort((a, b) => a - b);
@@ -5010,6 +5016,12 @@ class RustTranspiler {
     return `V::Null`;
   }
 
+  /** Wrap to the declared width for i8..u32 (native code has release semantics). */
+  fitInt(ty: unknown, v: string, line: number): string {
+    const narrow = narrowInt(ty);
+    return narrow ? `__cast(&(${v}), "${narrow}", ${line})` : v;
+  }
+
   arithCall(op: string, l: string, r: string, line: number): string {
     return `__arith(${rustStr(op)}, &(${l}), &(${r}), ${line})`;
   }
@@ -5025,7 +5037,7 @@ class RustTranspiler {
         if (e.op === "*") return this.genExpr(e.expr);
         if (e.op === "~") return `__bitop("^", &(${this.genExpr(e.expr)}), &V::Int(-1), ${line})`;
         if (e.op === "!") return `__boolv(!__truthy(&(${this.genExpr(e.expr)})))`;
-        return `__arith("-", &V::Int(0), &(${this.genExpr(e.expr)}), ${line})`;
+        return this.fitInt(e._ty, `__arith("-", &V::Int(0), &(${this.genExpr(e.expr)}), ${line})`, line);
       }
       case "ref": return this.genExpr(e.expr);
       case "cast": return `__cast(&(${this.genExpr(e.expr)}), ${rustStr(typeStr(e.ty))}, ${line})`;
@@ -5035,9 +5047,9 @@ class RustTranspiler {
         if (fl === "int" && fr === "int") {
           const li = `__as_i64(&(${l}), ${line})`, ri = `__as_i64(&(${r}), ${line})`;
           switch (e.op) {
-            case "+": return `V::Int(${li}.wrapping_add(${ri}))`;
-            case "-": return `V::Int(${li}.wrapping_sub(${ri}))`;
-            case "*": return `V::Int(${li}.wrapping_mul(${ri}))`;
+            case "+": return this.fitInt(e._ty, `V::Int(${li}.wrapping_add(${ri}))`, line);
+            case "-": return this.fitInt(e._ty, `V::Int(${li}.wrapping_sub(${ri}))`, line);
+            case "*": return this.fitInt(e._ty, `V::Int(${li}.wrapping_mul(${ri}))`, line);
             case "/": return `__div_int(&(${l}), &(${r}), ${line})`;
             case "%": return `__mod_int(&(${l}), &(${r}), ${line})`;
             case "<": case "<=": case ">": case ">=": return `V::Bool(${li} ${e.op} ${ri})`;
@@ -5317,9 +5329,10 @@ class RustTranspiler {
     const arithFrom = (cur: string): string => {
       switch (e.op) {
         case "=": return valTmp;
-        case "+=": return `__arith("+", &(${cur}), &(${valTmp}), ${line})`;
-        case "-=": return `__arith("-", &(${cur}), &(${valTmp}), ${line})`;
-        case "*=": return `__arith("*", &(${cur}), &(${valTmp}), ${line})`;
+        case "+=": case "-=": case "*=": {
+          const v = `__arith("${e.op[0]}", &(${cur}), &(${valTmp}), ${line})`;
+          return family(e.value?._ty ?? "unknown") === "int" ? this.fitInt(t._ty, v, line) : v;
+        }
         case "/=": return `__arith("/", &(${cur}), &(${valTmp}), ${line})`;
         case "%=": return `__arith("%", &(${cur}), &(${valTmp}), ${line})`;
         case "<<=": return `__bitop("<<", &(${cur}), &(${valTmp}), ${line})`;
@@ -5339,9 +5352,9 @@ class RustTranspiler {
       if (intFast) {
         const li = `__as_i64(&(${cur}), ${line})`;
         const ri = `__as_i64(&(${valTmp}), ${line})`;
-        if (e.op === "+=") lines.push(`let ${(newTmp = this.temp())} = V::Int(${li}.wrapping_add(${ri}));`);
-        else if (e.op === "-=") lines.push(`let ${(newTmp = this.temp())} = V::Int(${li}.wrapping_sub(${ri}));`);
-        else if (e.op === "*=") lines.push(`let ${(newTmp = this.temp())} = V::Int(${li}.wrapping_mul(${ri}));`);
+        if (e.op === "+=") lines.push(`let ${(newTmp = this.temp())} = ${this.fitInt(t._ty, `V::Int(${li}.wrapping_add(${ri}))`, line)};`);
+        else if (e.op === "-=") lines.push(`let ${(newTmp = this.temp())} = ${this.fitInt(t._ty, `V::Int(${li}.wrapping_sub(${ri}))`, line)};`);
+        else if (e.op === "*=") lines.push(`let ${(newTmp = this.temp())} = ${this.fitInt(t._ty, `V::Int(${li}.wrapping_mul(${ri}))`, line)};`);
         else if (e.op === "/=") lines.push(`let ${(newTmp = this.temp())} = __div_int(&(${cur}), &(${valTmp}), ${line});`);
         else lines.push(`let ${(newTmp = this.temp())} = __mod_int(&(${cur}), &(${valTmp}), ${line});`);
       } else {

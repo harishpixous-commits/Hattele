@@ -163,6 +163,25 @@ export function eqVal(a: any, b: any): boolean {
     for (let i = 0; i < a.length; i++) if (!eqVal(a[i], b[i])) return false;
     return true;
   }
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set && b instanceof Set) || a.size !== b.size) return false;
+    for (const x of a) {
+      let found = false;
+      for (const y of b) if (eqVal(x, y)) { found = true; break; }
+      if (!found) return false;
+    }
+    return true;
+  }
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
+    for (const [k, v] of a) {
+      if (b.has(k) && eqVal(v, b.get(k))) continue;
+      let found = false;
+      for (const [k2, v2] of b) if (eqVal(k, k2) && eqVal(v, v2)) { found = true; break; }
+      if (!found) return false;
+    }
+    return true;
+  }
   const ka = Object.keys(a).filter((k) => k !== "$t" || true);
   const kb = Object.keys(b);
   if (ka.length !== kb.length) return false;
@@ -1671,6 +1690,19 @@ export class VM {
           case OP.Add: case OP.Sub: case OP.Mul: case OP.Div: case OP.Mod: {
             const b = stack.pop(), a = stack.pop();
             stack.push(this.arith(op, a, b, fn, ip0));
+            break;
+          }
+          case OP.Fit: {
+            const ty = consts[code[ip] | (code[ip + 1] << 8)] as string, kind = code[ip + 2] & 0x7f, wrap = this.release || code[ip + 2] > 0x7f; ip += 3;
+            const b = stack.pop(), a = stack.pop();
+            if (!Number.isInteger(a) || !Number.isInteger(b)) { stack.push(this.arith(kind, a, b, fn, ip0)); break; }
+            if (b === 0 && kind === OP.Div) return this.trap("division by zero", fn, ip0);
+            if (kind === OP.Shl && (b < 0 || b > 63)) return this.trap("shift amount out of range", fn, ip0);
+            const r = kind === OP.Mul ? BigInt(a) * BigInt(b) : kind === OP.Shl ? BigInt(a) << BigInt(b)
+              : BigInt(kind === OP.Add ? a + b : kind === OP.Sub ? a - b : Math.trunc(a / b));
+            const fitted = wrapToBits(r, ty);
+            if (!wrap && BigInt(fitted) !== r) return this.trap(`overflow: ${r} does not fit in ${ty} (use wrapping_* / saturating_* methods, a wider type, or --release)`, fn, ip0);
+            stack.push(fitted);
             break;
           }
           case OP.DivF: {
@@ -3345,12 +3377,12 @@ function shallowClone(v: any): any {
   if (v && typeof v === "object") return { ...v };
   return v;
 }
-export function wrapToBits(n: number, typeName: string): number {
+export function wrapToBits(n: number | bigint, typeName: string): number {
   const bits: Record<string, number> = { i8: 8, i16: 16, i32: 32, i64: 54, u8: 8, u16: 16, u32: 32, u64: 54, usize: 54, isize: 54, int: 54 };
   const signedMap: Record<string, boolean> = { i8: true, i16: true, i32: true, i64: true, u8: false, u16: false, u32: false, u64: false, usize: false, isize: true, int: true };
   const bitsN = bits[typeName] ?? 54;
   const mod = 1n << BigInt(bitsN);
-  let r = ((BigInt(Math.trunc(n)) % mod) + mod) % mod;
+  let r = (((typeof n === "bigint" ? n : BigInt(Math.trunc(n))) % mod) + mod) % mod;
   if (signedMap[typeName] && r >= (1n << BigInt(bitsN - 1))) r -= mod;
   return Number(r);
 }

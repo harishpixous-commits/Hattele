@@ -4,6 +4,7 @@
 // closure captures via values-or-cells, pattern compilation, contract chunks
 // for runtime checking in debug builds.
 
+import { lowerMutRefs, narrowInt } from "./lower.ts";
 export const OP = {
   Const: 0, Load: 1, Store: 2, Pop: 3, Dup: 4,
   Add: 5, Sub: 6, Mul: 7, Div: 8, Mod: 9, Neg: 10, Not: 11,
@@ -19,6 +20,7 @@ export const OP = {
   BitAnd: 50, BitOr: 51, BitXor: 52, Shl: 53, Shr: 54,
   Cast: 55, MethodCall: 56, LoadElem: 57, BuildVariantFields: 58,
   LoadUpCell: 59, StoreUpCell: 60, Dup2: 61, MakeRepeat: 62, MakeCell: 63, DivF: 64, ModF: 65, Await: 66, MakeFuture: 67,
+  Fit: 68,
 } as const;
 export const OP_NAMES: Record<number, string> = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k]));
 
@@ -164,6 +166,7 @@ export class Compiler {
   }
 
   compile(): Bundle {
+    lowerMutRefs(this.program, this.checker);
     // variants registry for struct-variant field names
     for (const [ename, vars] of this.checker.enums) {
       for (const [vname, def] of vars) {
@@ -668,6 +671,13 @@ export class Compiler {
         if (e.op === "~") {
           this.emitConst(-1, e.sp);
           this.emit(OP.BitXor, e.sp);
+        } else if (e.op === "-" && narrowInt(e._ty) && e.expr?.k !== "lit") {
+          // -(i32::MIN) does not fit: compute as 0 - x with the width check
+          const tmp = this.frame.allocTemp();
+          this.emitU16(OP.Store, e.sp, tmp);
+          this.emitConst(0, e.sp);
+          this.emitU16(OP.Load, e.sp, tmp);
+          this.emitArith(OP.Sub, e._ty, e.sp);
         } else {
           this.emit(e.op === "!" ? OP.Not : e.op === "-" ? OP.Neg : OP.Not, e.sp);
         }
@@ -890,7 +900,15 @@ export class Compiler {
       "==": OP.Eq, "!=": OP.Ne, "<": OP.Lt, "<=": OP.Le, ">": OP.Gt, ">=": OP.Ge,
       "&": OP.BitAnd, "|": OP.BitOr, "^": OP.BitXor, "<<": OP.Shl, ">>": OP.Shr,
     };
-    this.emit(opMap[e.op] ?? OP.Add, e.sp);
+    this.emitArith(opMap[e.op] ?? OP.Add, e._ty, e.sp, !!e._wrap);
+  }
+
+  /** Arithmetic on i8..u32 checks (debug) or wraps to (release) the declared width. */
+  emitArith(op: number, ty: unknown, sp: any, wrap = false) {
+    const narrow = op === OP.Add || op === OP.Sub || op === OP.Mul || op === OP.Div || op === OP.Shl ? narrowInt(ty) : null;
+    if (!narrow) { this.emit(op, sp); return; }
+    this.emitU16(OP.Fit, sp, this.constIdx(narrow));
+    this.cur!.code.push(wrap ? op | 0x80 : op); this.cur!.lines.push(sp?.line ?? 1);
   }
 
   compileAssign(e: any) {
@@ -905,7 +923,7 @@ export class Compiler {
       } else {
         this.loadName(name, t.sp);
         this.compileExpr(e.value, false);
-        this.emit(arithOp, e.sp);
+        this.emitArith(arithOp, t._ty, e.sp);
       }
       this.storeName(name, t.sp);
       this.emitConst(null, e.sp);
@@ -920,7 +938,7 @@ export class Compiler {
         this.emit(OP.Dup, t.sp);
         this.emitU16(OP.LoadField, t.sp, this.constIdx(t.name));
         this.compileExpr(e.value, false);
-        this.emit(arithOp, e.sp);
+        this.emitArith(arithOp, t._ty, e.sp);
       }
       this.emitU16(OP.StoreField, t.sp, this.constIdx(t.name));
       this.emitConst(null, e.sp);
@@ -937,7 +955,7 @@ export class Compiler {
         this.emit(OP.Dup2, t.sp);
         this.emit(OP.Index, t.sp);
         this.compileExpr(e.value, false);
-        this.emit(arithOp, e.sp);
+        this.emitArith(arithOp, t._ty, e.sp);
       }
       this.emit(OP.StoreIndex, t.sp);
       this.emitConst(null, e.sp);
@@ -1434,6 +1452,7 @@ export class Compiler {
           case OP.MakeArray: case OP.MakeTuple: { extra = String(u16()); break; }
           case OP.MakeStruct: { const s = u16(); const n = code[ip] | (code[ip + 1] << 8); ip += 2; extra = `struct ${s} fields ${n}`; break; }
           case OP.LoadField: case OP.StoreField: case OP.IsVariant: case OP.Assert2: case OP.Cast: { const i = u16(); extra = JSON.stringify(fn.consts[i]); break; }
+          case OP.Fit: { const i = u16(); extra = `${OP_NAMES[code[ip++] & 0x7f]} ${fn.consts[i]}`; break; }
           case OP.Range: { extra = String(code[ip++]); break; }
           case OP.BuildVariant: case OP.BuildVariantFields: { const n = u16(); const argc = code[ip++]; extra = `${JSON.stringify(fn.consts[n])} argc ${argc}`; break; }
           case OP.CallValue: { extra = `argc ${u16()}`; break; }

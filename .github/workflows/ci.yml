@@ -26,7 +26,7 @@ jobs:
             case "$f" in *backend.ht|*webapp.ht|*spa_backend.ht|*ui_app.ht) echo "== $f (skipped here; covered by test/backend.test.ts + test/webapp.test.ts + test/spa.test.ts + test/ui.test.ts + test/framework.test.ts)"; continue;; esac
             echo "== $f"
             bun run src/cli.ts check "$f" --json > /dev/null || exit 1
-            bun run src/cli.ts run "$f" > /tmp/vm.out || exit 1
-            bun run src/cli.ts run --native "$f" > /tmp/native.out || exit 1
+            echo 5 | bun run src/cli.ts run "$f" > /tmp/vm.out || exit 1
+            echo 5 | bun run src/cli.ts run --native "$f" > /tmp/native.out || exit 1
             diff /tmp/vm.out /tmp/native.out || exit 1
           done

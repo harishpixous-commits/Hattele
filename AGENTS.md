@@ -83,14 +83,16 @@ Agent programmatic access (prefer these over scraping stderr):
   `#[never_panics]`; loop annotations `invariant { P } decreases { m }`;
   `prove! { P }` inline; `ghost name: { P }` proof-only struct fields.
 - Every dangerous operator creates a verification obligation: division
-  (divisor ≠ 0), overflow, shifts, indexing. The verifier answers
+  (divisor ≠ 0), overflow, shifts, indexing, and a callee's `requires`. The verifier answers
   proved/failed/unknown via interval + relational analysis. Strengthen
   `requires` bounds (`x >= 0 && x <= 100`, `i < len(v)`) to discharge them.
 - Ownership: non-Copy values move on pass/let/assign/struct-literal;
   use-after-move is a compile error. `&` params, receivers, `clone()`,
   and macro arguments borrow. Copy: ints, floats, bool, char, `&T`.
 - Integers are exact within ±(2⁵³−1); debug arithmetic traps on overflow,
-  release wraps. Float integral division is float division (typed, `DivF`).
+  release wraps. `i8`/`i16`/`i32`/`u8`/`u16`/`u32` results are held to their width.
+- `&mut` to a scalar works as a call argument (`f(&mut x)`, `&mut v[i]`, `&mut p.n`);
+  storing or returning one is a compile error. Float integral division is float division (typed, `DivF`).
 - Stdlib highlights: `Vec`/`Map`/`Option`/`Result` methods,
   `len/str/int/float/abs/min/max/sqrt/pow`, `input()`, `args()`,
   `env/env_or/time_ms/sleep_ms/random_i64`, `exit`,

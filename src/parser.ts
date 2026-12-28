@@ -13,6 +13,8 @@ export class ParseError extends Error {
 const span = (t: Tok): Span => ({ s: t.s, e: t.e, line: t.line, col: t.col });
 
 const BLOCK_LIKE = new Set(["if", "match", "while", "for", "loop", "block"]);
+const BLOCK_START = new Set(["if", "while", "loop", "for", "match", "{"]);
+const NEW_STATEMENT = new Set(["*", "-", "&", "&&", "(", "[", "|", "||"]);
 const BIN_PREC: Record<string, number> = {
   "||": 2, "&&": 3, "==": 4, "!=": 4, "<": 5, "<=": 5, ">": 5, ">=": 5,
   "|": 6, "^": 7, "&": 8, "<<": 9, ">>": 9, "+": 10, "-": 10, "*": 11, "/": 11, "%": 11,
@@ -899,7 +901,21 @@ export class Parser {
       return null;
     }
     // expression statement / tail
-    const expr = this.parseExpr();
+    // As in Rust, `if`/`while`/`match`/`{}` at the start of a statement ends it:
+    // the `*x` in `while c { .. } *x` is a dereference, not a product.
+    let expr: any = null;
+    if (BLOCK_START.has(this.peek().t)) {
+      const start = this.i;
+      const block = this.parsePrimary();
+      if (BLOCK_LIKE.has(block.k) && NEW_STATEMENT.has(this.peek().t)) expr = block;
+      else {
+        // Part of a larger expression: hand the parsed block back to parsePrimary
+        // (re-parsing is not possible, `>>` tokens are split in place).
+        this.parsed = { start, end: this.i, node: block };
+        this.i = start;
+      }
+    }
+    expr ??= this.parseExpr();
     if (this.eat(";")) {
       stmts.push({ k: "exprstmt", expr, sp: expr.sp });
       return null;
@@ -1156,7 +1172,14 @@ export class Parser {
     return expr;
   }
 
+  private parsed: { start: number; end: number; node: any } | null = null;
   parsePrimary(): any {
+    if (this.parsed?.start === this.i) {
+      const { node, end } = this.parsed;
+      this.parsed = null;
+      this.i = end;
+      return node;
+    }
     const t = this.peek();
 
     if (t.t === "num") { this.next(); return { k: "lit", v: t.v, litKind: t.f ? "float" : "int", sp: span(t) }; }
