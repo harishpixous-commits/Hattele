@@ -3317,6 +3317,8 @@ fn __json_escape(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
@@ -3326,41 +3328,62 @@ fn __json_escape(s: &str) -> String {
     out
 }
 fn __json_num(f: f64) -> String {
-    if f == f.trunc() && f.abs() < 9007199254740992.0 { format!("{}", f as i64) } else { format!("{}", f) }
+    if !f.is_finite() { return "null".to_string(); }
+    if f == f.trunc() && f.abs() < 9007199254740992.0 { return format!("{}", f as i64); }
+    if f.abs() >= 1e21 { return format!("{:e}", f).replace("e", "e+"); }
+    if f.abs() < 1e-6 { return format!("{:e}", f); }
+    format!("{}", f)
 }
-fn __json_stringify(v: &V) -> String {
+// JSON text of any value. Json variants stand for themselves; Some(x) is x and
+// None is null; a struct or Map is an object, a HashSet or tuple an array; any
+// other enum value is "Name", {"Name": x} or {"Name": [x, y]}.
+fn __json_stringify(v: &V) -> String { let mut out = String::new(); __json_write(&mut out, v); out }
+fn __json_list(out: &mut String, xs: &[V]) {
+    out.push('[');
+    for (i, x) in xs.iter().enumerate() { if i > 0 { out.push(','); } __json_write(out, x); }
+    out.push(']');
+}
+fn __json_write(out: &mut String, v: &V) {
     match v {
-        V::Obj(o) if o.borrow().variant => {
-            let (nm, items, fields) = { let o = o.borrow(); (o.name.clone(), o.items.clone(), o.fields.clone()) };
-            match nm.as_str() {
-                "Null" => "null".to_string(),
-                "Bool" => format!("{}", matches!(items.get(0), Some(V::Bool(true)))),
-                "Num" => match items.get(0) { Some(x) => __json_num(__as_f64(x)), None => "null".to_string() },
-                "Str" => match items.get(0) { Some(V::Str(s)) => __json_escape(s), _ => "\"\"".to_string() },
-                "Arr" => match items.get(0) {
-                    Some(V::Arr(a)) => format!("[{}]", a.borrow().iter().map(__json_stringify).collect::<Vec<String>>().join(",")),
-                    _ => "[]".to_string(),
-                },
-                "Obj" => match items.get(0) {
-                    Some(V::Map(m)) => {
-                        let parts: Vec<String> = m.borrow().iter().map(|(k, val)| format!("{}:{}", __json_escape(&__disp(k)), __json_stringify(val))).collect();
-                        format!("{{{}}}", parts.join(","))
-                    }
-                    _ => "{}".to_string(),
-                },
-                _ => { let _ = fields; "null".to_string() }
+        V::Int(i) => { use std::fmt::Write as _; let _ = write!(out, "{}", i); }
+        V::Float(f) => out.push_str(&__json_num(*f)),
+        V::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        V::Str(s) => out.push_str(&__json_escape(s)),
+        V::Arr(a) => __json_list(out, &a.borrow()),
+        V::Map(m) => {
+            out.push('{');
+            for (i, (k, x)) in m.borrow().iter().enumerate() {
+                if i > 0 { out.push(','); }
+                out.push_str(&__json_escape(&__disp(k))); out.push(':'); __json_write(out, x);
+            }
+            out.push('}');
+        }
+        V::Cell(c) => __json_write(out, &c.borrow()),
+        V::Null | V::Closure(_) => out.push_str("null"),
+        V::Obj(o) => {
+            let o = o.borrow();
+            if o.name == "HashSet" { return __json_list(out, &o.items); }
+            if !o.variant {
+                out.push('{');
+                for (i, (k, x)) in o.fields.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    out.push_str(&__json_escape(k)); out.push(':'); __json_write(out, x);
+                }
+                out.push('}');
+                return;
+            }
+            match o.name.as_str() {
+                "Null" | "None" => out.push_str("null"),
+                "Bool" | "Num" | "Str" | "Arr" | "Obj" | "Some" => __json_write(out, o.items.get(0).unwrap_or(&V::Null)),
+                _ => {
+                    let tag = __json_escape(&o.name);
+                    if o.items.is_empty() { out.push_str(&tag); return; }
+                    out.push('{'); out.push_str(&tag); out.push(':');
+                    if o.items.len() == 1 { __json_write(out, &o.items[0]); } else { __json_list(out, &o.items); }
+                    out.push('}');
+                }
             }
         }
-        V::Arr(a) => format!("[{}]", a.borrow().iter().map(__json_stringify).collect::<Vec<String>>().join(",")),
-        V::Map(m) => {
-            let parts: Vec<String> = m.borrow().iter().map(|(k, val)| format!("{}:{}", __json_escape(&__disp(k)), __json_stringify(val))).collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        V::Str(s) => __json_escape(s),
-        V::Int(i) => i.to_string(),
-        V::Float(f) => __json_num(*f),
-        V::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
-        _ => "null".to_string(),
     }
 }
 
@@ -3697,6 +3720,24 @@ fn __http_post(url: &str, body: &str, content_type: &str) -> V {
         }
         Err(e) => __result_err(&e.to_string()),
     }
+}
+fn __foreign(name: &str, cmds: &[&str], argv: &[&str], env: &str, req: &[(&str, V)]) -> V {
+    if __denied("EXEC") { return __result_err("capability denied: process execution blocked"); }
+    let own = std::env::var(env).ok();
+    let mut list: Vec<&str> = match &own { Some(c) => vec![c.as_str()], None => cmds.to_vec() };
+    if cfg!(windows) && name != "npm_call" { list.reverse(); }
+    let parts: Vec<String> = req.iter().map(|(k, v)| format!("{}:{}", __json_escape(k), __json_stringify(v))).collect();
+    let body = format!("{{{}}}", parts.join(","));
+    for cmd in &list {
+        let child = std::process::Command::new(cmd).args(argv).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn();
+        let mut child = match child { Ok(c) => c, Err(_) => continue };
+        // The bootstrap reads all of stdin before it writes, so this cannot deadlock.
+        if let Some(mut si) = child.stdin.take() { let _ = si.write_all(body.as_bytes()); }
+        let out = match child.wait_with_output() { Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(), Err(_) => continue };
+        if let Some(json) = out.strip_prefix('O') { return __json_parse(json); }
+        if let Some(msg) = out.strip_prefix('E') { return __result_err(msg); }
+    }
+    __result_err(&format!("{}: could not run {}", name, list.join(" or ")))
 }
 fn __run_command(cmd: &str) -> V {
     if __denied("EXEC") { return __result_err("capability denied: process execution blocked"); }
@@ -4698,6 +4739,7 @@ fn __call_value(cal: &V, args: Vec<V>) -> V {
 }
 `;
 
+import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { lowerMutRefs, narrowInt } from "./lower.ts";
 import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
@@ -6144,6 +6186,12 @@ class RustTranspiler {
       case "base64_decode": return `{ match __b64_decode(&${s(0)}) { Some(b) => __result_ok(V::Str(String::from_utf8_lossy(&b).to_string())), None => __result_err("invalid base64") } }`;
       case "gzip_b64": case "gunzip_b64": case "regex_test": case "regex_find": case "regex_replace":
         return `__unavailable(${rustStr(name)})`;
+      case "py_call": case "py_run": case "npm_call": {
+        const { lang, fields } = FOREIGN[name];
+        const c = foreignCommands(lang);
+        const strs = (xs: string[]) => `&[${xs.map(rustStr).join(", ")}]`;
+        return `__foreign(${rustStr(name)}, ${strs(c.cmds)}, ${strs(c.args)}, ${rustStr(c.env)}, &[${fields.map((f, i) => `(${rustStr(f)}, ${a[i] ?? "V::Null"})`).join(", ")}])`;
+      }
       case "run_command": return `__run_command(&${s(0)})`;
       case "http_get": return `__http_get(&${s(0)})`;
       case "http_post": return `__http_post(&${s(0)}, &${s(1)}, &${s(2)})`;

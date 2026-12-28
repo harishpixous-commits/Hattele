@@ -1,0 +1,17 @@
+struct P { x: i64, name: str }
+enum E { A, B(i64), C(i64, str) }
+fn main() {
+    println!("{}", json_stringify(P { x: 5, name: "a\tb\"é" }));
+    println!("{}", json_stringify(vec![Some(1), None]));
+    println!("{}", json_stringify((1, "a", true)));
+    println!("{} {} {}", json_stringify(E::A), json_stringify(E::B(2)), json_stringify(E::C(2, "z")));
+    let mut m = Map::new();
+    m.insert("2", P { x: 1, name: "q" });
+    m.insert("1", P { x: 2, name: "r" });
+    println!("{}", json_stringify(vec![m]));
+    let mut s = HashSet::new();
+    s.insert(1);
+    println!("{}", json_stringify(s));
+    println!("{}", json_stringify(vec![0.0000001, 1.5e300, 0.1, 1e21, 0.0 - 2.0]));
+    println!("{}", json_stringify(json_parse("{\"a\":[1,null,true],\"b\":{\"c\":\"x\"}}").unwrap()));
+}

@@ -98,6 +98,11 @@ or `--ssr` (`app.mjs` + `index.html` + `server.mjs` for Bun). See
 Integer math builtins (`gcd`, `lcm`, `is_prime`, `prime_factors`, `binom`,
 `mod_pow`) are exact on all backends.
 
+**Python and npm libraries:** `py_call("math", "sqrt", vec![16])`,
+`py_run("import numpy as np\nresult = np.mean(input)", data)` and
+`npm_call("lodash", "chunk", args)` return `Result<Json, str>` on the VM, JS and native
+backends. Each call starts an interpreter, so send work in batches.
+
 **Backend-ready:** file I/O (`read_file`/`write_file`), JSON (`Json` type,
 `json_parse`/`json_stringify`), an HTTP server (`serve(port, handler)` with
 `respond`/`html_response`/`json_response`/`file_response` helpers), and a

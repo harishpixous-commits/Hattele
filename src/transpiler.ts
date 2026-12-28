@@ -6,6 +6,7 @@
 // `hattele build --release` on the VM. Output runs under bun or node, and
 // `hattele build --exe` bundles it into a standalone binary via Bun.
 
+import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { lowerMutRefs, narrowInt } from "./lower.ts";
 import { typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
@@ -362,6 +363,18 @@ function __httpPost(url, body, contentType) {
     return __variant("Ok", String(out));
   } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
 }
+function __foreign(name, cmds, argv, env, req) {
+  if (__denied("EXEC")) return __variant("Err", "capability denied: process execution blocked");
+  if (!__cp) return __variant("Err", "process spawning unavailable in this runtime");
+  const own = process.env[env];
+  for (const cmd of own ? [own] : name !== "npm_call" && process.platform === "win32" ? [...cmds].reverse() : cmds) {
+    const r = __cp.spawnSync(cmd, argv, { input: __jsonStringify(req), encoding: "utf8", stdio: ["pipe", "pipe", "inherit"], maxBuffer: 1 << 30, windowsHide: true });
+    const out = r.error ? "" : String(r.stdout ?? "");
+    if (out[0] === "O") return __jsonParse(out.slice(1));
+    if (out[0] === "E") return __variant("Err", out.slice(1));
+  }
+  return __variant("Err", name + ": could not run " + (own ?? cmds.join(" or ")));
+}
 function __runCommand(cmd) {
   if (__denied("EXEC")) return __variant("Err", "capability denied: process execution blocked");
   try {
@@ -393,7 +406,27 @@ function __fromJson(v) {
   return v ?? null;
 }
 function __jsonParse(s) { try { return __variant("Ok", __toJson(JSON.parse(String(s ?? "")))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __jsonStringify(v) { return JSON.stringify(__fromJson(v)) ?? "null"; }
+// JSON text of any value. Json variants stand for themselves; Some(x) is x and
+// None is null; a struct or Map is an object, a HashSet or tuple an array; any
+// other enum value is "Name", {"Name": x} or {"Name": [x, y]}.
+function __jsonStringify(v) {
+  if (v === null || v === undefined || typeof v === "function") return "null";
+  if (typeof v === "bigint") return String(v);
+  if (typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return "[" + v.map((x) => __jsonStringify(x)).join(",") + "]";
+  if (v instanceof Set) return "[" + [...v].map((x) => __jsonStringify(x)).join(",") + "]";
+  if (v instanceof Map) return "{" + [...v].map((e) => JSON.stringify(String(e[0])) + ":" + __jsonStringify(e[1])).join(",") + "}";
+  if ("$v" in v) {
+    const a = v.a ?? [];
+    switch (v.$v) {
+      case "Null": case "None": return "null";
+      case "Bool": case "Num": case "Str": case "Arr": case "Obj": case "Some": return __jsonStringify(a[0]);
+    }
+    const tag = JSON.stringify(v.$v);
+    return a.length === 0 ? tag : "{" + tag + ":" + (a.length === 1 ? __jsonStringify(a[0]) : __jsonStringify(a)) + "}";
+  }
+  return "{" + Object.keys(v).filter((k) => k !== "$t").map((k) => JSON.stringify(k) + ":" + __jsonStringify(v[k])).join(",") + "}";
+}
 function __respParts(r) {
   if (r && typeof r === "object" && r.$t === "Response") return { status: r.status, body: String(r.body ?? ""), contentType: r.contentType, headers: r.headers || {} };
   if (r && typeof r === "object" && "$v" in r) return { status: 200, body: __jsonStringify(r), contentType: "application/json", headers: {} };
@@ -3624,6 +3657,11 @@ class Transpiler {
       case "regex_test": return `(new RegExp(${args[0] ?? '""'})).test(${args[1] ?? '""'})`;
       case "regex_find": return `(((${args[1] ?? '""'}).match(new RegExp(${args[0] ?? '""'})) || [""])[0])`;
       case "regex_replace": return `(String(${args[1] ?? '""'}).replace(new RegExp(${args[0] ?? '""'}, "g"), String(${args[2] ?? '""'})))`;
+      case "py_call": case "py_run": case "npm_call": {
+        const { lang, fields } = FOREIGN[name];
+        const c = foreignCommands(lang);
+        return `__foreign(${JSON.stringify(name)}, ${JSON.stringify(c.cmds)}, ${JSON.stringify(c.args)}, ${JSON.stringify(c.env)}, { ${fields.map((f, i) => `${f}: ${args[i] ?? "null"}`).join(", ")} })`;
+      }
       case "run_command": return `__runCommand(${args[0] ?? '""'})`;
       case "http_get": return `__httpGet(${args[0] ?? '""'})`;
       case "http_post": return `__httpPost(${args[0] ?? '""'}, ${args[1] ?? '""'}, ${args[2] ?? '"text/plain"'})`;

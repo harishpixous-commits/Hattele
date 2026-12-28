@@ -35,7 +35,7 @@ export const NATIVES = [
   "path_exists", "is_dir", "list_dir", "mkdir", "remove_file",
   "path_join", "path_name", "path_ext", "set_env", "now_iso",
   "sha256_hex", "base64_encode", "base64_decode",
-  "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command",
+  "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "py_call", "py_run", "npm_call",
   "http_get", "http_post", "sleep_async", "http_get_async", "http_post_async", "serve_ws",
   "secure_compare", "crypto_random_hex", "keygen_hex", "hmac_sha256_hex", "pbkdf2_hex",
   "password_hash", "password_verify", "aes_gcm_encrypt", "aes_gcm_decrypt",

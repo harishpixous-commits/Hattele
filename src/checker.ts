@@ -626,7 +626,7 @@ export class Checker {
           const f = this.findVariant(e.name)!;
           ty = f.enumName === "Option" ? "Option<unknown>" : f.enumName === "Result" ? "Result<unknown, unknown>" : f.enumName;
         } else if (this.fns.has(e.name) || this.methodsHas(e.name)) ty = "closure";
-        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "sleep_async", "http_get_async", "http_post_async", "serve_ws", "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close"].includes(e.name)) ty = "closure";
+        else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "py_call", "py_run", "npm_call", "sleep_async", "http_get_async", "http_post_async", "serve_ws", "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close"].includes(e.name)) ty = "closure";
         else {
           this.error(`cannot find value \`${e.name}\` in this scope`, e.sp, "unknown-name");
           ty = "unknown";
@@ -1194,6 +1194,7 @@ export class Checker {
       gzip_b64: "str", gunzip_b64: "Result<str, str>",
       regex_test: "bool", regex_find: "str", regex_replace: "str",
       run_command: "Result<str, str>",
+      py_call: "Result<Json, str>", py_run: "Result<Json, str>", npm_call: "Result<Json, str>",
       http_get: "Result<str, str>", http_post: "Result<str, str>",
       sleep_async: "Future<i64>", http_get_async: "Future<Result<str, str>>", http_post_async: "Future<Result<str, str>>",
       serve_ws: "()",
@@ -1409,6 +1410,8 @@ export class Checker {
       return "str";
     }
     if (builtinRet[name] !== undefined) {
+      const n = BUILTIN_ARITY[name];
+      if (n !== undefined && e.args.length !== n) this.error(`function \`${name}\` takes ${n} argument${n === 1 ? "" : "s"} but ${e.args.length} supplied`, e.sp, "arity");
       e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
       return builtinRet[name];
     }
@@ -2355,11 +2358,16 @@ function cmpInterval(op: string, a: Interval, b: Interval, le: any, re: any, exc
     default: return null;
   }
 }
+const BUILTIN_ARITY: Record<string, number> = {
+  py_call: 3, py_run: 2, npm_call: 3, run_command: 1, len: 1, read_file: 1, write_file: 2,
+  json_parse: 1, json_stringify: 1, path_exists: 1, is_dir: 1, list_dir: 1, mkdir: 1, remove_file: 1,
+  sha256_hex: 1, base64_encode: 1, base64_decode: 1, sleep_ms: 1, env: 1, env_or: 2,
+};
 const SANITIZER_BUILTINS = new Set(["sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "base64_encode", "json_stringify", "int", "float", "len", "secure_compare", "crypto_random_hex", "keygen_hex", "now_iso", "time_ms", "random_i64", "pq_sign", "pq_public", "pq_keygen"]);
 const SECRET_SANITIZERS = new Set(["sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "secure_compare", "pq_sign"]);
-const TAINT_SOURCE_BUILTINS = new Set(["input", "read_line", "env", "env_or", "http_get", "http_post", "http_get_async", "http_post_async", "read_file", "run_command", "list_dir"]);
+const TAINT_SOURCE_BUILTINS = new Set(["input", "read_line", "env", "env_or", "http_get", "http_post", "http_get_async", "http_post_async", "read_file", "run_command", "py_call", "py_run", "npm_call", "list_dir"]);
 const TAINT_SINKS: Record<string, number[]> = {
-  run_command: [0],
+  run_command: [0], py_run: [0], py_call: [0, 1], npm_call: [0, 1],
   db_exec: [1], db_run: [1], db_query: [1], db_query_p: [1],
   write_file: [0], read_file: [0], remove_file: [0], mkdir: [0],
   http_get: [0], http_get_async: [0], http_post: [0], http_post_async: [0],
@@ -2392,7 +2400,7 @@ export const EFFECT_BUILTINS: Record<string, string> = {
   pg_connect: "net", pg_query: "net", pg_exec: "net", my_connect: "net", my_query: "net", my_exec: "net",
   pg_query_p: "net", pg_exec_p: "net", my_query_p: "net", my_exec_p: "net",
   serve: "net", serve_ws: "net", ws_connect: "net", ws_send: "net", ws_recv_async: "net",
-  run_command: "exec",
+  run_command: "exec", py_call: "exec", py_run: "exec", npm_call: "exec",
 };
 export function parseEffectsAttr(attrs: string[]): string[] | null {
   for (const a of attrs) {

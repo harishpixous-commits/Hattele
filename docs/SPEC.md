@@ -118,6 +118,21 @@ variant that is known to stay non-negative; without a lower bound the result is 
   `read_file(path) -> Result<str, str>`, `write_file(path, content) -> Result<(), str>`.
 - JSON: built-in enum `Json { Null, Bool(bool), Num(f64), Str(str), Arr(Vec<Json>), Obj(Map<str, Json>) }`
   with `json_parse(s) -> Result<Json, str>` and `json_stringify(v) -> str`. Match on variants as usual.
+  `json_stringify` takes any value: a struct or `Map` becomes an object, a `Vec`, tuple or
+  `HashSet` an array, `Some(x)` is `x`, `None` is `null`, and any other enum value is
+  `"Name"`, `{"Name": x}` or `{"Name": [x, y]}`.
+- Python and npm libraries (VM, JS and native backends; not in browsers or WASM):
+  `py_call(module, function, args)` calls a Python function (`function` may be dotted),
+  `py_run(code, input)` runs Python code that reads `input` and sets `result`, and
+  `npm_call(module, function, args)` calls an export of a Node module or npm package found from
+  the working directory, awaiting a promise. `args` is a `Vec`. All return `Result<Json, str>`;
+  a Python exception or JS error is the `Err`. Values cross as JSON, and what the library
+  prints goes to stderr. Each call starts a new interpreter (tens of milliseconds or more plus
+  the library's import time) and keeps no state, so send work in batches. Python comes from
+  `python3`/`python`, JavaScript from `node`/`bun`; `HATTELE_PYTHON` and `HATTELE_NODE` name
+  another one (a virtualenv's, for example). These calls have effect `exec`, are blocked by
+  `--deny-exec` and `--sandbox`, and reject tainted module, function and code arguments
+  (data in `args` and `input` is allowed). The called library itself is not sandboxed.
 - Backend servers (native backend only): `serve(port, handler)` starts an HTTP server
   (Bun runtime). `handler` receives a `Request` value with fields `method`, `path`,
   `query`, `body`, `headers`, and returns a response: a `str` (200 text/plain), a

@@ -8,7 +8,8 @@ import { join as pathJoin } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync } from "node:child_process";
+import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { HtRuntime } from "./ht-runtime.ts";
 
 export class VmTrap extends Error {
@@ -58,6 +59,27 @@ export function toJsonValue(v: any): any {
     return makeVariant("Obj", [m]);
   }
   return makeVariant("Null", []);
+}
+// JSON text of any value. `Json` variants stand for themselves; `Some(x)` is x and
+// `None` is null; a struct or Map is an object, a HashSet or tuple an array; any
+// other enum value is "Name", {"Name": x} or {"Name": [x, y]}.
+export function jsonText(v: any): string {
+  if (v === null || v === undefined || typeof v === "function") return "null";
+  if (typeof v === "bigint") return String(v);
+  if (typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return "[" + v.map((x: any) => jsonText(x)).join(",") + "]";
+  if (v instanceof Set) return "[" + [...v].map((x: any) => jsonText(x)).join(",") + "]";
+  if (v instanceof Map) return "{" + [...v].map((e) => JSON.stringify(String(e[0])) + ":" + jsonText(e[1])).join(",") + "}";
+  if ("$v" in v) {
+    const a = v.a ?? [];
+    switch (v.$v) {
+      case "Null": case "None": return "null";
+      case "Bool": case "Num": case "Str": case "Arr": case "Obj": case "Some": return jsonText(a[0]);
+    }
+    const tag = JSON.stringify(v.$v);
+    return a.length === 0 ? tag : "{" + tag + ":" + (a.length === 1 ? jsonText(a[0]) : jsonText(a)) + "}";
+  }
+  return "{" + Object.keys(v).filter((k) => k !== "$t").map((k) => JSON.stringify(k) + ":" + jsonText(v[k])).join(",") + "}";
 }
 export function fromJsonValue(v: any): any {
   if (v && typeof v === "object" && "$v" in v) {
@@ -821,7 +843,7 @@ export function pgParamText(v: any): string | null {
     if (v.$v === "Str") return String(v.a?.[0] ?? "");
     if (v.$v === "Num") { const n = Number(v.a?.[0]); return Number.isInteger(n) ? String(Math.trunc(n)) : String(n); }
     if (v.$v === "Bool") return v.a?.[0] ? "true" : "false";
-    return JSON.stringify(fromJsonValue(v));
+    return jsonText(v);
   }
   if (v === null || v === undefined) return null;
   if (typeof v === "number") return Number.isInteger(v) ? String(Math.trunc(v)) : String(v);
@@ -927,7 +949,7 @@ export function myParamLiteral(v: any): string {
     if (v.$v === "Bool") return v.a?.[0] ? "1" : "0";
     if (v.$v === "Num") { const n = Number(v.a?.[0]); return Number.isInteger(n) ? String(Math.trunc(n)) : String(n); }
     if (v.$v === "Str") return "'" + myEscapeString(String(v.a?.[0] ?? "")) + "'";
-    return "'" + myEscapeString(JSON.stringify(fromJsonValue(v))) + "'";
+    return "'" + myEscapeString(jsonText(v)) + "'";
   }
   if (v === null || v === undefined) return "NULL";
   if (typeof v === "boolean") return v ? "1" : "0";
@@ -2251,7 +2273,7 @@ export class VM {
     if (this.opts.denyFsWrite && ["write_file", "mkdir", "remove_file", "write_bytes", "append_file"].includes(name)) {
       return this.trap("capability denied: filesystem writes blocked by --deny-fs-write", fn, ip);
     }
-    if (this.opts.denyExec && name === "run_command") {
+    if (this.opts.denyExec && (name === "run_command" || name in FOREIGN)) {
       return this.trap("capability denied: process execution blocked by --deny-exec", fn, ip);
     }
     if (this.opts.denyNet && ["http_get", "http_post", "tcp_connect", "tcp_listen", "tcp_accept", "tcp_send", "tcp_recv", "udp_bind", "udp_send", "udp_recv", "udp_recv_from", "pg_connect", "pg_query", "pg_exec", "pg_query_p", "pg_exec_p", "my_connect", "my_query", "my_exec", "my_query_p", "my_exec_p"].includes(name)) {
@@ -2748,8 +2770,7 @@ export class VM {
         catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
       }
       case "json_stringify": {
-        const v = fromJsonValue(args[0]);
-        return JSON.stringify(v) ?? "null";
+        return jsonText(args[0]);
       }
       case "serve": {
         return this.trap("serve() requires the native backend — run with --native or build with --exe", fn, ip);
@@ -2817,6 +2838,18 @@ export class VM {
         return m ? m[0] : "";
       }
       case "regex_replace": return String(args[1] ?? "").replace(new RegExp(String(args[0] ?? ""), "g"), String(args[2] ?? ""));
+      case "py_call": case "py_run": case "npm_call": {
+        const { lang, fields } = FOREIGN[name];
+        const { cmds, args: argv, env } = foreignCommands(lang);
+        const input = jsonText(Object.fromEntries(fields.map((f, i) => [f, args[i] ?? null])));
+        for (const cmd of process.env[env] ? [process.env[env]!] : lang === "py" && process.platform === "win32" ? [...cmds].reverse() : cmds) {
+          const r = spawnSync(cmd, argv, { input, encoding: "utf8", stdio: ["pipe", "pipe", "inherit"], maxBuffer: 1 << 30, windowsHide: true });
+          const out = r.error ? "" : String(r.stdout ?? "");
+          if (out[0] === "O") return makeVariant("Ok", [toJsonValue(JSON.parse(out.slice(1)))]);
+          if (out[0] === "E") return makeVariant("Err", [out.slice(1)]);
+        }
+        return makeVariant("Err", [`${name}: could not run ${process.env[env] ?? cmds.join(" or ")}`]);
+      }
       case "run_command": {
         try {
           const out = execSync(String(args[0] ?? ""), { encoding: "utf8" });
@@ -2892,7 +2925,7 @@ export class VM {
         return { $t: "Response", status: 200, body: String(args[0] ?? ""), contentType: "text/html; charset=utf-8", headers: {} };
       }
       case "json_response": {
-        return { $t: "Response", status: 200, body: JSON.stringify(fromJsonValue(args[0])) ?? "null", contentType: "application/json", headers: {} };
+        return { $t: "Response", status: 200, body: jsonText(args[0]), contentType: "application/json", headers: {} };
       }
       case "with_header": {
         const base = toResponseObj(args[0]);

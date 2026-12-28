@@ -97,6 +97,8 @@ Agent programmatic access (prefer these over scraping stderr):
   `len/str/int/float/abs/min/max/sqrt/pow`, `input()`, `args()`,
   `env/env_or/time_ms/sleep_ms/random_i64`, `exit`,
   `read_file/write_file`, `json_parse/json_stringify` (built-in `Json` enum),
+  `py_call(module, function, args)/py_run(code, input)/npm_call(module, function, args)`
+  -> `Result<Json, str>` (Python and npm libraries; one interpreter start per call),
   `serve(port, handler)` HTTP server + `respond/html_response/json_response/
   file_response/with_header/with_cors/static_response` (native backend for
   serve/DB; helpers also VM; SPA hosting per docs/FRONTEND.md), frontend UI

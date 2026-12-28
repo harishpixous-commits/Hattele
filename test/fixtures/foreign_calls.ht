@@ -1,0 +1,20 @@
+struct P { x: i64, name: str }
+fn main() {
+    let mut a = vec![0; 3]; let mut i = 0; while i < 3 { a[i] = i * 2; i += 1; }
+    println!("{:?} {:?} {}", py_call("builtins", "sum", vec![a]), py_run("result = input", a), a[1]);
+    println!("{:?}", py_run("result = input['x'] + len(input['name'])", P { x: 5, name: "abc" }));
+    println!("{:?}", py_run("result = float('nan')", 0).is_err());
+    println!("{:?} {:?}", py_run("result = {1, 1}", 0), py_run("raise SystemExit(3)", 0));
+    println!("{}", py_run("result = sum(input)", (0..100000).collect()).is_ok());
+    println!("{:?}", py_call("math", "sqrt", vec![16]));
+    println!("{:?}", py_call("statistics", "mean", vec![vec![1, 2, 6]]));
+    println!("{:?}", py_run("import math\nprint('noise')\nresult = {'n': len(input), 'up': [s.upper() for s in input], 'pi': round(math.pi, 3)}", vec!["அ", "b\"c"]));
+    println!("{:?}", py_call("math", "nope", vec![1]));
+    println!("{:?}", py_call("no_such_module", "f", vec![1]));
+    println!("{:?}", py_run("result = 1/0", 0));
+    println!("{:?} {:?}", npm_call("tinylib", "add", vec![2, 3]), npm_call("tinylib", "later", vec!["x"]));
+    println!("{:?} {:?}", npm_call("tinylib", "deep.up", vec!["abc"]), npm_call("tinylib", "boom", vec![0]));
+    println!("{:?}", npm_call("node:path", "basename", vec!["/a/b.txt"]));
+    println!("{}", npm_call("missing-pkg", "x", vec![0]).is_err());
+    match py_call("math", "factorial", vec![10]) { Ok(Json::Num(n)) => println!("{}", n + 1), Ok(_) => println!("?"), Err(e) => println!("{}", e) }
+}
