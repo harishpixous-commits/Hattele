@@ -55,8 +55,11 @@ fn __ht_call(id: usize, args: Vec<V>, caps: Vec<V>) -> V {
 
 fn __trap(msg: &str, line: i64) -> ! {
     let _ = writeln!(std::io::stderr(), "error: {} (line {})", msg, line);
+    // Inside a request only that request fails (needs an unwinding build).
+    if cfg!(panic = "unwind") && __IN_REQUEST.with(|f| f.get()) { std::panic::resume_unwind(Box::new(msg.to_string())); }
     std::process::exit(1);
 }
+thread_local! { static __IN_REQUEST: Cell<bool> = Cell::new(false); }
 fn __null() -> V { V::Null }
 fn __intv(x: i64) -> V { V::Int(x) }
 fn __floatv(x: f64) -> V { V::Float(x) }
@@ -2739,60 +2742,63 @@ fn __disp_debug(v: &V) -> String {
         _ => __disp(v),
     }
 }
-fn __fmt(fmt: &str, args: Vec<V>) -> String {
-    let chars: Vec<char> = fmt.chars().collect();
-    let mut out = String::new();
-    let mut ai = 0usize;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '{' {
-            if i + 1 < chars.len() && chars[i + 1] == '{' { out.push('{'); i += 2; continue; }
-            let mut close: Option<usize> = None;
-            let mut j = i + 1;
-            while j < chars.len() { if chars[j] == '}' { close = Some(j); break; } j += 1; }
-            let close = match close { Some(c) => c, None => { out.push(ch); i += 1; continue; } };
-            let spec: String = chars[i + 1..close].iter().collect();
-            let val = if ai < args.len() { &args[ai] } else { &V::Null };
-            ai += 1;
-            let mut text = if spec.contains('?') { __disp_debug(val) } else { __disp(val) };
-            let inner_full: String = match spec.find(':') { Some(p) => spec[p + 1..].to_string(), None => String::new() };
-            let mut inner: &str = &inner_full;
-            let mut prec: Option<usize> = None;
-            let mut align = ' ';
-            let mut width: usize = 0;
-            if inner.starts_with('.') {
-                let rest = &inner[1..];
-                let num_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-                if num_end > 0 { prec = rest[..num_end].parse::<usize>().ok(); inner = &rest[num_end..]; }
-            }
-            if !inner.is_empty() {
-                let c0 = inner.chars().next().unwrap();
-                if c0 == '<' || c0 == '>' || c0 == '^' { align = c0; inner = &inner[1..]; }
-            }
-            if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) { width = inner.parse::<usize>().unwrap_or(0); }
-            if let Some(p) = prec {
-                if let V::Float(f) = val { text = format!("{:.*}", p, f); }
-                else if let V::Int(n) = val { text = format!("{:.*}", p, *n as f64); }
-                else if matches!(val, V::Str(_)) { text = text.chars().take(p).collect(); }
-            }
-            let tlen = text.chars().count();
-            if width > tlen {
-                let pad = width - tlen;
-                if align == '<' { text.push_str(&" ".repeat(pad)); }
-                else if align == '^' {
-                    let l = pad / 2;
-                    text = format!("{}{}{}", " ".repeat(l), text, " ".repeat(pad - l));
-                } else { text = format!("{}{}", " ".repeat(pad), text); }
-            }
-            out.push_str(&text);
-            i = close + 1;
-            continue;
-        }
-        out.push(ch);
-        i += 1;
+fn __disp_into(out: &mut String, v: &V) {
+    use std::fmt::Write as _;
+    match v {
+        V::Str(s) => out.push_str(s),
+        V::Int(i) => { let _ = write!(out, "{}", i); }
+        V::Float(f) => { let _ = write!(out, "{}", f); }
+        V::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        _ => out.push_str(&__disp(v)),
     }
+}
+fn __fmt(fmt: &str, args: &[V]) -> String {
+    let mut out = String::with_capacity(fmt.len() + 16 * args.len());
+    let mut ai = 0usize;
+    let mut rest = fmt;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open + 1..];
+        if let Some(r) = rest.strip_prefix('{') { out.push('{'); rest = r; continue; }
+        let close = match rest.find('}') { Some(c) => c, None => { out.push('{'); continue; } };
+        let spec = &rest[..close];
+        rest = &rest[close + 1..];
+        let val = args.get(ai).unwrap_or(&V::Null);
+        ai += 1;
+        if spec.is_empty() { __disp_into(&mut out, val); } else { out.push_str(&__fmt_spec(spec, val)); }
+    }
+    out.push_str(rest);
     out
+}
+fn __fmt_spec(spec: &str, val: &V) -> String {
+    let mut text = if spec.contains('?') { __disp_debug(val) } else { __disp(val) };
+    let mut inner: &str = match spec.find(':') { Some(p) => &spec[p + 1..], None => "" };
+    let mut prec: Option<usize> = None;
+    let mut align = ' ';
+    let mut width: usize = 0;
+    if let Some(rest) = inner.strip_prefix('.') {
+        let num_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if num_end > 0 { prec = rest[..num_end].parse::<usize>().ok(); inner = &rest[num_end..]; }
+    }
+    if let Some(c0) = inner.chars().next() {
+        if c0 == '<' || c0 == '>' || c0 == '^' { align = c0; inner = &inner[1..]; }
+    }
+    if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) { width = inner.parse::<usize>().unwrap_or(0); }
+    if let Some(p) = prec {
+        if let V::Float(f) = val { text = format!("{:.*}", p, f); }
+        else if let V::Int(n) = val { text = format!("{:.*}", p, *n as f64); }
+        else if matches!(val, V::Str(_)) { text = text.chars().take(p).collect(); }
+    }
+    let tlen = text.chars().count();
+    if width > tlen {
+        let pad = width - tlen;
+        if align == '<' { text.push_str(&" ".repeat(pad)); }
+        else if align == '^' {
+            let l = pad / 2;
+            text = format!("{}{}{}", " ".repeat(l), text, " ".repeat(pad - l));
+        } else { text = format!("{}{}", " ".repeat(pad), text); }
+    }
+    text
 }
 fn __out_write(s: &str) {
     let mut so = std::io::stdout().lock();
@@ -2804,11 +2810,11 @@ fn __err_write(s: &str) {
     let _ = se.write_all(s.as_bytes());
     let _ = se.flush();
 }
-fn __print(fmt: &str, args: Vec<V>) -> V { __out_write(&format!("{}\n", __fmt(fmt, args))); V::Null }
-fn __print_raw(fmt: &str, args: Vec<V>) -> V { __out_write(&__fmt(fmt, args)); V::Null }
-fn __eprint(fmt: &str, args: Vec<V>) -> V { __err_write(&format!("{}\n", __fmt(fmt, args))); V::Null }
-fn __eprint_raw(fmt: &str, args: Vec<V>) -> V { __err_write(&__fmt(fmt, args)); V::Null }
-fn __format_str(fmt: &str, args: Vec<V>) -> V { V::Str(__fmt(fmt, args)) }
+fn __print(fmt: &str, args: &[V]) -> V { __out_write(&format!("{}\n", __fmt(fmt, args))); V::Null }
+fn __print_raw(fmt: &str, args: &[V]) -> V { __out_write(&__fmt(fmt, args)); V::Null }
+fn __eprint(fmt: &str, args: &[V]) -> V { __err_write(&format!("{}\n", __fmt(fmt, args))); V::Null }
+fn __eprint_raw(fmt: &str, args: &[V]) -> V { __err_write(&__fmt(fmt, args)); V::Null }
+fn __format_str(fmt: &str, args: &[V]) -> V { V::Str(__fmt(fmt, args)) }
 #[inline]
 #[inline]
 fn __truthy(v: &V) -> bool {
@@ -3709,64 +3715,182 @@ fn __run_command(cmd: &str) -> V {
         Err(e) => __result_err(&e.to_string()),
     }
 }
+// HTTP/1.1 server. Values are not Send, so handlers run one at a time on the
+// calling thread; each connection has a small I/O thread, so a slow or idle
+// client never holds up the others.
+struct HttpReq { pub method: String, pub path: String, pub query: String, pub headers: Vec<(String, String)>, pub body: Vec<u8>, pub reply: std::sync::mpsc::Sender<Vec<u8>>, pub keep: bool }
+const __HTTP_MAX_CONNS: usize = 1024;
+const __HTTP_MAX_HEAD: usize = 64 * 1024;
+fn __http_max_body() -> usize { std::env::var("HATTELE_MAX_BODY").ok().and_then(|v| v.parse().ok()).unwrap_or(128 * 1024 * 1024) }
+fn __http_line(r: &mut BufReader<TcpStream>, left: &mut usize) -> Option<String> {
+    let mut line: Vec<u8> = Vec::new();
+    let got = r.by_ref().take(*left as u64).read_until(b'\n', &mut line).ok()?;
+    if line.last() != Some(&b'\n') { if got == *left { *left = 0; } return None; }
+    *left -= got;
+    while matches!(line.last(), Some(b'\n') | Some(b'\r')) { line.pop(); }
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+fn __http_body(r: &mut BufReader<TcpStream>, len: usize, body: &mut Vec<u8>) -> bool {
+    // Grows with the data received, never with what the client merely claims.
+    matches!(r.by_ref().take(len as u64).read_to_end(body), Ok(n) if n == len)
+}
+fn __http_conn(stream: TcpStream, jobs: std::sync::mpsc::Sender<HttpReq>, busy: bool) -> Option<()> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let mut out = stream.try_clone().ok()?;
+    let mut r = BufReader::new(stream);
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let max_body = __http_max_body();
+    loop {
+        let mut left = __HTTP_MAX_HEAD;
+        let mut first = __http_line(&mut r, &mut left)?;
+        if first.is_empty() { first = __http_line(&mut r, &mut left)?; }
+        let started = std::time::Instant::now();
+        let mut refuse = |code: &str| -> Option<()> {
+            let _ = out.write_all(format!("HTTP/1.1 {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", code).as_bytes());
+            None
+        };
+        let mut headers: Vec<(String, String)> = Vec::new();
+        loop {
+            let line = match __http_line(&mut r, &mut left) { Some(l) => l, None => return if left == 0 { refuse("431 Request Header Fields Too Large") } else { None } };
+            if line.is_empty() { break; }
+            if started.elapsed().as_secs() > 30 { return refuse("408 Request Timeout"); }
+            let colon = match line.find(':') { Some(c) => c, None => return refuse("400 Bad Request") };
+            if line[..colon].is_empty() || line[..colon].contains(|c: char| c.is_whitespace()) { return refuse("400 Bad Request"); }
+            let (k, v) = (line[..colon].to_ascii_lowercase(), line[colon + 1..].trim().to_string());
+            match headers.iter_mut().find(|(n, _)| *n == k) {
+                Some((n, old)) => { if n == "content-length" || n == "host" { return refuse("400 Bad Request"); } old.push_str(", "); old.push_str(&v); }
+                None => headers.push((k, v)),
+            }
+        }
+        let mut parts = first.split_whitespace();
+        let (method, target, version) = match (parts.next(), parts.next(), parts.next()) { (Some(m), Some(t), Some(v)) if v.starts_with("HTTP/1.") => (m.to_string(), t.to_string(), v), _ => return refuse("400 Bad Request") };
+        let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        let conn = get("connection").unwrap_or("").to_ascii_lowercase();
+        let keep = !busy && if version == "HTTP/1.0" { conn.contains("keep-alive") } else { !conn.contains("close") };
+        let length = match get("content-length") {
+            Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => match v.parse::<usize>() { Ok(n) => n, Err(_) => return refuse("413 Payload Too Large") },
+            Some(_) => return refuse("400 Bad Request"),
+            None => 0,
+        };
+        let chunked = match get("transfer-encoding") {
+            None => false,
+            // Both framings at once is how requests get smuggled past a proxy.
+            Some(v) if v.eq_ignore_ascii_case("chunked") && get("content-length").is_none() => true,
+            Some(_) => return refuse("400 Bad Request"),
+        };
+        if length > max_body { return refuse("413 Payload Too Large"); }
+        if get("expect").map_or(false, |v| v.eq_ignore_ascii_case("100-continue")) { r.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?; }
+        let mut body: Vec<u8> = Vec::new();
+        if chunked {
+            loop {
+                let mut room = 1024usize;
+                let size = __http_line(&mut r, &mut room)?;
+                let hex = size.split(';').next().unwrap_or("").trim();
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return refuse("400 Bad Request"); }
+                let n = match usize::from_str_radix(hex, 16) { Ok(n) if n <= max_body - body.len() => n, _ => return refuse("413 Payload Too Large") };
+                if n == 0 {
+                    let mut trail = __HTTP_MAX_HEAD;
+                    while !__http_line(&mut r, &mut trail)?.is_empty() {}
+                    break;
+                }
+                if !__http_body(&mut r, n, &mut body) { return None; }
+                let mut end = 2usize;
+                if !__http_line(&mut r, &mut end)?.is_empty() { return refuse("400 Bad Request"); }
+            }
+        } else if length > 0 && !__http_body(&mut r, length, &mut body) { return None; }
+        let (path, query) = match target.find('?') { Some(q) => (target[..q].to_string(), target[q + 1..].to_string()), None => (target, String::new()) };
+        jobs.send(HttpReq { method, path, query, headers, body, reply: tx.clone(), keep }).ok()?;
+        let resp = rx.recv().ok()?;
+        out.write_all(&resp).ok()?;
+        if !keep { return None; }
+    }
+}
+// Closing with unread input resets the connection and can lose the reply, so
+// finish our side first and briefly discard what is still arriving.
+fn __http_close(mut s: TcpStream) {
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+    let mut buf = [0u8; 8192];
+    for _ in 0..64 { if !matches!(s.read(&mut buf), Ok(n) if n > 0) { break; } }
+}
+fn __http_reason(status: i64) -> &'static str {
+    match status {
+        200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other",
+        304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", 413 => "Payload Too Large", 415 => "Unsupported Media Type", 422 => "Unprocessable Entity", 429 => "Too Many Requests",
+        500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable", _ => "Status",
+    }
+}
+fn __http_run(handler: &V, q: HttpReq) -> Vec<u8> {
+    let headers = V::Map(Rc::new(RefCell::new(__map_from(q.headers.into_iter().map(|(k, v)| (V::Str(k), V::Str(v))).collect()))));
+    let head_only = q.method == "HEAD";
+    let req = __objv("Request", vec![
+        ("method".to_string(), V::Str(q.method)),
+        ("path".to_string(), V::Str(q.path)),
+        ("query".to_string(), V::Str(q.query)),
+        ("body".to_string(), V::Str(String::from_utf8_lossy(&q.body).into_owned())),
+        ("headers".to_string(), headers),
+    ]);
+    __IN_REQUEST.with(|f| f.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __response_parts(&__call_value(handler, vec![req]))));
+    __IN_REQUEST.with(|f| f.set(false));
+    let (status, body, ctype, extra) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.downcast_ref::<String>().cloned().unwrap_or_else(|| "unexpected failure".to_string());
+            (500, format!("internal error: {}", msg), "text/plain".to_string(), vec![])
+        }
+    };
+    let status = if (200..=599).contains(&status) { status } else { 500 };
+    let mut head = format!("HTTP/1.1 {} {}\r\n", status, __http_reason(status));
+    // A line break in a value would let data add headers of its own.
+    let mut put = |k: &str, v: &str| {
+        for (i, part) in [k, ": ", v, "\r\n"].iter().enumerate() {
+            if i == 1 || i == 3 { head.push_str(part); } else { head.extend(part.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0'))); }
+        }
+    };
+    if !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) { put("content-type", &ctype); }
+    for (k, v) in &extra {
+        if !["content-length", "connection", "transfer-encoding"].iter().any(|n| k.eq_ignore_ascii_case(n)) { put(k, v); }
+    }
+    let bodyless = status == 204 || status == 304;
+    if !bodyless { put("content-length", &body.len().to_string()); }
+    put("connection", if q.keep { "keep-alive" } else { "close" });
+    let mut out = head.into_bytes();
+    out.extend_from_slice(b"\r\n");
+    if !bodyless && !head_only { out.extend_from_slice(body.as_bytes()); }
+    out
+}
 fn __serve(port: i64, handler: V) -> V {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     if __denied("NET") { __trap("capability denied: network access blocked", 0); }
-    let listener = match std::net::TcpListener::bind(("0.0.0.0", port as u16)) {
+    let listener = match TcpListener::bind(("0.0.0.0", port as u16)) {
         Ok(l) => l,
         Err(e) => __trap(&format!("cannot bind port {}: {}", port, e), 0),
     };
-    __out_write(&format!("hattele listening on port {}\n", port));
-    for conn in listener.incoming() {
-        let mut stream = match conn { Ok(s) => s, Err(_) => continue };
-        let mut reader = match stream.try_clone() { Ok(s) => BufReader::new(s), Err(_) => continue };
-        let mut first = String::new();
-        if reader.read_line(&mut first).is_err() || first.is_empty() { continue; }
-        let mut parts = first.split_whitespace();
-        let method = parts.next().unwrap_or("").to_string();
-        let target = parts.next().unwrap_or("/").to_string();
-        let (path, query) = match target.find('?') {
-            Some(q) => (target[..q].to_string(), target[q + 1..].to_string()),
-            None => (target.clone(), String::new()),
-        };
-        let mut headers_map = __map_new();
-        let mut content_len: usize = 0;
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let t = line.trim_end();
-                    if t.is_empty() { break; }
-                    if let Some(colon) = t.find(':') {
-                        let k = t[..colon].trim().to_lowercase();
-                        let v = t[colon + 1..].trim().to_string();
-                        if k == "content-length" { content_len = v.parse::<usize>().unwrap_or(0); }
-                        __map_insert(&headers_map, V::Str(k), V::Str(v));
-                    }
-                }
-                Err(_) => break,
-            }
+    __out_write(&format!("hattele listening on port {}\n", listener.local_addr().map(|a| a.port() as i64).unwrap_or(port)));
+    let (tx, rx) = std::sync::mpsc::channel::<HttpReq>();
+    std::thread::spawn(move || {
+        static OPEN: AtomicUsize = AtomicUsize::new(0);
+        struct Slot;
+        impl Drop for Slot { fn drop(&mut self) { OPEN.fetch_sub(1, Ordering::SeqCst); } }
+        for conn in listener.incoming() {
+            let stream = match conn { Ok(s) => s, Err(_) => { std::thread::sleep(std::time::Duration::from_millis(5)); continue } };
+            while OPEN.load(Ordering::SeqCst) >= __HTTP_MAX_CONNS { std::thread::sleep(std::time::Duration::from_millis(1)); }
+            let busy = OPEN.fetch_add(1, Ordering::SeqCst) > __HTTP_MAX_CONNS * 3 / 4;
+            let slot = Slot;
+            let jobs = tx.clone();
+            let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                let _slot = slot;
+                let end = stream.try_clone();
+                __http_conn(stream, jobs, busy);
+                if let Ok(s) = end { __http_close(s); }
+            });
         }
-        let mut body_bytes = vec![0u8; content_len];
-        if content_len > 0 { let _ = reader.read_exact(&mut body_bytes); }
-        let body = String::from_utf8_lossy(&body_bytes).to_string();
-        let req = __objv("Request", vec![
-            ("method".to_string(), V::Str(method)),
-            ("path".to_string(), V::Str(path)),
-            ("query".to_string(), V::Str(query)),
-            ("body".to_string(), V::Str(body)),
-            ("headers".to_string(), headers_map),
-        ]);
-        let resp = __call_value(&handler, vec![req]);
-        let (status, resp_body, ctype, extra_headers) = __response_parts(&resp);
-        let reason = match status { 200 => "OK", 201 => "Created", 204 => "No Content", 400 => "Bad Request", 404 => "Not Found", 500 => "Internal Server Error", _ => "" };
-        let mut head = format!("HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n", status, reason, ctype, resp_body.as_bytes().len());
-        for (k, v) in extra_headers { head.push_str(&format!("{}: {}\r\n", k, v)); }
-        head.push_str("\r\n");
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(resp_body.as_bytes());
-        let _ = stream.flush();
-    }
+    });
+    for q in rx { let reply = q.reply.clone(); let _ = reply.send(__http_run(&handler, q)); }
     V::Null
 }
 fn __response_parts(resp: &V) -> (i64, String, String, Vec<(String, String)>) {
@@ -3777,10 +3901,8 @@ fn __response_parts(resp: &V) -> (i64, String, String, Vec<(String, String)>) {
             let body = match __get_field(resp, "body", 0) { V::Str(s) => s, other => __disp(&other) };
             let ctype = match __get_field(resp, "contentType", 0) { V::Str(s) => s, _ => "text/plain; charset=utf-8".to_string() };
             let mut hdrs: Vec<(String, String)> = vec![];
-            if let Ok(hv) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __get_field(resp, "headers", 0))) {
-                if let V::Map(m) = &hv {
-                    for (k, v) in m.borrow().iter() { hdrs.push((__disp(k), __disp(v))); }
-                }
+            if let Some((_, V::Map(m))) = o.borrow().fields.iter().find(|(k, _)| k == "headers") {
+                for (k, v) in m.borrow().iter() { hdrs.push((__disp(k), __disp(v))); }
             }
             return (status, body, ctype, hdrs);
         }
@@ -5171,6 +5293,8 @@ class RustTranspiler {
             const v = this.declareVar(pat.name, false, (st as any)._ty ?? "unknown", rep);
             return [`let mut ${v.rust}: ${REP_TYPE[rep]} = ${init};`];
           }
+          const init = this.genExpr(st.init);
+          return [`let mut ${this.declareVar(pat.name, false, (st as any)._ty ?? "unknown").rust}: V = ${init};`];
         }
         const t = this.temp();
         const lines = [`let ${t} = ${st.init ? this.genExpr(st.init) : "V::Null"};`];
@@ -6096,12 +6220,14 @@ class RustTranspiler {
   genMacro(e: any): string {
     const line = e.sp?.line ?? 0;
     const a = (e.args ?? []).map((x: any) => this.genExpr(x));
+    const f0 = e.args?.[0];
+    const fmtArg = f0?.k === "lit" && f0.litKind === "str" ? rustStr(String(f0.v)) : `&__as_str(&(${a[0]}))`;
     switch (e.name) {
-      case "println": return a.length ? `__print(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__print("", vec![])`;
-      case "print": return a.length ? `__print_raw(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__print_raw("", vec![])`;
-      case "eprintln": return a.length ? `__eprint(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__eprint("", vec![])`;
-      case "eprint": return a.length ? `__eprint_raw(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__eprint_raw("", vec![])`;
-      case "format": return a.length ? `__format_str(&__as_str(&(${a[0]})), vec![${a.slice(1).join(", ")}])` : `__format_str("", vec![])`;
+      case "println": return a.length ? `__print(${fmtArg}, &[${a.slice(1).join(", ")}])` : `__print("", &[])`;
+      case "print": return a.length ? `__print_raw(${fmtArg}, &[${a.slice(1).join(", ")}])` : `__print_raw("", &[])`;
+      case "eprintln": return a.length ? `__eprint(${fmtArg}, &[${a.slice(1).join(", ")}])` : `__eprint("", &[])`;
+      case "eprint": return a.length ? `__eprint_raw(${fmtArg}, &[${a.slice(1).join(", ")}])` : `__eprint_raw("", &[])`;
+      case "format": return a.length ? `__format_str(${fmtArg}, &[${a.slice(1).join(", ")}])` : `__format_str("", &[])`;
       case "assert": return `{ __assert(__truthy(&(${a[0] ?? "V::Bool(true)"})), &${a[1] ? `__as_str(&(${a[1]}))` : `__strv("assertion failed")`}, ${line}); V::Null }`;
       case "assert_eq": return `{ __assert_eq(&(${a[0] ?? "V::Null"}), &(${a[1] ?? "V::Null"}), &${a[2] ? `__as_str(&(${a[2]}))` : `__strv("assertion failed: left != right")`}, ${line}); V::Null }`;
       case "assert_ne": return `{ __assert_ne(&(${a[0] ?? "V::Null"}), &(${a[1] ?? "V::Null"}), &${a[2] ? `__as_str(&(${a[2]}))` : `__strv("assertion failed: left == right")`}, ${line}); V::Null }`;

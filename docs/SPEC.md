@@ -474,6 +474,10 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   mutated; contract violations are expected rejections, other traps are crashes).
 - Library mode: `build --target js --library` emits an ES module exporting Hattele
   functions by name (no `main` invocation) for use from React/Angular/Node frontends.
+- Native `serve`: HTTP/1.1 with keep-alive and chunked request bodies. Handlers run one at a
+  time; connections have their own I/O thread, so an idle client blocks nobody. A handler
+  that traps answers 500 and the server keeps running. Bodies over `HATTELE_MAX_BODY` bytes
+  (default 128 MiB) get 413; ambiguous framing gets 400. Line breaks in header values are dropped.
 - Async: `async fn` calls return `Future<T>`; postfix `.await` unwraps; `async { }`
   blocks; `sleep_async`, `http_get_async`, `http_post_async`, `join_all(futures)`.
   VM futures are eager; native futures are real Promises. `serve_ws(port, handler)`

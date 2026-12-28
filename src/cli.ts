@@ -734,6 +734,10 @@ function ensureRustPreludeRlib(found: RustcInfo, prelude: string, libSource: str
   } catch { return null; }
 }
 
+function needsUnwind(rsSource: string): boolean {
+  return rsSource.slice(rsSource.indexOf("// __HT_PRELUDE_END__")).includes("__serve(");
+}
+
 async function buildAotBinary(rsSource: string, out: string, hash: string, triple?: string | null): Promise<number> {
   const tmpDir = join(process.cwd(), ".hattele-build");
   mkdirSync(tmpDir, { recursive: true });
@@ -746,6 +750,8 @@ async function buildAotBinary(rsSource: string, out: string, hash: string, tripl
   }
   const { splitRustPrelude, rustPreludeLibrarySource, rustProgramSource } = await import("./rust-transpiler.ts");
   const split = process.env.HATTELE_NO_CACHE ? null : splitRustPrelude(rsSource);
+  // A server must survive a failing request, which takes unwinding; the rest gets smaller code.
+  const abort = !needsUnwind(rsSource);
   const common = [
     "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "codegen-units=1", "-C", "strip=symbols",
     `--remap-path-prefix=${tmpDir}=.`, ...(triple ? ["--target", triple] : []),
@@ -755,7 +761,7 @@ async function buildAotBinary(rsSource: string, out: string, hash: string, tripl
     const mainFile = join(tmpDir, `aot-${hash}-main.rs`);
     writeFileSync(mainFile, rustProgramSource(split.program));
     const libSource = rustPreludeLibrarySource(split.prelude);
-    for (const panicAbort of [true, false]) {
+    for (const panicAbort of abort ? [true, false] : [false]) {
       const rlib = ensureRustPreludeRlib(found, split.prelude, libSource, triple, panicAbort);
       if (!rlib) continue;
       const args = [
@@ -774,7 +780,7 @@ async function buildAotBinary(rsSource: string, out: string, hash: string, tripl
     "-C", "lto=fat", "-C", "codegen-units=1", "-C", "strip=symbols",
     `--remap-path-prefix=${tmpDir}=.`, ...(triple ? ["--target", triple] : []),
   ];
-  let r = spawnSync(found.cmd, [...baseArgs, "-C", "panic=abort", rsFile, "-o", out], { stdio: "inherit" });
+  let r = spawnSync(found.cmd, [...baseArgs, ...(abort ? ["-C", "panic=abort"] : []), rsFile, "-o", out], { stdio: "inherit" });
   if (r.status !== 0) {
     r = spawnSync(found.cmd, [...baseArgs, rsFile, "-o", out], { stdio: "inherit" });
   }
@@ -2207,7 +2213,7 @@ async function cmdPackage(flags: Flags, files: string[]): Promise<number> {
       "FROM rust:1-bookworm AS build",
       "WORKDIR /src",
       "COPY main.rs .",
-      "RUN rustc --edition 2021 -O -C opt-level=2 -C lto=fat -C codegen-units=1 -C panic=abort main.rs -o app",
+      `RUN rustc --edition 2021 -O -C opt-level=2 -C lto=fat -C codegen-units=1 ${needsUnwind(rs) ? "" : "-C panic=abort "}main.rs -o app`,
       "FROM debian:bookworm-slim",
       "WORKDIR /app",
       "COPY --from=build /src/app ./app",
