@@ -30,7 +30,7 @@ enum V {
     Str(String),
     Arr(Rc<RefCell<Vec<V>>>),
     Obj(Rc<RefCell<Obj>>),
-    Map(Rc<RefCell<Vec<(V, V)>>>),
+    Map(Rc<RefCell<HtMap>>),
     Closure(Rc<Closure>),
     Cell(Rc<RefCell<V>>),
 }
@@ -74,7 +74,64 @@ fn __variant_fields(name: &str, fields: Vec<(String, V)>) -> V {
 }
 fn __closure(id: usize, caps: Vec<V>) -> V { V::Closure(Rc::new(Closure { id, caps })) }
 fn __future(v: V) -> V { __objv("Future", vec![("value".to_string(), v)]) }
-fn __map_new() -> V { V::Map(Rc::new(RefCell::new(vec![]))) }
+// Insertion-ordered map: entries in a Vec plus a lazily built hash index.
+// Any direct mutation of the Vec (DerefMut) just drops the index.
+#[derive(Clone)]
+struct HtMap { pub items: Vec<(V, V)>, pub index: RefCell<HtIndex> }
+#[derive(Clone)]
+struct HtIndex { pub slots: HashMap<u64, usize>, pub valid: bool, pub plain: bool, pub scans: u32 }
+impl std::ops::Deref for HtMap { type Target = Vec<(V, V)>; fn deref(&self) -> &Vec<(V, V)> { &self.items } }
+impl std::ops::DerefMut for HtMap { fn deref_mut(&mut self) -> &mut Vec<(V, V)> { self.index.get_mut().valid = false; &mut self.items } }
+fn __map_from(items: Vec<(V, V)>) -> HtMap {
+    HtMap { items, index: RefCell::new(HtIndex { slots: HashMap::new(), valid: false, plain: false, scans: 0 }) }
+}
+// Equal keys (as __eq sees them) hash alike; None for keys that are only comparable.
+fn __key_hash(v: &V) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match v {
+        V::Int(i) => { if i.unsigned_abs() > (1u64 << 53) { return None; } 0u8.hash(&mut h); i.hash(&mut h); }
+        V::Float(f) if f.fract() == 0.0 && f.abs() <= 9007199254740992.0 => { 0u8.hash(&mut h); (*f as i64).hash(&mut h); }
+        V::Float(f) if f.is_finite() => { 1u8.hash(&mut h); f.to_bits().hash(&mut h); }
+        V::Str(s) => { 2u8.hash(&mut h); s.hash(&mut h); }
+        V::Bool(b) => { 3u8.hash(&mut h); b.hash(&mut h); }
+        _ => return None,
+    }
+    Some(h.finish())
+}
+impl HtMap {
+    fn scan(&self, key: &V) -> Option<usize> { self.items.iter().position(|(k, _)| __eq(k, key)) }
+    pub fn find(&self, key: &V) -> Option<usize> {
+        if self.items.len() <= 8 { return self.scan(key); }
+        let h = match __key_hash(key) { Some(h) => h, None => return self.scan(key) };
+        let mut ix = self.index.borrow_mut();
+        if !ix.valid {
+            // A few scans are cheaper than rebuilding after every removal.
+            ix.scans += 1;
+            if ix.scans < 8 { return self.scan(key); }
+            ix.scans = 0;
+            ix.slots.clear();
+            ix.valid = true;
+            ix.plain = true;
+            for (i, (k, _)) in self.items.iter().enumerate() {
+                match __key_hash(k) { Some(kh) => if ix.slots.insert(kh, i).is_some() { ix.plain = false; }, None => ix.plain = false }
+            }
+        }
+        if !ix.plain { return self.scan(key); }
+        match ix.slots.get(&h) { Some(&i) if __eq(&self.items[i].0, key) => Some(i), Some(_) => self.scan(key), None => None }
+    }
+    pub fn put(&mut self, key: V, val: V) -> Option<V> {
+        if let Some(i) = self.find(&key) { return Some(std::mem::replace(&mut self.items[i].1, val)); }
+        let at = self.items.len();
+        let ix = self.index.get_mut();
+        if ix.valid {
+            match __key_hash(&key) { Some(h) => if ix.slots.insert(h, at).is_some() { ix.plain = false; }, None => ix.plain = false }
+        }
+        self.items.push((key, val));
+        None
+    }
+}
+fn __map_new() -> V { V::Map(Rc::new(RefCell::new(__map_from(vec![])))) }
 fn __est_bytes(v: &V) -> i64 {
     match v {
         V::Str(s) => 16 + 2 * (s.chars().count() as i64),
@@ -92,7 +149,7 @@ fn __vec_with_capacity(n: i64, line: i64) -> V {
 fn __map_with_capacity(n: i64, line: i64) -> V {
     if n < 0 { __trap("map_with_capacity() expects a non-negative capacity", line); }
     if n > 100_000_000 { __trap("map_with_capacity() capacity is too large", line); }
-    V::Map(Rc::new(RefCell::new(Vec::with_capacity(n as usize))))
+    V::Map(Rc::new(RefCell::new(__map_from(Vec::with_capacity(n as usize)))))
 }
 fn __arena_new() -> V { __objv("Arena", vec![("bytes".to_string(), V::Int(0))]) }
 fn __pool_new() -> V { __objv("Pool", vec![]) }
@@ -2753,6 +2810,7 @@ fn __eprint(fmt: &str, args: Vec<V>) -> V { __err_write(&format!("{}\n", __fmt(f
 fn __eprint_raw(fmt: &str, args: Vec<V>) -> V { __err_write(&__fmt(fmt, args)); V::Null }
 fn __format_str(fmt: &str, args: Vec<V>) -> V { V::Str(__fmt(fmt, args)) }
 #[inline]
+#[inline]
 fn __truthy(v: &V) -> bool {
     match v {
         V::Bool(b) => *b,
@@ -2799,6 +2857,7 @@ fn __eq(a: &V, b: &V) -> bool {
 }
 #[inline]
 fn __is_num(v: &V) -> bool { matches!(v, V::Int(_) | V::Float(_)) }
+#[inline]
 #[inline]
 fn __as_f64(v: &V) -> f64 { match v { V::Int(i) => *i as f64, V::Float(f) => *f, _ => 0.0 } }
 #[inline]
@@ -2867,6 +2926,7 @@ fn __bitop(op: &str, a: &V, b: &V, line: i64) -> V {
     })
 }
 #[inline]
+#[inline]
 fn __len(v: &V, line: i64) -> i64 {
     match v {
         V::Arr(a) => a.borrow().len() as i64,
@@ -2880,8 +2940,8 @@ fn __idx(v: &V, idx: &V, line: i64) -> V {
     match v {
         V::Map(m) => {
             let entries = m.borrow();
-            match entries.iter().find(|(k, _)| __eq(k, idx)) {
-                Some((_, val)) => val.clone(),
+            match entries.find(idx) {
+                Some(i) => entries.items[i].1.clone(),
                 None => __trap(&format!("no entry found for key {}", __disp(idx)), line),
             }
         }
@@ -2909,11 +2969,7 @@ fn __idx(v: &V, idx: &V, line: i64) -> V {
 fn __set_idx(v: &V, idx: &V, val: V, line: i64) -> V {
     match v {
         V::Map(m) => {
-            let mut entries = m.borrow_mut();
-            match entries.iter_mut().find(|(k, _)| __eq(k, idx)) {
-                Some(slot) => slot.1 = val,
-                None => entries.push((idx.clone(), val)),
-            }
+            m.borrow_mut().put(idx.clone(), val);
             V::Null
         }
         V::Arr(a) => {
@@ -3033,6 +3089,13 @@ fn __repeat(v: &V, n: i64, line: i64) -> V {
     for _ in 0..n { out.push(__shallow_clone(v)); }
     __arrv(out)
 }
+// int("5") parses; only a cast turns a char into its code.
+fn __to_int(v: &V, line: i64) -> V {
+    let s = match v { V::Str(s) => s.trim_start(), _ => return __cast(v, "i64", line) };
+    let (neg, digits) = match s.as_bytes().first() { Some(b'-') => (true, &s[1..]), Some(b'+') => (false, &s[1..]), _ => (false, s) };
+    let end = digits.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(digits.len());
+    match digits[..end].parse::<i64>() { Ok(n) => V::Int(if neg { -n } else { n }), Err(_) => __trap("cannot parse int from a string value", line) }
+}
 fn __cast(v: &V, target: &str, line: i64) -> V {
     let t = target.trim().trim_start_matches("&mut ").trim_start_matches('&');
     let base = match t.find('<') { Some(p) => &t[..p], None => t };
@@ -3097,18 +3160,14 @@ fn __cap_cell_set(caps: &mut Vec<V>, i: usize, val: V) {
 }
 fn __map_get(m: &V, key: &V) -> Option<V> {
     match m {
-        V::Map(entries) => entries.borrow().iter().find(|(k, _)| __eq(k, key)).map(|(_, v)| v.clone()),
+        V::Map(entries) => { let e = entries.borrow(); e.find(key).map(|i| e.items[i].1.clone()) }
         _ => None,
     }
 }
 fn __map_insert(m: &V, key: V, val: V) -> Option<V> {
     match m {
         V::Map(entries) => {
-            let mut entries = entries.borrow_mut();
-            match entries.iter_mut().find(|(k, _)| __eq(k, &key)) {
-                Some(slot) => { let prev = slot.1.clone(); slot.1 = val; Some(prev) }
-                None => { entries.push((key, val)); None }
-            }
+            entries.borrow_mut().put(key, val)
         }
         _ => None,
     }
@@ -3781,7 +3840,7 @@ fn __map_method(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
             match recv {
                 V::Map(m) => {
                     let mut entries = m.borrow_mut();
-                    match entries.iter().position(|(k, _)| __eq(k, &key)) {
+                    match entries.find(&key) {
                         Some(pos) => { let (_, v) = entries.remove(pos); __opt_some(v) }
                         None => __opt_none(),
                     }
@@ -4032,6 +4091,35 @@ fn __mod_int(a: &V, b: &V, line: i64) -> V {
     let y = __as_i64(b, line);
     if y == 0 { __trap("remainder by zero", line); }
     V::Int(__as_i64(a, line).wrapping_rem(y))
+}
+// Unboxed fast paths: used when the checker knows the scalar types.
+#[inline]
+fn __divi(a: i64, b: i64, line: i64) -> i64 { if b == 0 { __trap("division by zero", line); } a.wrapping_div(b) }
+#[inline]
+fn __modi(a: i64, b: i64, line: i64) -> i64 { if b == 0 { __trap("remainder by zero", line); } a.wrapping_rem(b) }
+#[inline]
+fn __shli(a: i64, b: i64, line: i64) -> i64 { if b < 0 || b >= 64 { __trap("shift amount out of range [0, 64)", line); } a.wrapping_shl(b as u32) }
+#[inline]
+fn __shri(a: i64, b: i64, line: i64) -> i64 { if b < 0 || b >= 64 { __trap("shift amount out of range [0, 64)", line); } a.wrapping_shr(b as u32) }
+#[inline]
+fn __ixi(v: &V, i: i64, line: i64) -> i64 {
+    if let V::Arr(a) = v { if let Some(V::Int(x)) = a.borrow().get(i as usize) { return *x; } }
+    __as_i64(&__idx(v, &V::Int(i), line), line)
+}
+#[inline]
+fn __ixf(v: &V, i: i64, line: i64) -> f64 {
+    if let V::Arr(a) = v { if let Some(V::Float(x)) = a.borrow().get(i as usize) { return *x; } }
+    __as_f64(&__idx(v, &V::Int(i), line))
+}
+#[inline]
+fn __ixb(v: &V, i: i64, line: i64) -> bool {
+    if let V::Arr(a) = v { if let Some(V::Bool(x)) = a.borrow().get(i as usize) { return *x; } }
+    __truthy(&__idx(v, &V::Int(i), line))
+}
+#[inline]
+fn __setix(v: &V, i: i64, val: V, line: i64) {
+    if let V::Arr(a) = v { if let Some(slot) = a.borrow_mut().get_mut(i as usize) { *slot = val; return; } }
+    __set_idx(v, &V::Int(i), V::Null, line);
 }
 fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
     if let Some(v) = __ht_dispatch(recv, name, args.clone()) { return v; }
@@ -4559,17 +4647,32 @@ function computeCellVarsR(node: any): Set<string> {
   return cells;
 }
 
-interface RVar { rust: string; cell: boolean; ty: string }
-interface RCap { kind: string; idx: number; rust: string; cell: boolean }
+/** How a scalar is held in native code: i64, f64 or bool. Everything else is a boxed `V`. */
+type Rep = "i" | "f" | "b";
+const REP_TYPE: Record<Rep, string> = { i: "i64", f: "f64", b: "bool" };
+const boxed = (code: string, rep: Rep | null | undefined) =>
+  rep === "i" ? `V::Int(${code})` : rep === "f" ? `V::Float(${code})` : rep === "b" ? `V::Bool(${code})` : code;
+const unboxed = (ref: string, rep: Rep, line: number) =>
+  rep === "i" ? `__as_i64(${ref}, ${line})` : rep === "f" ? `__as_f64(${ref})` : `__truthy(${ref})`;
+const scalarRep = (ty: unknown): Rep | null => {
+  if (typeof ty !== "string" || ty.startsWith("&mut")) return null; // `&mut` scalars are lowered to cells
+  const f = family(ty.replace(/^&/, ""));
+  return f === "int" ? "i" : f === "float" ? "f" : f === "bool" ? "b" : null;
+};
+const isVecTy = (ty: unknown) => typeof ty === "string" && /^(&mut\s+|&)?(Vec<|\[)/.test(ty);
+
+interface RVar { rust: string; cell: boolean; ty: string; rep?: Rep | null }
+interface RCap { kind: string; idx: number; rust: string; cell: boolean; rep?: Rep | null }
 interface RFnCtx {
   node: any; rustName: string; topName: string | null;
   selfTail: boolean; fnLabel: string | null;
   frames: Map<string, RVar>[];
   captures: RCap[]; capMap: Map<string, number>;
   cellVars: Set<string>; paramVars: RVar[];
+  ret?: Rep | null;
 }
 interface RLoop { label: string; resValue: boolean; incVar?: string }
-type Resolved = { kind: "local"; rust: string; cell: boolean; ty: string } | { kind: "cap"; idx: number; cell: boolean };
+type Resolved = { kind: "local"; rust: string; cell: boolean; ty: string; rep?: Rep | null } | { kind: "cap"; idx: number; cell: boolean };
 
 export interface RustTranspileOptions { ssrServe?: { title: string; port: number } }
 
@@ -4671,9 +4774,9 @@ class RustTranspiler {
   label(): string { return `__loop${this.lbl++}`; }
   get ctx(): RFnCtx { return this.fnCtxs[this.fnCtxs.length - 1]; }
 
-  declareVar(name: string, cell: boolean, ty = "unknown"): RVar {
+  declareVar(name: string, cell: boolean, ty = "unknown", rep: Rep | null = null): RVar {
     const rust = `v_${sanitize(name)}_${this.uid++}`;
-    const desc: RVar = { rust, cell, ty };
+    const desc: RVar = { rust, cell, ty, rep };
     this.ctx.frames[this.ctx.frames.length - 1].set(name, desc);
     return desc;
   }
@@ -4682,7 +4785,7 @@ class RustTranspiler {
     const ctx = this.fnCtxs[ci];
     for (let i = ctx.frames.length - 1; i >= 0; i--) {
       const v = ctx.frames[i].get(name);
-      if (v) return { kind: "local", rust: v.rust, cell: v.cell, ty: v.ty };
+      if (v) return { kind: "local", rust: v.rust, cell: v.cell, ty: v.ty, rep: v.rep };
     }
     if (ci === 0) return null;
     const sub = this.resolveInCtx(ci - 1, name);
@@ -4690,7 +4793,7 @@ class RustTranspiler {
     let cap: RCap;
     let key: string;
     if (sub.kind === "local") {
-      cap = { kind: sub.cell ? "cell-local" : "local", idx: -1, rust: sub.rust, cell: sub.cell };
+      cap = { kind: sub.cell ? "cell-local" : "local", idx: -1, rust: sub.rust, cell: sub.cell, rep: sub.rep };
       key = `${cap.kind}:${sub.rust}`;
     } else {
       cap = { kind: sub.cell ? "cell-up" : "up", idx: sub.idx, rust: "", cell: sub.cell };
@@ -4712,7 +4815,7 @@ class RustTranspiler {
   loadName(name: string): string | null {
     const r = this.resolve(name);
     if (!r) return null;
-    if (r.kind === "local") return r.cell ? `(*${r.rust}.borrow()).clone()` : `${r.rust}.clone()`;
+    if (r.kind === "local") return r.cell ? `(*${r.rust}.borrow()).clone()` : r.rep ? boxed(r.rust, r.rep) : `${r.rust}.clone()`;
     return r.cell ? `__cap_cell_get(&caps, ${r.idx})` : `caps[${r.idx}].clone()`;
   }
 
@@ -4789,37 +4892,223 @@ class RustTranspiler {
     } as any;
     ctx.frames = [new Map<string, RVar>()];
     this.fnCtxs.push(ctx);
-    const paramLines: string[] = [];
+    const sig = this.nativeSig(node);
+    ctx.ret = sig.ret;
+    const paramLines: string[] = [], decls: string[] = [];
     (node.params ?? []).forEach((p: any, i: number) => {
       const nm = p.selfKind ? "self" : p.name === "_" ? `_${i}` : p.name;
       const cell = ctx.cellVars.has(nm);
       const rust = `v_${sanitize(nm)}_${this.uid++}`;
-      const desc: RVar = { rust, cell, ty: p.ty ? typeStr(p.ty) : "unknown" };
+      const rep = sig.params[i];
+      const desc: RVar = { rust, cell, ty: p.ty ? typeStr(p.ty) : "unknown", rep: cell ? null : rep };
       ctx.frames[0].set(nm, desc);
       ctx.paramVars.push(desc);
-      if (cell) paramLines.push(`let ${rust} = Rc::new(RefCell::new(args.get(${i}).cloned().unwrap_or(V::Null)));`);
-      else paramLines.push(`let mut ${rust} = args.get(${i}).cloned().unwrap_or(V::Null);`);
+      decls.push(`mut ${rust}: ${rep ? REP_TYPE[rep] : "V"}`);
+      if (cell) paramLines.push(`let ${rust} = Rc::new(RefCell::new(${boxed(rust, rep)}));`);
     });
-    const bodyLines = this.genBlock(node.body, selfTail ? "return" : "value");
-    this.fnCtxs = savedCtxs;
-    this.loops = savedLoops;
+    const bodyLines = this.genBlock(node.body, selfTail ? "return" : "value", sig.ret);
     const lines: string[] = [];
-    lines.push(`fn ${rustName}(args: Vec<V>, mut caps: Vec<V>) -> V {`);
+    lines.push(`fn n${rustName}(${decls.join(", ")}) -> ${sig.ret ? REP_TYPE[sig.ret] : "V"} {`);
     lines.push(...ind(paramLines, 1));
     if (selfTail) {
       lines.push(`    '${fnLabel}: loop {`);
       lines.push(...ind(bodyLines, 2));
       lines.push(`        break;`);
       lines.push(`    }`);
-      lines.push(`    V::Null`);
+      lines.push(`    ${this.noValue()}`);
     } else {
       lines.push(...ind(bodyLines, 1));
     }
     lines.push(`}`);
+    // Uniform entry point for closures and dynamic dispatch.
+    const args = sig.params.map((rep) => rep ? unboxed("&__a.next().unwrap_or(V::Null)", rep, node.sp?.line ?? 0) : "__a.next().unwrap_or(V::Null)");
+    lines.push(`fn ${rustName}(args: Vec<V>, _caps: Vec<V>) -> V { let mut __a = args.into_iter(); ${boxed(`n${rustName}(${args.join(", ")})`, sig.ret)} }`);
+    this.fnCtxs = savedCtxs;
+    this.loops = savedLoops;
     return lines.join("\n");
   }
 
-  genBlock(block: any, mode: "value" | "stmt" | "return"): string[] {
+  // ---- unboxed scalars ----
+  // The checker's types decide where an i64/f64/bool can live in a machine
+  // register; whatever it cannot tell stays a boxed `V` as before.
+
+  nativeSigs = new Map<any, { params: (Rep | null)[]; ret: Rep | null }>();
+  nativeSig(node: any): { params: (Rep | null)[]; ret: Rep | null } {
+    let sig = this.nativeSigs.get(node);
+    if (!sig) {
+      const rep = (ty: any) => (ty ? scalarRep(this.checker.resolveAlias(typeStr(ty))) : null);
+      const generic = new Set<string>((node.generics ?? []).map((g: any) => (typeof g === "string" ? g : g.name)));
+      const of = (ty: any) => (ty && generic.has(typeStr(ty)) ? null : rep(ty));
+      const usesTry = (x: any): boolean => !!x && typeof x === "object" && (x.k === "try" || Object.keys(x).some((k) => k !== "sp" && k[0] !== "_" && usesTry(x[k])));
+      sig = {
+        params: (node.params ?? []).map((p: any) => (p.selfKind ? null : of(p.ty))),
+        ret: usesTry(node.body) ? null : of(node.ret), // `?` returns the boxed error early
+      };
+      this.nativeSigs.set(node, sig);
+    }
+    return sig;
+  }
+  /** Stands where a function or block has no value to give. */
+  noValue(ret = this.ctx?.ret): string { return ret ? `__trap("missing return value", 0)` : `V::Null`; }
+
+  builtinNames = new Map<string, boolean>();
+  isBuiltin(name: string): boolean {
+    let hit = this.builtinNames.get(name);
+    if (hit === undefined) this.builtinNames.set(name, (hit = this.genBuiltin(name, { args: [] }, 0) !== null));
+    return hit;
+  }
+  /** The user function a call goes to, when it can be called directly with unboxed arguments. */
+  directCallee(e: any): any {
+    const node = e._sig?.node;
+    if (!node || !this.fnByNode.has(node)) return null;
+    const args = e.k === "method" ? [e.obj, ...(e.args ?? [])] : e.args ?? [];
+    if (args.length !== (node.params ?? []).length) return null;
+    if (e.k === "method") return node;
+    if (e.f?.k !== "name" && e.f?.k !== "path") return null;
+    const last = e.f.k === "name" ? e.f.name : e.f.parts[e.f.parts.length - 1];
+    if (["Some", "Ok", "Err", "None"].includes(last) || this.checker.structs.get(last)?.tupleFields) return null;
+    if (e.f.k === "name" && (this.localVar(last) || this.fnCtxs.some((c) => c.frames.some((f) => f.has(last))) || this.isBuiltin(last))) return null;
+    return node;
+  }
+  directCall(e: any, node: any): string {
+    const sig = this.nativeSig(node);
+    const args = e.k === "method" ? [e.obj, ...(e.args ?? [])] : e.args ?? [];
+    return `n${this.fnByNode.get(node)}(${args.map((a: any, i: number) => this.genAs(a, sig.params[i])).join(", ")})`;
+  }
+  localVar(name: string): RVar | null {
+    const frames = this.ctx?.frames ?? [];
+    for (let i = frames.length - 1; i >= 0; i--) { const v = frames[i].get(name); if (v) return v; }
+    return null;
+  }
+
+  /** The unboxed form `genRaw` can produce for `e`, or null when it is only available boxed. */
+  repOf(e: any): Rep | null {
+    if (!e) return null;
+    switch (e.k) {
+      case "lit": return e.litKind === "int" ? "i" : e.litKind === "float" ? "f" : e.litKind === "bool" ? "b" : null;
+      case "name": return this.localVar(e.name)?.rep ?? null;
+      case "ref": return this.repOf(e.expr);
+      case "unary": {
+        if (e.op === "*") return this.repOf(e.expr);
+        if (e.op === "!") return "b";
+        const r = this.valueRep(e.expr);
+        return e.op === "~" ? (r === "i" ? "i" : null) : r === "i" || r === "f" ? r : null;
+      }
+      case "cast": return this.valueRep(e.expr) ? scalarRep(typeStr(e.ty)) : null;
+      case "binary": {
+        if (["&&", "||", "==", "!=", "<", "<=", ">", ">="].includes(e.op)) return "b";
+        const l = this.valueRep(e.l), r = this.valueRep(e.r);
+        if (!l || !r || l === "b" || r === "b") return null;
+        if (l === "i" && r === "i") return "i";
+        return ["+", "-", "*", "/", "%"].includes(e.op) ? "f" : null;
+      }
+      case "index": return isVecTy(e.obj?._ty) && this.valueRep(e.idx) === "i" ? scalarRep(e._ty) : null;
+      case "field": return ["old", "new", "now"].includes(e.name) ? null : scalarRep(e._ty);
+      case "call": case "method": {
+        const node = this.directCallee(e);
+        if (node) return node.async ? null : this.nativeSig(node).ret;
+        if (e.k === "call") return e.f?.k === "name" && e.f.name === "len" && (e.args ?? []).length === 1 && !this.localVar("len") ? "i" : null;
+        if (e._sig?.node) return null;
+        if (e.name === "len" && isVecTy(e.obj?._ty)) return "i";
+        if (/^wrapping_(add|sub|mul)$/.test(e.name) && e.args.length === 1 && this.valueRep(e.obj) === "i" && this.valueRep(e.args[0]) === "i") return "i";
+        return null;
+      }
+      case "if": return e.els ? scalarRep(e._ty) : null;
+      case "block": return e.tail ? scalarRep(e._ty) : null;
+      default: return null;
+    }
+  }
+  /** How `e` may be read as a scalar, unboxing it if needed. */
+  valueRep(e: any): Rep | null { return this.repOf(e) ?? scalarRep(e?._ty); }
+
+  /** `e` as `rep`, or boxed when `rep` is null. */
+  genAs(e: any, rep: Rep | null | undefined): string {
+    if (!rep) return this.genExpr(e);
+    const has = this.repOf(e);
+    if (has === rep) return this.genRaw(e, rep);
+    if (has === "i" && rep === "f") return `((${this.genRaw(e, has)}) as f64)`;
+    if (has) return unboxed(`&${boxed(this.genRaw(e, has), has)}`, rep, e.sp?.line ?? 0);
+    return unboxed(this.genRef(e), rep, e?.sp?.line ?? 0);
+  }
+  /** `&V` of an expression, without cloning when it is a plain variable. */
+  genRef(e: any): string {
+    let x = e;
+    while (x?.k === "ref" || (x?.k === "unary" && x.op === "*")) x = x.expr;
+    const v = x?.k === "name" ? this.localVar(x.name) : null;
+    return v && !v.cell && !v.rep ? `&${v.rust}` : `&(${this.genExpr(e)})`;
+  }
+  fitRaw(ty: unknown, code: string): string {
+    const narrow = narrowInt(ty);
+    return narrow ? `((${code}) as ${narrow} as i64)` : code;
+  }
+  rawArith(op: string, l: string, r: string, rep: Rep, ty: unknown, line: number): string {
+    if (rep === "f") return `(${l} ${op} ${r})`;
+    switch (op) {
+      case "+": return this.fitRaw(ty, `(${l}).wrapping_add(${r})`);
+      case "-": return this.fitRaw(ty, `(${l}).wrapping_sub(${r})`);
+      case "*": return this.fitRaw(ty, `(${l}).wrapping_mul(${r})`);
+      case "/": return `__divi(${l}, ${r}, ${line})`;
+      case "%": return `__modi(${l}, ${r}, ${line})`;
+      case "<<": return `__shli(${l}, ${r}, ${line})`;
+      case ">>": return `__shri(${l}, ${r}, ${line})`;
+      default: return `(${l} ${op} ${r})`;
+    }
+  }
+  genRaw(e: any, rep: Rep): string {
+    const line = e.sp?.line ?? 0;
+    switch (e.k) {
+      case "lit": {
+        if (rep === "b") return e.v ? "true" : "false";
+        const code = this.genLit(e.v, e.litKind).replace(/^V::(Int|Float)\((.*)\)$/, "$2");
+        return rep === "i" ? `${code}i64` : `(${code} as f64)`;
+      }
+      case "name": return this.localVar(e.name)!.rust;
+      case "ref": return this.genRaw(e.expr, rep);
+      case "unary":
+        if (e.op === "*") return this.genRaw(e.expr, rep);
+        if (e.op === "!") return `!(${this.genAs(e.expr, "b")})`;
+        if (e.op === "~") return `!(${this.genAs(e.expr, "i")})`;
+        return rep === "f" ? `(-(${this.genAs(e.expr, "f")}))` : this.fitRaw(e._ty, `(${this.genAs(e.expr, "i")}).wrapping_neg()`);
+      case "cast": {
+        const from = this.valueRep(e.expr)!;
+        if (rep !== "i") return from === "b" && rep === "f" ? `((${this.genAs(e.expr, "b")}) as i64 as f64)` : this.genAs(e.expr, rep);
+        const ty = typeStr(e.ty), v = `((${this.genAs(e.expr, from)}) as i64)`;
+        if (narrowInt(ty)) return this.fitRaw(ty, v);
+        return ty.startsWith("u") ? `(${v} & 0x3f_ffff_ffff_ffff)` : `((${v} << 10) >> 10)`; // the 54-bit i64 envelope
+      }
+      case "binary": {
+        const l = this.valueRep(e.l), r = this.valueRep(e.r);
+        if (e.op === "&&" || e.op === "||") return `(${this.genAs(e.l, "b")} ${e.op} ${this.genAs(e.r, "b")})`;
+        if (rep !== "b") return this.rawArith(e.op, this.genAs(e.l, rep), this.genAs(e.r, rep), rep, e._ty, line);
+        const num = l && r && l !== "b" && r !== "b" ? (l === "i" && r === "i" ? "i" : "f") : null;
+        if (num) return `((${this.genAs(e.l, num)}) ${e.op} (${this.genAs(e.r, num)}))`;
+        const lv = this.genRef(e.l), rv = this.genRef(e.r);
+        if (e.op === "==") return `__eq(${lv}, ${rv})`;
+        if (e.op === "!=") return `!__eq(${lv}, ${rv})`;
+        return `__cmp(${rustStr(e.op)}, ${lv}, ${rv})`;
+      }
+      case "index": {
+        const t = this.temp();
+        const idx = this.genAs(e.idx, "i");
+        return `{ let ${t} = ${idx}; __ix${rep}(${this.genRef(e.obj)}, ${t}, ${line}) }`;
+      }
+      case "field": return unboxed(/^\d+$/.test(e.name)
+        ? `&__elem(${this.genRef(e.obj)}, ${parseInt(e.name, 10)}, ${line})`
+        : `&__get_field(${this.genRef(e.obj)}, ${rustStr(e.name)}, ${line})`, rep, line);
+      case "call": case "method": {
+        const node = this.directCallee(e);
+        if (node) return this.directCall(e, node);
+        if (e.k === "call") return `__len(${this.genRef(e.args[0])}, ${line})`;
+        if (e.name === "len") return `__len(${this.genRef(e.obj)}, ${line})`;
+        return `(${this.genAs(e.obj, "i")}).${e.name}(${this.genAs(e.args[0], "i")})`;
+      }
+      case "if": return this.genIfExpr(e, rep);
+      case "block": return `{\n${ind(this.genBlock(e, "value", rep), 1).join("\n")}\n}`;
+      default: return unboxed(`&(${this.genExpr(e)})`, rep, line);
+    }
+  }
+
+  genBlock(block: any, mode: "value" | "stmt" | "return", rep: Rep | null = null): string[] {
     const ctx = this.ctx;
     ctx.frames.push(new Map());
     const lines: string[] = [];
@@ -4829,9 +5118,10 @@ class RustTranspiler {
     }
     if (block.tail) {
       if (mode === "return") lines.push(...this.genReturnRust(block.tail));
-      else lines.push(mode === "value" ? this.genExpr(block.tail) : `${this.genExpr(block.tail)};`);
+      else if (mode === "value") lines.push(this.genAs(block.tail, rep));
+      else lines.push(...this.genStmt(block.tail));
     } else if (mode === "value") {
-      lines.push(`V::Null`);
+      lines.push(this.noValue(rep));
     }
     ctx.frames.pop();
     return lines;
@@ -4843,7 +5133,7 @@ class RustTranspiler {
     if (e.k === "block") return this.genBlock(e, "return");
     const ctx = this.ctx;
     if (ctx?.selfTail && ctx.fnLabel && this.isSelfCallNode(e)) {
-      const argExprs = this.callArgExprs(e);
+      const argExprs = this.callArgExprs(e, ctx.paramVars);
       const lines: string[] = [];
       const temps: string[] = [];
       argExprs.forEach((a) => {
@@ -4860,18 +5150,28 @@ class RustTranspiler {
       lines.push(`continue '${ctx.fnLabel};`);
       return lines;
     }
-    return [`return ${this.genExpr(e)};`];
+    return [`return ${this.genAs(e, ctx?.ret)};`];
   }
 
-  callArgExprs(e: any): string[] {
-    if (e.k === "method") return [this.genExpr(e.obj), ...(e.args ?? []).map((a: any) => this.genExpr(a))];
-    return (e.args ?? []).map((a: any) => this.genExpr(a));
+  callArgExprs(e: any, params: RVar[]): string[] {
+    const args = e.k === "method" ? [e.obj, ...(e.args ?? [])] : e.args ?? [];
+    return args.map((a: any, i: number) => this.genAs(a, params[i]?.rep));
   }
 
   genStmt(st: any): string[] {
     if (!st) return [];
     switch (st.k) {
       case "let": {
+        const pat = st.pat;
+        if (st.init && this.isPlainVar(pat)) {
+          const has = this.repOf(st.init), want = scalarRep((st as any)._ty);
+          const rep = has && (!want || want === has) ? has : has === "i" && want === "f" ? "f" : null;
+          if (rep) {
+            const init = this.genAs(st.init, rep);
+            const v = this.declareVar(pat.name, false, (st as any)._ty ?? "unknown", rep);
+            return [`let mut ${v.rust}: ${REP_TYPE[rep]} = ${init};`];
+          }
+        }
         const t = this.temp();
         const lines = [`let ${t} = ${st.init ? this.genExpr(st.init) : "V::Null"};`];
         lines.push(...this.bindPattern(st.pat, t, st.sp, (st as any)._ty ?? "unknown"));
@@ -4880,9 +5180,10 @@ class RustTranspiler {
       case "exprstmt": {
         const e = st.expr;
         if (e.k === "while" || e.k === "loop" || e.k === "for") return this.genLoop(e, "stmt");
+        if (e.k === "if") return this.genIfLines(e, "discard");
         return [`${this.genExpr(e)};`];
       }
-      case "return": return st.value ? this.genReturnRust(st.value) : [`return V::Null;`];
+      case "return": return st.value ? this.genReturnRust(st.value) : [`return ${this.noValue()};`];
       case "break": {
         const ctx = this.loops[this.loops.length - 1];
         if (!ctx) return [`__trap("break outside loop", ${st.sp?.line ?? 0});`];
@@ -4904,6 +5205,7 @@ class RustTranspiler {
         return lines;
       }
       case "while": case "loop": case "for": return this.genLoop(st, "stmt");
+      case "if": return this.genIfLines(st, "discard");
       default: return [`${this.genExpr(st)};`];
     }
   }
@@ -4915,7 +5217,7 @@ class RustTranspiler {
       this.loops.push({ label, resValue: false });
       const body = this.genBlock(e.body, "stmt");
       this.loops.pop();
-      return [`'${label}: while __truthy(&${this.genExpr(e.cond)}) {`, ...ind(body, 1), `}`];
+      return [`'${label}: while ${this.genAs(e.cond, "b")} {`, ...ind(body, 1), `}`];
     }
     if (e.k === "loop") {
       this.loops.push({ label, resValue: mode === "value" });
@@ -4930,12 +5232,13 @@ class RustTranspiler {
     this.loops.push({ label, resValue: false, incVar: undefined });
     if (e.iter.k === "range") {
       const loT = this.temp(), hiT = this.temp(), iT = this.temp(), tT = this.temp();
-      lines.push(`let ${loT}: i64 = __as_i64(&${e.iter.lo ? this.genExpr(e.iter.lo) : "V::Int(0)"}, ${line});`);
-      lines.push(`let ${hiT}: i64 = ${e.iter.hi ? `__as_i64(&${this.genExpr(e.iter.hi)}, ${line})` : "-1"};`);
+      lines.push(`let ${loT}: i64 = ${e.iter.lo ? this.genAs(e.iter.lo, "i") : "0"};`);
+      lines.push(`let ${hiT}: i64 = ${e.iter.hi ? this.genAs(e.iter.hi, "i") : "-1"};`);
       const rangeExpr = e.iter.incl ? `${loT}..=${hiT}` : `${loT}..${hiT}`;
       lines.push(`'${label}: for ${iT} in ${rangeExpr} {`);
-      lines.push(`  let ${tT} = V::Int(${iT});`);
-      lines.push(...ind(this.bindPattern(e.pat, tT, e.sp, (e as any)._elemTy ?? "unknown"), 1));
+      if (this.isPlainVar(e.pat)) {
+        lines.push(`  let mut ${this.declareVar(e.pat.name, false, "i64", "i").rust}: i64 = ${iT};`);
+      } else lines.push(`  let ${tT} = V::Int(${iT});`, ...ind(this.bindPattern(e.pat, tT, e.sp, (e as any)._elemTy ?? "unknown"), 1));
       lines.push(...ind(this.genBlock(e.body, "stmt"), 1));
       lines.push(`}`);
     } else {
@@ -4945,8 +5248,10 @@ class RustTranspiler {
       this.loops[this.loops.length - 1].incVar = iT;
       lines.push(`'${label}: loop {`);
       lines.push(`  if !(${iT} < __len(&${arrT}, ${line})) { break '${label}; }`);
-      lines.push(`  let ${tT} = __idx(&${arrT}, &V::Int(${iT}), ${line});`);
-      lines.push(...ind(this.bindPattern(e.pat, tT, e.sp, (e as any)._elemTy ?? "unknown"), 1));
+      const rep = isVecTy(e.iter._ty) ? scalarRep((e as any)._elemTy) : null;
+      if (rep && this.isPlainVar(e.pat)) {
+        lines.push(`  let mut ${this.declareVar(e.pat.name, false, (e as any)._elemTy, rep).rust}: ${REP_TYPE[rep]} = __ix${rep}(&${arrT}, ${iT}, ${line});`);
+      } else lines.push(`  let ${tT} = __idx(&${arrT}, &V::Int(${iT}), ${line});`, ...ind(this.bindPattern(e.pat, tT, e.sp, (e as any)._elemTy ?? "unknown"), 1));
       lines.push(...ind(this.genBlock(e.body, "stmt"), 1));
       lines.push(`  ${iT} += 1;`);
       lines.push(`}`);
@@ -5029,6 +5334,8 @@ class RustTranspiler {
   genExpr(e: any): string {
     if (!e) return "V::Null";
     const line = e.sp?.line ?? 0;
+    const rep = this.repOf(e);
+    if (rep) return boxed(this.genRaw(e, rep), rep);
     switch (e.k) {
       case "lit": return this.genLit(e.v, e.litKind);
       case "name": return this.genName(e);
@@ -5042,25 +5349,8 @@ class RustTranspiler {
       case "ref": return this.genExpr(e.expr);
       case "cast": return `__cast(&(${this.genExpr(e.expr)}), ${rustStr(typeStr(e.ty))}, ${line})`;
       case "binary": {
-        const l = this.genExpr(e.l), r = this.genExpr(e.r);
-        const fl = family(e.l?._ty ?? "unknown"), fr = family(e.r?._ty ?? "unknown");
-        if (fl === "int" && fr === "int") {
-          const li = `__as_i64(&(${l}), ${line})`, ri = `__as_i64(&(${r}), ${line})`;
-          switch (e.op) {
-            case "+": return this.fitInt(e._ty, `V::Int(${li}.wrapping_add(${ri}))`, line);
-            case "-": return this.fitInt(e._ty, `V::Int(${li}.wrapping_sub(${ri}))`, line);
-            case "*": return this.fitInt(e._ty, `V::Int(${li}.wrapping_mul(${ri}))`, line);
-            case "/": return `__div_int(&(${l}), &(${r}), ${line})`;
-            case "%": return `__mod_int(&(${l}), &(${r}), ${line})`;
-            case "<": case "<=": case ">": case ">=": return `V::Bool(${li} ${e.op} ${ri})`;
-          }
-        }
+        const l = this.genExpr(e.l), r = this.genExpr(e.r); // scalars and comparisons went through genRaw
         switch (e.op) {
-          case "&&": return `__boolv(__truthy(&(${l})) && __truthy(&(${r})))`;
-          case "||": return `__boolv(__truthy(&(${l})) || __truthy(&(${r})))`;
-          case "==": return `__boolv(__eq(&(${l}), &(${r})))`;
-          case "!=": return `__boolv(!__eq(&(${l}), &(${r})))`;
-          case "<": case "<=": case ">": case ">=": return `__boolv(__cmp(${rustStr(e.op)}, &(${l}), &(${r})))`;
           case "&": case "|": case "^": case "<<": case ">>": return `__bitop(${rustStr(e.op)}, &(${l}), &(${r}), ${line})`;
           default: return this.arithCall(e.op, l, r, line);
         }
@@ -5109,42 +5399,47 @@ class RustTranspiler {
         const lines = this.genBlock(e.body, "value");
         return `__future({\n${ind(lines, 1).join("\n")}\n})`;
       }
-      case "return": return `{ return ${e.value ? this.genExpr(e.value) : "V::Null"}; }`;
+      case "return": return `{ return ${e.value ? this.genAs(e.value, this.ctx?.ret) : this.noValue()}; }`;
       case "break": case "continue": return `V::Null`;
       default: return `V::Null`;
     }
   }
 
-  genIfExpr(e: any): string {
-    const lines: string[] = [`if __truthy(&(${this.genExpr(e.cond)})) {`];
-    lines.push(...ind(this.genBlock(e.then, "value"), 1));
+  genIfExpr(e: any, rep: Rep | null = null): string {
+    const lines: string[] = [`if ${this.genAs(e.cond, "b")} {`];
+    lines.push(...ind(this.genBlock(e.then, "value", rep), 1));
     if (!e.els) {
       lines.push(`} else {`, `  V::Null`, `}`);
     } else if (e.els.k === "if") {
-      lines.push(`} else ${this.genIfExpr(e.els)}`);
+      lines.push(`} else ${this.genIfExpr(e.els, rep)}`);
       return lines.join("\n");
     } else {
       lines.push(`} else {`);
-      lines.push(...ind(this.genBlock(e.els, "value"), 1));
+      lines.push(...ind(this.genBlock(e.els, "value", rep), 1));
       lines.push(`}`);
     }
     return lines.join("\n");
   }
 
   genIfLines(e: any, mode: "return" | "discard"): string[] {
-    const lines: string[] = [`if __truthy(&(${this.genExpr(e.cond)})) {`];
-    lines.push(...ind(this.genBlock(e.then, mode), 1));
+    const lines: string[] = [`if ${this.genAs(e.cond, "b")} {`];
+    lines.push(...ind(this.genBlock(e.then, mode === "discard" ? "stmt" : mode), 1));
     if (!e.els) {
-      if (mode === "return") lines.push(`  return V::Null;`);
+      if (mode === "return") lines.push(`  return ${this.noValue()};`);
     } else if (e.els.k === "if") {
       lines.push(`} else {`);
       lines.push(...ind(this.genIfLines(e.els, mode), 1));
     } else {
       lines.push(`} else {`);
-      lines.push(...ind(this.genBlock(e.els, mode), 1));
+      lines.push(...ind(this.genBlock(e.els, mode === "discard" ? "stmt" : mode), 1));
     }
     lines.push(`}`);
     return lines;
+  }
+
+  /** A pattern that just names a variable no closure writes to. */
+  isPlainVar(pat: any): boolean {
+    return (pat?.k === "pname" || (pat?.k === "pname_or_variant" && !this.isUnitVariantPat(pat))) && !this.ctx.cellVars.has(pat.name);
   }
 
   isUnitVariantPat(pat: any): boolean {
@@ -5259,7 +5554,7 @@ class RustTranspiler {
         this.ctx.frames.push(new Map());
         const cond = this.genPatTest(pat, scrut, pat.sp?.line ?? line);
         const bindLines = this.bindPattern(pat, scrut, pat.sp, e.scrut?._ty ?? "unknown");
-        const guardStr = arm.guard ? this.genExpr(arm.guard) : null;
+        const guardStr = arm.guard ? this.genAs(arm.guard, "b") : null;
         const bodyLines: string[] = [];
         if (mode === "return") {
           if (arm.body.k === "block") bodyLines.push(...this.genBlock(arm.body, "return"));
@@ -5272,7 +5567,7 @@ class RustTranspiler {
         lines.push(matched ? `if !${matched} && ${cond} {` : `if ${cond} {`);
         lines.push(...ind(bindLines, 1));
         if (guardStr) {
-          lines.push(`  if __truthy(&(${guardStr})) {`);
+          lines.push(`  if ${guardStr} {`);
           lines.push(...ind(bodyLines, 2));
           if (matched) lines.push(`    ${matched} = true;`);
           lines.push(`  }`);
@@ -5288,35 +5583,22 @@ class RustTranspiler {
   }
 
   genMatchValueLines(e: any): string[] {
-    const scrut = this.temp();
+    const scrut = this.temp(), label = this.label();
     const line = e.sp?.line ?? 0;
-    const lines: string[] = [`let ${scrut} = ${this.genExpr(e.scrut)};`];
-    let first = true;
+    // Arms are tried in order; a failed guard falls through to the next one.
+    const lines: string[] = [`'${label}: {`, `let ${scrut} = ${this.genExpr(e.scrut)};`];
     for (const arm of e.arms) {
       for (const pat of arm.pats) {
         this.ctx.frames.push(new Map());
         const cond = this.genPatTest(pat, scrut, pat.sp?.line ?? line);
         const bindLines = this.bindPattern(pat, scrut, pat.sp, e.scrut?._ty ?? "unknown");
-        const guardStr = arm.guard ? this.genExpr(arm.guard) : null;
+        const guardStr = arm.guard ? this.genAs(arm.guard, "b") : "true";
         const bodyLines: string[] = arm.body.k === "block" ? this.genBlock(arm.body, "value") : [this.genExpr(arm.body)];
         this.ctx.frames.pop();
-        lines.push(first ? `if ${cond} {` : `} else if ${cond} {`);
-        first = false;
-        lines.push(...ind(bindLines, 1));
-        if (guardStr) {
-          lines.push(`  if __truthy(&(${guardStr})) {`);
-          lines.push(...ind(bodyLines, 2));
-          lines.push(`  } else {`);
-          lines.push(`    __trap("non-exhaustive match", ${line})`);
-          lines.push(`  }`);
-        } else {
-          lines.push(...ind(bodyLines, 1));
-        }
+        lines.push(`if ${cond} {`, ...ind(bindLines, 1), `  if ${guardStr} { break '${label} {`, ...ind(bodyLines, 2), `  }; }`, `}`);
       }
     }
-    lines.push(`} else {`);
-    lines.push(`  __trap("non-exhaustive match", ${line})`);
-    lines.push(`}`);
+    lines.push(`__trap("non-exhaustive match", ${line})`, `}`);
     return lines;
   }
 
@@ -5324,6 +5606,24 @@ class RustTranspiler {
     const t = e.target;
     const line = e.sp?.line ?? 0;
     const plain = e.op === "=";
+    let place = t;
+    while (place.k === "unary" && place.op === "*") place = place.expr;
+    const local = place.k === "name" ? this.localVar(place.name) : null;
+    const binop = plain ? "" : e.op.slice(0, -1);
+    if (local?.rep) {
+      const tv = this.temp();
+      const val = this.genAs(e.value, local.rep);
+      const next = plain ? tv : local.rep === "b" ? unboxed(`&__arith(${rustStr(binop)}, &${boxed(local.rust, "b")}, &${boxed(tv, "b")}, ${line})`, "b", line)
+        : this.rawArith(binop, local.rust, tv, local.rep, t._ty ?? local.ty, line);
+      return `{ let ${tv} = ${val}; ${local.rust} = ${next}; V::Null }`;
+    }
+    const elem = t.k === "index" && isVecTy(t.obj?._ty) && this.valueRep(t.idx) === "i" ? scalarRep(t._ty) : null;
+    if (elem && (plain || elem !== "b") && this.valueRep(e.value)) {
+      const iT = this.temp(), vT = this.temp();
+      const idx = this.genAs(t.idx, "i"), val = this.genAs(e.value, elem), obj = this.genRef(t.obj);
+      const next = plain ? vT : this.rawArith(binop, `__ix${elem}(__o, ${iT}, ${line})`, vT, elem, t._ty, line);
+      return `{ let ${iT} = ${idx}; let ${vT} = ${val}; let __o = ${obj}; let __n = ${next}; __setix(__o, ${iT}, ${boxed("__n", elem)}, ${line}); V::Null }`;
+    }
     const valTmp = this.temp();
     const lines: string[] = [`let ${valTmp} = ${this.genExpr(e.value)};`];
     const arithFrom = (cur: string): string => {
@@ -5458,7 +5758,7 @@ class RustTranspiler {
     this.closureFns.set(id, lines.join("\n"));
     const capExprs = ctx.captures.map((c) => {
       if (c.kind === "local" || c.kind === "cell-local") {
-        return c.cell ? `V::Cell(${c.rust}.clone())` : `${c.rust}.clone()`;
+        return c.cell ? `V::Cell(${c.rust}.clone())` : c.rep ? boxed(c.rust, c.rep) : `${c.rust}.clone()`;
       }
       return `caps[${c.idx}].clone()`;
     });
@@ -5506,6 +5806,11 @@ class RustTranspiler {
   }
 
   genCall(e: any): string {
+    const direct = this.directCallee(e);
+    if (direct) {
+      const call = boxed(this.directCall(e, direct), this.nativeSig(direct).ret);
+      return direct.async ? `__future(${call})` : call;
+    }
     const f = e.f;
     const line = e.sp?.line ?? 0;
     const argStrs = () => (e.args ?? []).map((a: any) => this.genExpr(a));
@@ -5562,7 +5867,7 @@ class RustTranspiler {
       case "len": return `V::Int(__len(&(${a[0] ?? "V::Null"}), ${line}))`;
       case "count": return `V::Int(__len(&(${a[0] ?? "V::Null"}), ${line}))`;
       case "str": return `__to_str_v(&(${a[0] ?? "V::Null"}))`;
-      case "int": return `__cast(&(${a[0] ?? "V::Null"}), "i64", ${line})`;
+      case "int": return `__to_int(&(${a[0] ?? "V::Null"}), ${line})`;
       case "float": return `__cast(&(${a[0] ?? "V::Null"}), "f64", ${line})`;
       case "abs": return `__abs_val(&(${a[0] ?? "V::Null"}), ${line})`;
       case "sqrt": return `__sqrt_val(&(${a[0] ?? "V::Null"}), ${line})`;
@@ -5766,6 +6071,11 @@ class RustTranspiler {
   }
 
   genMethod(e: any): string {
+    const direct = this.directCallee(e);
+    if (direct) {
+      const call = boxed(this.directCall(e, direct), this.nativeSig(direct).ret);
+      return direct.async ? `__future(${call})` : call;
+    }
     const line = e.sp?.line ?? 0;
     const obj = this.genExpr(e.obj);
     const args = (e.args ?? []).map((a: any) => this.genExpr(a));

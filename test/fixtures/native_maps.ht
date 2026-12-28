@@ -1,0 +1,11 @@
+fn main() {
+    let mut m = Map::new();
+    for i in 0..40 { m.insert(i % 25, i); }
+    m.insert("7", 1); m.insert(7.0, 99); m.insert(2.5, 5); m.insert(true, 6);
+    println!("{} {:?} {:?} {:?} {:?}", len(m), m.get(7), m.get("7"), m.get(2.5), m.get(true));
+    for i in 0..12 { m.remove(i * 2); m.insert(100 + i, i); }
+    let mut hit = 0; for i in 0..200 { if m.contains_key(i) { hit += 1; } }
+    println!("{} {} {:?}", hit, len(m), m.keys());
+    let c = m.clone(); m["7"] = 2; m[500] = 3; println!("{} {} {}", c["7"], m["7"], len(c));
+    m.clear(); m.insert(1, 1); println!("{:?}", m);
+}

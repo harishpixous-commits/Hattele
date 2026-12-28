@@ -3241,7 +3241,13 @@ class Transpiler {
         return `(${e.op}${this.genExpr(e.expr)})`;
       }
       case "ref": return this.genExpr(e.expr);
-      case "cast": return `__cast(${this.genExpr(e.expr)}, ${JSON.stringify(typeStr(e.ty))})`;
+      case "cast": {
+        // Bit operators are exact on the whole ±2^53 range and stay in the JIT's integer path.
+        const to = family(e.expr?._ty ?? "unknown") === "int" ? narrowInt(typeStr(e.ty)) : null;
+        const suffix = ({ i32: " | 0", u32: " >>> 0", i16: " << 16 >> 16", u16: " & 65535", i8: " << 24 >> 24", u8: " & 255" } as Record<string, string>)[to ?? ""];
+        if (suffix) return `(${this.genExpr(e.expr)}${suffix})`;
+        return `__cast(${this.genExpr(e.expr)}, ${JSON.stringify(typeStr(e.ty))})`;
+      }
       case "binary": {
         const l = this.genExpr(e.l), r = this.genExpr(e.r);
         const fl = family(e.l?._ty ?? "unknown"), fr = family(e.r?._ty ?? "unknown");

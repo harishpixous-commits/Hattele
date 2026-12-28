@@ -62,7 +62,7 @@ assignment `= += -= *= /= %= <<= >>=` · range `.. ..=` · `||` · `&&` ·
 
 Forms: literals (int decimal/hex/oct/bin with `_`, floats, strings with `\n \t \r \\ \" \0 \u{...}` and
 line continuations, raw strings `r"..."`/`r#"..."#`, chars), names/paths, tuple `(a, b)`,
-array `[a, b]`, repeat `[v; n]`, struct literals `Name { f: v, g }`, blocks, `if/else if/else`,
+array `[a, b]`, repeat `[v; n]` / `vec![v; n]`, struct literals `Name { f: v, g }`, blocks, `if/else if/else`,
 `match`, `while`, `loop`, `for pat in expr`, closures `|a, b| expr` / `|a| { block }`,
 calls `f(x)`, associated `Type::method(x)`, methods `x.m(y)`, turbofish `x.m::<T>(y)`,
 fields `x.f`, tuple index `x.0`, indexing `v[i]`, slicing via ranges in `for`,

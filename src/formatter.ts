@@ -232,7 +232,7 @@ function formatExprInner(e: any, level: number): string {
     case "index": return `${formatExpr(e.obj, level, 15)}[${formatExpr(e.idx, level, 0)}]`;
     case "tuple": return `(${e.elems.map((x: any) => formatExpr(x, level, 0)).join(", ")}${e.elems.length === 1 ? "," : ""})`;
     case "array": return `[${e.elems.map((x: any) => formatExpr(x, level, 0)).join(", ")}]`;
-    case "arrayrepeat": return `[${formatExpr(e.elem, level, 0)}; ${formatExpr(e.count, level, 0)}]`;
+    case "arrayrepeat": return `${e.vec ? "vec!" : ""}[${formatExpr(e.elem, level, 0)}; ${formatExpr(e.count, level, 0)}]`;
     case "range": {
       const lo = e.lo ? formatExpr(e.lo, level, 2) : "";
       const hi = e.hi ? formatExpr(e.hi, level, 2) : "";

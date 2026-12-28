@@ -707,7 +707,7 @@ export class Checker {
       case "arrayrepeat": {
         const et = this.infer(e.elem, "unknown", scopes, ctx);
         this.infer(e.count, "unknown", scopes, ctx);
-        ty = `[${et}]`;
+        ty = e.vec ? `Vec<${et}>` : `[${et}]`;
         break;
       }
       case "range": {

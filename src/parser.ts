@@ -1315,6 +1315,11 @@ export class Parser {
         this.next();
         while (!this.at(close) && !this.at("eof")) {
           args.push(this.parseExpr());
+          if (name === "vec" && args.length === 1 && this.eat(";")) {
+            const count = this.parseExpr();
+            this.expect(close);
+            return { k: "arrayrepeat", elem: args[0], count, vec: true, sp };
+          }
           if (!this.eat(",")) break;
         }
         this.expect(close);

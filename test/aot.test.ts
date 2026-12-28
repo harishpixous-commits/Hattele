@@ -25,6 +25,23 @@ function buildAot(dir: string, file: string): { exe: string; status: number; std
 }
 
 describe("AOT native backend (rustc)", () => {
+  for (const name of ["native_scalars", "native_maps"]) {
+    test(`${name}: unboxed native code prints what the VM and JS backend print`, () => {
+      const file = join(import.meta.dir, "fixtures", `${name}.ht`);
+      const expected = runSource(readFileSync(file, "utf8"), { release: true }).stdout.trim();
+      const lf = (x: unknown) => String(x ?? "").replace(/\r\n/g, "\n").trim();
+      const js = spawnSync(process.execPath, ["run", CLI, "run", "--native", "--release", file], { encoding: "utf8" });
+      expect(lf(js.stdout)).toBe(expected);
+      if (!HAS_RUSTC) return;
+      const dir = join(tmpdir(), `hattele-aot-${name}-${process.pid}`);
+      try {
+        const { exe, status } = buildAot(dir, file);
+        expect(status).toBe(0);
+        expect(lf(spawnSync(exe, [], { encoding: "utf8" }).stdout)).toBe(expected);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }, 180000);
+  }
+
   test("combined features program: output parity + file write + native size", () => {
     if (!HAS_RUSTC) return; // rustc not available on this machine — CLI --aot would error clearly
     const dir = join(tmpdir(), `hattele-aot-${process.pid}`);

@@ -2171,6 +2171,11 @@ export class VM {
   }
 
   storeIndex(obj: any, idx: any, val: any, fn: CompiledFn, ip: number) {
+    if (obj instanceof Map) {
+      if (!obj.has(idx)) this._alloc(16, fn, ip);
+      obj.set(idx, val);
+      return;
+    }
     const i = this.toIndex(idx, fn, ip);
     if (Array.isArray(obj)) {
       if (i >= obj.length) return this.trap(`index out of bounds: the len is ${obj.length} but the index is ${i}`, fn, ip);
