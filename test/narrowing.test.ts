@@ -18,6 +18,8 @@ const CASES: (string | null)[] = [
   "-1 does not fit in usize", "-1 does not fit in usize", "-1 does not fit in usize", "900 does not fit in u8", "1000 does not fit in u8",
   "-11 does not fit in usize", "-12 does not fit in usize", "40000 does not fit in u8", "1400 does not fit in u8", "1500 does not fit in u8",
   "-1 does not fit in usize", null,
+  // closures and functions used as values check their own parameters
+  "1800 does not fit in u8", "1900 does not fit in u8", "2000 does not fit in u8", "2100 does not fit in u8", null,
 ];
 
 describe("a declared integer type always holds", () => {
@@ -45,7 +47,7 @@ describe("a declared integer type always holds", () => {
   }, 180000);
 
   test("JS backend", () => {
-    for (const i of [0, 1, 8, 10, 16]) {
+    for (const i of [0, 1, 8, 10, 16, 18, 19, 20, 22]) {
       const r = spawnSync(process.execPath, ["run", CLI, "run", "--native", FIXTURE, "--", String(i)], { encoding: "utf8" });
       if (CASES[i] === null) expect(r.stdout).toContain("end "); else expect(r.stdout + r.stderr).toContain("overflow: " + CASES[i]);
     }

@@ -137,6 +137,7 @@ const unsigned64 = (ty: unknown): string | null => {
 
 function rewrite(e: any, boxed: Set<string>, resolve: Resolve): any {
   if (!e || typeof e !== "object" || Array.isArray(e)) return rewriteExpr(e, boxed, resolve);
+  if (e._fnValue) return functionValue(e, resolve);
   const fit = e._fit;
   delete e._fit;
   let out = rewriteExpr(e, boxed, resolve);
@@ -148,6 +149,26 @@ function rewrite(e: any, boxed: Set<string>, resolve: Resolve): any {
   const m = /^(pow|abs|sum|product|fold|reduce|clamp|unwrap_or|unwrap_or_else)$/.test(callee) ? narrowInt(out._ty) ?? unsigned64(out._ty) : null;
   if (m) out = checkedFit(out, m);
   return fit && !(out._checked && out._ty === fit) ? checkedFit(out, fit) : out;
+}
+
+const guarded = (p: any, resolve: Resolve): string | null => {
+  const ty = p.ty && p.ty.k === "tname" ? resolve(typeStr(p.ty)) : null;
+  return ty && p.name !== "_" ? narrowInt(ty) ?? unsigned64(ty) : null;
+};
+/** Callers of a closure do not see its parameter types, so the closure checks them itself. */
+function guardParams(e: any, resolve: Resolve) {
+  const lets = (e.params ?? []).flatMap((p: any) => { const ty = guarded(p, resolve); return ty ? [letStmt(p.name, checkedFit(name(p.name, p.sp ?? e.sp), ty), p.sp ?? e.sp)] : []; });
+  if (lets.length) { e.body = { k: "block", stmts: lets, tail: e.body, sp: e.sp, _ty: e.body?._ty }; e.block = true; }
+}
+/** A function used as a value: wrap it when its parameters need the same check. */
+function functionValue(e: any, resolve: Resolve): any {
+  const sig = e._fnValue;
+  delete e._fnValue;
+  if (!sig || !sig.params.some((p: any) => guarded(p, resolve))) return e;
+  const params = sig.params.map((p: any, i: number) => ({ name: `__a${i}`, ty: guarded(p, resolve) ? p.ty : null, sp: e.sp }));
+  const c: any = { k: "closure", params, body: { k: "call", f: e, args: params.map((p: any) => name(p.name, e.sp)), sp: e.sp, _sig: sig, _ty: sig.ret ? resolve(typeStr(sig.ret)) : "unknown" }, block: false, sp: e.sp, _ty: "closure" };
+  guardParams(c, resolve);
+  return c;
 }
 
 /** `place -= v` on u64/usize becomes `place = place - v`, with the parts of the place evaluated once. */
@@ -186,7 +207,7 @@ function rewriteExpr(e: any, boxed: Set<string>, resolve: Resolve): any {
       e.tail = rewrite(e.tail, scope, resolve);
       return e;
     }
-    case "closure": e.body = rewrite(e.body, without(boxed, (e.params ?? []).map((p: any) => p.name)), resolve); return e;
+    case "closure": guardParams(e, resolve); e.body = rewrite(e.body, without(boxed, (e.params ?? []).map((p: any) => p.name)), resolve); return e;
     case "match":
       e.scrut = go(e.scrut);
       for (const arm of e.arms ?? []) {

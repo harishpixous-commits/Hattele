@@ -239,7 +239,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
   0..=255. `u64`/`usize` subtraction that goes below zero traps in every mode too. An owned `Vec`,
   array or `Option` of a wider integer is checked element by element; through a reference, a `Map`
   or a tuple it is a type error. `&mut` arguments need exactly the parameter's integer type. Mixed
-  arithmetic, `min` and `max` have the wider type. Use `as` to truncate on purpose.
+  arithmetic, `min` and `max` have the wider type. Closures, and functions used as values, check
+  the declared types of their own parameters. Use `as` to truncate on purpose.
 - Integer `as` casts truncate/wrap to the target width (i64/usize wrap in the ±2⁵³ envelope);
   float→int truncates; char↔int uses codepoints; anything→`str` uses display formatting.
 - Closures capture by value, except variables declared `mut` or assigned, which are

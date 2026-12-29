@@ -1,5 +1,6 @@
 struct Q { b: u8, c: usize }
 fn big(a: i64) -> u8 { let x: u8 = a; x }
+fn big8(a: u8) -> i64 { a }
 fn sub(a: u64, b: u64) -> u64 { a - b }
 fn ret(a: i64) -> u8 { if a > 0 { a } else { 0 } }
 fn take(a: u8) -> i64 { 1000 - (a as i64) }
@@ -25,6 +26,12 @@ fn main() {
     if k == 15 { let o: Option<u8> = Some(id(k * 100)); println!("{:?}", o); }
     if k == 16 { let r: Vec<usize> = (w..4).collect(); println!("{:?}", r); }
     if k == 17 { let nums = vec![1, 2, 3]; let r: Vec<usize> = (0..4).collect(); println!("{} {:?}", total(nums), r); }
+    let g = |b: u8, r: i64| b; let h = big8;
+    if k == 18 { println!("{}", g(id(k * 100), 1)); }
+    if k == 19 { println!("{}", h(id(k * 100))); }
+    if k == 20 { println!("{:?}", vec![1, id(k * 100)].iter().map(big8).collect()); }
+    if k == 21 { println!("{:?}", vec![1, id(k * 100)].iter().map(|b: u8| b).collect()); }
+    if k == 22 { println!("{} {} {:?}", g(200, 1), h(255), vec![1, 2].iter().map(big8).collect()); }
     println!("end {} {:?}", u, q);
 }
 fn mk(a: i64) -> Vec<i64> { vec![a] }

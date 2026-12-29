@@ -686,7 +686,7 @@ export class Checker {
         else if (this.findVariant(e.name)) {
           const f = this.findVariant(e.name)!;
           ty = f.enumName === "Option" ? "Option<unknown>" : f.enumName === "Result" ? "Result<unknown, unknown>" : f.enumName;
-        } else if (this.fns.has(e.name) || this.methodsHas(e.name)) ty = "closure";
+        } else if (this.fns.has(e.name) || this.methodsHas(e.name)) { ty = "closure"; e._fnValue = this.fns.get(e.name); }
         else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "py_call", "py_run", "npm_call", "sleep_async", "http_get_async", "http_post_async", "serve_ws", "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close"].includes(e.name)) ty = "closure";
         else {
           this.error(`cannot find value \`${e.name}\` in this scope`, e.sp, "unknown-name");
@@ -703,7 +703,7 @@ export class Checker {
           const pre = e.parts.length > 1 ? e.parts[e.parts.length - 2] : f.enumName;
           const en = this.enums.get(pre) ? pre : f.enumName;
           ty = en === "Option" ? "Option<unknown>" : en === "Result" ? "Result<unknown, unknown>" : en;
-        } else if (this.fns.has(e.parts.join("::")) || this.fns.has(last)) ty = "closure";
+        } else if (this.fns.has(e.parts.join("::")) || this.fns.has(last)) { ty = "closure"; e._fnValue = this.fns.get(e.parts.join("::")) ?? this.fns.get(last); }
         else if (prefix === "self" || prefix === "Self") ty = "unknown";
         else ty = "unknown";
         break;
@@ -1155,7 +1155,8 @@ export class Checker {
     // variable function value / unknown callee
     if (f.k === "name" || f.k === "path") {
       let isVar = false;
-      if (f.k === "name") isVar = !!this.lookup(scopes, f.name);
+      const local = f.k === "name" ? this.lookup(scopes, f.name) : null;
+      if (local) { isVar = true; local.used = true; }
       if (!isVar) {
         // associated functions on tuple structs etc.: Type::new
         const parts = f.k === "path" ? f.parts : [f.name];
