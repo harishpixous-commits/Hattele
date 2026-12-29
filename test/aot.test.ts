@@ -143,6 +143,12 @@ describe("AOT native backend (rustc)", () => {
       expect(findRlibs(cache)).toEqual(rlibs1);
       expect(rlibs1.map((p) => statSync(p).mtimeMs)).toEqual(mtimes);
       expect(spawnSync(exe, [], { encoding: "utf8" }).stdout).toBe("42\n");
+      // Old prelude builds are pruned: the current one plus the newest four others stay.
+      for (let i = 0; i < 6; i++) mkdirSync(join(cache, `old-${i}`));
+      const r2b = build({ HATTELE_AOT_CACHE: cache }, exe);
+      expect(r2b.status).toBe(0);
+      expect(readdirSync(cache).filter((n) => statSync(join(cache, n)).isDirectory()).length).toBe(5);
+      expect(existsSync(rlibs1[0])).toBe(true);
       // HATTELE_NO_CACHE=1: single-file build, no cache writes.
       const out2 = join(dir, "nocache-" + exeName);
       const r3 = build({ HATTELE_AOT_CACHE: stale, HATTELE_NO_CACHE: "1" }, out2);

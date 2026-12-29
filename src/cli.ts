@@ -705,6 +705,20 @@ function rustcVersion(found: RustcInfo): string {
   } catch { return "unknown"; }
 }
 
+const RLIB_CACHE_KEEP = 4;
+/** Keep the prelude cache small: the current entry and the newest few others (older Hattele versions). */
+function pruneRustPreludeCache(cacheRoot: string, keepKey: string): void {
+  try {
+    const others = readdirSync(cacheRoot, { withFileTypes: true }).filter((e) => e.isDirectory() && e.name !== keepKey);
+    if (others.length <= RLIB_CACHE_KEEP) return;
+    const aged = others.map((e) => { let m = 0; try { m = statSync(join(cacheRoot, e.name)).mtimeMs; } catch { /* gone */ } return { name: e.name, m }; });
+    aged.sort((a, b) => b.m - a.m);
+    for (const e of aged.slice(RLIB_CACHE_KEEP)) {
+      try { rmSync(join(cacheRoot, e.name), { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  } catch { /* best effort */ }
+}
+
 // Compile the Rust prelude once into a cached rlib keyed by rustc version,
 // target triple, panic mode and prelude source. Later builds link against it.
 function ensureRustPreludeRlib(found: RustcInfo, prelude: string, libSource: string, triple: string | null | undefined, panicAbort: boolean): string | null {
@@ -712,7 +726,7 @@ function ensureRustPreludeRlib(found: RustcInfo, prelude: string, libSource: str
   const key = sha256(["v1", rustcVersion(found), triple ?? "host", panicAbort ? "abort" : "unwind", prelude].join("\n"));
   const dir = join(cacheRoot, key);
   const rlib = join(dir, "libht_prelude.rlib");
-  if (existsSync(rlib)) return rlib;
+  if (existsSync(rlib)) { pruneRustPreludeCache(cacheRoot, key); return rlib; }
   try {
     mkdirSync(dir, { recursive: true });
     const srcFile = join(dir, "ht_prelude.rs");
@@ -732,7 +746,9 @@ function ensureRustPreludeRlib(found: RustcInfo, prelude: string, libSource: str
       return null;
     }
     try { renameSync(tmpRlib, rlib); } catch { try { rmSync(tmpRlib, { force: true }); } catch { /* another build won */ } }
-    return existsSync(rlib) ? rlib : null;
+    if (!existsSync(rlib)) return null;
+    pruneRustPreludeCache(cacheRoot, key);
+    return rlib;
   } catch { return null; }
 }
 
