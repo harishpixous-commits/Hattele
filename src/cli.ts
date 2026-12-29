@@ -2834,15 +2834,13 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
       return { stdout: vm.stdout, stderr: vm.stderr, exitCode: null, trap: String(e?.message ?? e), ms: Math.round((performance.now() - s0) * 100) / 100, mem: vm.memStats() };
     }
   };
-  let parityVmRaw: (CaseRun & { ms: number; mem: any }) | null = null;
-  let parityInput = opts.input ?? "";
+  let parityRuns: { name: string; input: string; args: string[]; raw: CaseRun & { ms: number; mem: any } }[] = [];
   if (opts.cases) {
     if (!canRun) {
       stages.cases = { ...skipped(res.bundle ? "verification/compile gate failed" : "no bundle"), total: opts.cases.length };
     } else {
       const rawRuns = opts.cases.map((c) => runVM(c.input ?? "", c.args ?? []));
-      parityVmRaw = rawRuns[0] ?? null;
-      parityInput = opts.cases[0]?.input ?? "";
+      parityRuns = opts.cases.map((c, i) => ({ name: c.name, input: c.input ?? "", args: c.args ?? [], raw: rawRuns[i] }));
       const results = opts.cases.map((c, i) => {
         const graded = evaluateCase(c, rawRuns[i]);
         const so = truncateText(graded.stdout);
@@ -2857,7 +2855,7 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
       stages.run = skipped(res.bundle ? "verification/compile gate failed" : "no bundle");
     } else {
       const raw = runVM(opts.input ?? "", opts.args ?? []);
-      parityVmRaw = raw;
+      parityRuns = [{ name: "run", input: opts.input ?? "", args: opts.args ?? [], raw }];
       const so = truncateText(raw.stdout);
       const se = truncateText(raw.stderr);
       stages.run = {
@@ -2871,7 +2869,7 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
     }
   }
   if (opts.native) {
-    if (!canRun || !parityVmRaw || !res.program || !res.checker) {
+    if (!canRun || !parityRuns.length || !res.program || !res.checker) {
       stages.parity = skipped("no runnable VM result to compare");
     } else {
       try {
@@ -2881,16 +2879,41 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
         mkdirSync(dir, { recursive: true });
         const file2 = join(dir, `${sha256(js)}.mjs`);
         if (!existsSync(file2)) writeFileSync(file2, js);
-        const r = spawnSync(runBunCmd(), ["run", file2], { input: parityInput, encoding: "utf8", timeout: timeoutMs + 10000 });
-        const nativeStdout = String(r.stdout ?? "");
-        const pass = r.status === 0 && !parityVmRaw.trap && normalizeStdout(nativeStdout) === normalizeStdout(parityVmRaw.stdout);
+        // The native run gets the same sandbox env as the VM run.
+        const env: Record<string, string | undefined> = {
+          ...process.env,
+          HATTELE_DENY_NET: "1", HATTELE_DENY_FS_WRITE: "1", HATTELE_DENY_EXEC: "1",
+          ...(opts.denyFs ? { HATTELE_DENY_FS: "1" } : {}),
+        };
+        const nativeTimeout = timeoutMs + 10000;
+        const rows = parityRuns.map((p) => {
+          const r = spawnSync(runBunCmd(), ["run", file2, ...p.args], { input: p.input, encoding: "utf8", timeout: nativeTimeout, env });
+          const nativeStdout = String(r.stdout ?? "");
+          const timedOut = !!(r.error && (r.error as any).code === "ETIMEDOUT");
+          const failures: string[] = [];
+          if (p.raw.trap) failures.push(`vm trapped: ${p.raw.trap}`);
+          if (timedOut) failures.push(`native timed out after ${nativeTimeout}ms`);
+          else if (r.error) failures.push(`native run error: ${String((r.error as any).message ?? r.error)}`);
+          if (!p.raw.trap && !timedOut && r.status !== p.raw.exitCode) failures.push(`native exit code ${r.status} != vm exit code ${p.raw.exitCode}`);
+          if (!p.raw.trap && normalizeStdout(nativeStdout) !== normalizeStdout(p.raw.stdout)) failures.push("native stdout differs from VM stdout");
+          return {
+            name: p.name,
+            pass: failures.length === 0,
+            vmStdout: truncateText(p.raw.stdout).text,
+            nativeStdout: truncateText(nativeStdout).text,
+            nativeExitCode: r.status ?? null,
+            failures,
+          };
+        });
+        const pass = rows.every((r) => r.pass);
         stages.parity = {
           pass,
-          vmStdout: truncateText(parityVmRaw.stdout).text,
-          nativeStdout: truncateText(nativeStdout).text,
-          nativeExitCode: r.status ?? null,
-          ...(r.error ? { error: String((r.error as any).message ?? r.error) } : {}),
-          failures: pass ? [] : [!parityVmRaw.trap ? null : `vm trapped: ${parityVmRaw.trap}`, r.status !== 0 ? `native exit code ${r.status}` : null, normalizeStdout(nativeStdout) !== normalizeStdout(parityVmRaw.stdout) ? "native stdout differs from VM stdout" : null].filter(Boolean),
+          checked: rows.length,
+          vmStdout: rows[0].vmStdout,
+          nativeStdout: rows[0].nativeStdout,
+          nativeExitCode: rows[0].nativeExitCode,
+          cases: rows,
+          failures: rows.flatMap((r) => r.failures.map((f) => (rows.length > 1 ? `${r.name}: ${f}` : f))),
         };
       } catch (e: any) {
         stages.parity = { pass: false, error: String(e?.message ?? e) };
@@ -2954,7 +2977,11 @@ async function cmdHarness(flags: Flags, files: string[]): Promise<number> {
   let inputText: string | undefined;
   if (flags.input) {
     try { inputText = readFileSync(flags.input, "utf8"); }
-    catch (e: any) { process.stderr.write(`hattele harness: cannot read --input file: ${e.message}\n`); return 2; }
+    catch (e: any) {
+      if (flags.json) console.log(JSON.stringify({ ok: false, error: `cannot read --input file: ${e.message}` }));
+      else process.stderr.write(`hattele harness: cannot read --input file: ${e.message}\n`);
+      return 2;
+    }
   }
   const { report, exitCode } = await runHarnessReport({
     files, cases, input: inputText, args: flags.args,
@@ -2989,8 +3016,9 @@ async function cmdHarness(flags: Flags, files: string[]): Promise<number> {
     const p = report.stages.parity;
     console.log(`  parity   ${tag(p)}${p.failures?.length ? ` (${p.failures.join("; ")})` : p.error ? ` (${p.error})` : ""}`);
   }
-  if (report.stages.bench?.compileAvgMs !== undefined) {
-    console.log(`  bench    SKIP (compile avg ${report.stages.bench.compileAvgMs}ms over ${report.stages.bench.iterations})`);
+  if (report.stages.bench) {
+    const b = report.stages.bench;
+    console.log(`  bench    ${tag(b)}${b.compileAvgMs !== undefined ? ` (compile avg ${b.compileAvgMs}ms over ${b.iterations})` : ` (${b.reason ?? b.error ?? ""})`}`);
   }
   console.log(`verdict: ${report.ok ? "PASS" : "FAIL"}${report.failures.length ? ` (failed stages: ${report.failures.join(", ")})` : ""} [${report.durationMs}ms]`);
   return exitCode;
@@ -3077,7 +3105,7 @@ function buildSchema(): any {
       description: "Single agent evaluation loop returning one structured verdict {ok, verdict, failures[], stages{compile,verify,mem,run|cases,parity?,bench?}}.",
       surfaces: ["CLI: hattele harness <file.ht> [--cases cases.json] [--input in.txt] [--native] [--bench] [--strict] [--lenient] [limits] [--json]", "daemon: hattele serve method 'harness' {source|path, cases?, input?, args?, native?, bench?, strict?, lenient?, release?, timeoutMs?, maxSteps?, maxMemoryBytes?}", "MCP: hattele_harness tool (same arguments)"],
       caseFormat: "[{name?, input?, args?, expectedStdout?, expectedExitCode?}] — stdout compared after CRLF/trailing-newline normalization; a runtime trap always fails the case; the harness continues with remaining cases.",
-      stages: ["compile (ok, hash, diagnostics[{line,column,severity,message,code}], fixableDiagnostics)", "verify (summary{proved,failed,unknown,total}, failed[])", "mem (smart-memory totals + suggestions)", "run (single sandboxed VM run: exitCode, stdout, trap?, memStats)", "cases (per-case input/args grading + memStats)", "parity (optional --native: JS-backend stdout == VM stdout)", "bench (optional --bench: warm compile average)"],
+      stages: ["compile (ok, hash, diagnostics[{line,column,severity,message,code}], fixableDiagnostics)", "verify (summary{proved,failed,unknown,total}, failed[])", "mem (smart-memory totals + suggestions)", "run (single sandboxed VM run: exitCode, stdout, trap?, memStats)", "cases (per-case input/args grading + memStats)", "parity (optional --native: JS-backend stdout and exit code == VM for every case, with the same input/args and the same sandbox env)", "bench (optional --bench: warm compile average)"],
       sandboxDefaults: { timeoutMs: 5000, maxSteps: 5000000, maxMemoryBytes: 67108864, capabilities: "deny-net, deny-exec, deny-fs-write (fs reads allowed)" },
     },
     effects: ["fs", "net", "exec"],

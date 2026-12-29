@@ -181,6 +181,27 @@ describe("hattele harness CLI", () => {
     expect(typeof j.stages.bench.compileAvgMs).toBe("number");
   }, 120000);
 
+  test("--native parity checks every case with args and exit codes", () => {
+    const dir = tmpDir();
+    const file = join(dir, "args.ht");
+    const cases = join(dir, "cases.json");
+    writeFileSync(file, `fn main() {\n  let a = args();\n  let n = int(input());\n  if n == 0 { exit(3); }\n  println!("{} {}", a[0], n * 2);\n}\n`);
+    writeFileSync(cases, JSON.stringify([
+      { name: "two", input: "2\n", args: ["hello"], expectedStdout: "hello 4\n" },
+      { name: "exit3", input: "0\n", expectedExitCode: 3 },
+    ]));
+    try {
+      const r = spawnCli(["harness", file, "--cases", cases, "--native", "--json"], dir);
+      expect(r.status).toBe(0);
+      const j = JSON.parse(r.stdout);
+      expect(j.ok).toBe(true);
+      expect(j.stages.parity.pass).toBe(true);
+      expect(j.stages.parity.checked).toBe(2);
+      expect(j.stages.parity.cases.map((c: any) => c.pass)).toEqual([true, true]);
+      expect(j.stages.parity.cases[1].nativeExitCode).toBe(3);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 120000);
+
   test("human output prints stage verdict", () => {
     const r = spawnCli(["harness", DEMO, "--cases", DEMO_CASES]);
     expect(r.status).toBe(0);

@@ -351,8 +351,9 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   [--max-memory SIZE] [--json]`): Hattele's single agent evaluation loop.
   One run executes compile → verify → smart-memory analysis → sandboxed VM
   execution (single-shot via `--input`/args, or case-based via `--cases`) →
-  optional native-backend parity (`--native`: JS-backend stdout must equal VM
-  stdout) → optional compile bench (`--bench`), and returns one structured
+  optional native-backend parity (`--native`: for every case, the JS-backend
+  run with the same input/args and the same sandbox env must match the VM
+  stdout and exit code) → optional compile bench (`--bench`), and returns one structured
   verdict `{ok, verdict, failures[], hash, durationMs, limits{timeoutMs,
   maxSteps, maxMemoryBytes}, stages{compile,verify,mem,run|cases,parity?,bench?}}`.
   Exit code is 0 iff no stage failed (skipped stages never fail the verdict).
