@@ -78,6 +78,8 @@ export function buildCertificate(opts: {
   summary: Certificate["summary"];
   hatteleVersion: string;
   signKey?: string;
+  /** false when the program did not compile: no obligations is not the same as proved. */
+  compileOk?: boolean;
 }): Certificate {
   const cert: Certificate = {
     format: CERT_FORMAT,
@@ -85,7 +87,7 @@ export function buildCertificate(opts: {
     verifyCacheVersion: VERIFY_CACHE_VERSION,
     sourceHash: opts.sourceHash,
     summary: { ...opts.summary },
-    complete: opts.summary.failed === 0 && opts.summary.unknown === 0,
+    complete: opts.compileOk !== false && opts.summary.failed === 0 && opts.summary.unknown === 0,
     obligations: certificateObligations(opts.obligations),
   };
   if (opts.signKey) {
@@ -96,17 +98,18 @@ export function buildCertificate(opts: {
 
 export function verifyCertificate(
   cert: any,
-  expected: { sourceHash: string; obligations: Obligation[]; summary: Certificate["summary"] },
+  expected: { sourceHash: string; obligations: Obligation[]; summary: Certificate["summary"]; compileOk?: boolean },
   signKey?: string,
 ): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
   if (!cert || typeof cert !== "object") return { ok: false, problems: ["certificate is not an object"] };
   if (cert.format !== CERT_FORMAT) problems.push(`unsupported certificate format: ${String(cert.format)}`);
+  if (cert.verifyCacheVersion !== VERIFY_CACHE_VERSION) problems.push(`certificate was issued by verifier version ${String(cert.verifyCacheVersion)}, current version is ${VERIFY_CACHE_VERSION} (re-run verification)`);
   if (cert.sourceHash !== expected.sourceHash) problems.push("source hash mismatch (certificate was issued for different source bytes)");
   const wantObs = certificateObligations(expected.obligations);
   if (canonicalJson(cert.obligations ?? []) !== canonicalJson(wantObs)) problems.push("obligation ledger mismatch (statuses or messages differ from a fresh verification)");
   if (canonicalJson(cert.summary ?? {}) !== canonicalJson(expected.summary)) problems.push("summary mismatch");
-  const wantComplete = expected.summary.failed === 0 && expected.summary.unknown === 0;
+  const wantComplete = expected.compileOk !== false && expected.summary.failed === 0 && expected.summary.unknown === 0;
   if (cert.complete !== wantComplete) problems.push("completeness flag mismatch");
   if (cert.hmacSha256 !== undefined) {
     if (!signKey) {

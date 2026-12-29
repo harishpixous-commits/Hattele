@@ -2,7 +2,7 @@
 // Hattele CLI & agent daemon.
 //   hattele run <file.ht> [--release] [--no-verify] [--strict] [-- args...]
 //   hattele check <files...> [--json] [--strict]
-//   hattele verify <file.ht> [--json]
+//   hattele verify <file.ht> [--json] [--cert-out cert.json] [--check-cert cert.json]
 //   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--ssr] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; web --ssr: SSR server + client; wasm: WASI binary)
 //   hattele dev <file.ht> [--port 3000] [--host 127.0.0.1] [--no-ssr]   (SSR + hydration + live-reload dev server for Hattele UI apps)
 //   hattele fmt <file.ht | -> [--check]
@@ -29,6 +29,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
   return m.transpile;
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
+import { buildCertificate, verifyCertificate, sourceHashOf } from "./certify.ts";
 import { cpSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { serveHttp, serveStdio, type McpServer } from "./mcp.ts";
 import { basename, dirname, join, resolve, extname, relative, sep } from "node:path";
@@ -631,7 +632,20 @@ function cmdVerify(flags: Flags, files: string[]): number {
   if (!files.length) { process.stderr.write("hattele verify: missing file\n"); return 2; }
   let res: CompileResult;
   try { res = compileFiles(files, { release: flags.release }); }
-  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  catch (e: any) {
+    process.stderr.write(`error: ${e.message}\n`);
+    if (flags.certOut) {
+      // Parse failure: still write a certificate, marked incomplete, bound to what was on disk.
+      let text = "";
+      try { text = files.map((f) => readFileSync(f, "utf8")).join("\n"); } catch { /* unreadable */ }
+      try {
+        const cert = buildCertificate({ sourceHash: sourceHashOf(text), obligations: [], summary: obligationSummary([]), hatteleVersion: VERSION, signKey: process.env.HATTELE_CERT_KEY || undefined, compileOk: false });
+        writeFileSync(flags.certOut, JSON.stringify(cert, null, 2) + "\n");
+        console.log(`wrote certificate ${flags.certOut} (incomplete, 0 obligations)`);
+      } catch { /* writing is best effort here; the compile error is the reason for exit 1 */ }
+    }
+    return 1;
+  }
   const file = files[0];
   const summary = obligationSummary(res.obligations);
   if (flags.json) {
@@ -648,6 +662,31 @@ function cmdVerify(flags: Flags, files: string[]): number {
       for (const o of obs) console.log(`  ${o.status === "proved" ? "✓" : o.status === "failed" ? "✗" : "?"} [${o.kind}] line ${o.line}: ${o.msg}`);
     }
     console.log(`verification: ${summary.proved} proved, ${summary.failed} failed, ${summary.unknown} unknown`);
+  }
+  const sourceHash = sourceHashOf(res.source ?? "");
+  const compileOk = res.ok && !res.parseError;
+  const certKey = process.env.HATTELE_CERT_KEY || undefined;
+  if (flags.certOut) {
+    const cert = buildCertificate({ sourceHash, obligations: res.obligations, summary, hatteleVersion: VERSION, signKey: certKey, compileOk });
+    try {
+      writeFileSync(flags.certOut, JSON.stringify(cert, null, 2) + "\n");
+      console.log(`wrote certificate ${flags.certOut} (${cert.complete ? "complete" : "incomplete"}, ${cert.obligations.length} obligations${cert.hmacSha256 ? ", HMAC-signed" : ""})`);
+    } catch (e: any) {
+      process.stderr.write(`hattele verify: cannot write certificate: ${e?.message ?? e}\n`);
+      return 1;
+    }
+  }
+  if (flags.certCheck) {
+    let cert: any;
+    try { cert = JSON.parse(readFileSync(flags.certCheck, "utf8").replace(/^\uFEFF/, "")); }
+    catch (e: any) {
+      process.stderr.write(`hattele verify: cannot read certificate ${flags.certCheck}: ${e?.message ?? e}\n`);
+      return 1;
+    }
+    const v = verifyCertificate(cert, { sourceHash, obligations: res.obligations, summary, compileOk }, certKey);
+    if (v.ok) console.log(`certificate ok: ${flags.certCheck} matches a fresh verification (${cert.obligations?.length ?? 0} obligations)`);
+    else for (const p of v.problems) process.stderr.write(`certificate problem: ${p}\n`);
+    if (!v.ok) return 1;
   }
   return res.ok && summary.failed === 0 ? 0 : 1;
 }
@@ -3002,7 +3041,7 @@ function buildSchema(): any {
       { name: "audit", synopsis: "hattele audit [--json]  (check deps exist, are version-pinned, and match hattele.lock)" },
       { name: "watch", synopsis: "hattele watch <file.ht> [--run] [--interval ms]  (re-check/re-run on file change)" },
       { name: "check", synopsis: "hattele check <files...> [--json] [--strict] [--parallel]" },
-      { name: "verify", synopsis: "hattele verify <file.ht> [--json]" },
+      { name: "verify", synopsis: "hattele verify <file.ht> [--json] [--cert-out cert.json] [--check-cert cert.json]  (--cert-out writes a proof certificate of every obligation; --check-cert compares one against a fresh verification, HMAC key via HATTELE_CERT_KEY)" },
       { name: "test", synopsis: "hattele test <files...> [--native] [--json] [--coverage]" },
       { name: "fuzz", synopsis: "hattele fuzz <file> [--runs N] [--seed N] [--json]" },
       { name: "fmt", synopsis: "hattele fmt <file.ht|-> [--check]" },
@@ -3363,7 +3402,7 @@ const HELP = `Hattele ${VERSION} — Rust-like systems language with mathematica
 Usage:
   hattele run <file.ht> [--release] [--strict] [--no-verify] [--native] [--input file] [-- args...]   (--native: JIT backend)
   hattele check <files...> [--json] [--strict]
-  hattele verify <file.ht> [--json]
+  hattele verify <file.ht> [--json] [--cert-out cert.json] [--check-cert cert.json]
   hattele build <file.ht> -o <out> [--exe] [--aot] [--target js|rust|browser|web|wasm] [--ssr] [--triple T] [--release]   (--exe: JS bundle; --aot: rustc native; browser: library module; web: browser UI app; web --ssr: SSR server + client; wasm: WASI binary)
   hattele dev <file.ht> [--port 3000] [--host 127.0.0.1] [--no-ssr]   (SSR + hydration + live-reload dev server for Hattele UI apps)
   hattele fmt <file.ht | -> [--check]

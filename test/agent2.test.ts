@@ -407,6 +407,33 @@ describe("shift interval bounds (exact arithmetic, no JS 32-bit <<)", () => {
 });
 
 describe("proof certificates", () => {
+  test("hattele verify --cert-out writes one and --check-cert detects drift, tampering and a forgotten key", () => {
+    const dir = tmpDir();
+    const file = join(dir, "a.ht"), cert = join(dir, "cert.json");
+    const cli = join(import.meta.dir, "..", "src", "cli.ts");
+    const runCli = (args: string[], env: Record<string, string> = {}) => spawnSync(process.execPath, ["run", cli, ...args], { encoding: "utf8", env: { ...process.env, ...env } });
+    try {
+      writeFileSync(file, "fn f(x: i64) -> i64 requires { x >= 0 && x < 100 } { x + 1 }\nfn main() { println!(\"{}\", f(3)); }\n");
+      const made = runCli(["verify", file, "--cert-out", cert], { HATTELE_CERT_KEY: "k" });
+      expect(made.status).toBe(0);
+      expect(made.stdout).toContain("wrote certificate");
+      expect(made.stdout).toContain("HMAC-signed");
+      const fresh = runCli(["verify", file, "--check-cert", cert], { HATTELE_CERT_KEY: "k" });
+      expect(fresh.status).toBe(0);
+      expect(fresh.stdout).toContain("certificate ok");
+      expect(runCli(["verify", file, "--check-cert", cert], { HATTELE_CERT_KEY: "other" }).stderr).toContain("HMAC");
+      expect(runCli(["verify", file, "--check-cert", cert], { HATTELE_CERT_KEY: "" }).stderr).toContain("HATTELE_CERT_KEY");
+      writeFileSync(file, "fn f(x: i64) -> i64 requires { x >= 0 && x < 100 } { x + 2 }\nfn main() { println!(\"{}\", f(3)); }\n");
+      expect(runCli(["verify", file, "--check-cert", cert], { HATTELE_CERT_KEY: "k" }).stderr).toContain("source hash mismatch");
+      writeFileSync(cert, readFileSync(cert, "utf8").replace('"proved"', '"failed"'));
+      expect(runCli(["verify", file, "--check-cert", cert], { HATTELE_CERT_KEY: "k" }).status).toBe(1);
+      // A file that does not parse gets an incomplete certificate, never a complete one.
+      writeFileSync(file, "fn broken( {");
+      const bad = runCli(["verify", file, "--cert-out", cert]);
+      expect(bad.status).toBe(1);
+      expect(JSON.parse(readFileSync(cert, "utf8")).complete).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 30000);
   test("build + verify round-trip, tamper and source-drift detection, HMAC", async () => {
     const { compileSource } = await import("../src/cli.ts");
     const { buildCertificate, sourceHashOf, verifyCertificate } = await import("../src/certify.ts");

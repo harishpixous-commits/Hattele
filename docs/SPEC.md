@@ -275,6 +275,10 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   `--json` emits `{ok, diagnostics[{file,line,column,severity,message,code}], obligations, summary, hash, functions, compileMs}`.
 - `run`: like check, then executes; program exit code propagates (`exit(n)`, trap → 1).
   `--release` strips contracts/`prove!` and wraps overflow. `--no-verify` skips the gate.
+- `verify --cert-out cert.json` writes a proof certificate (format `hattele-proof-certificate/1`):
+  source SHA-256, verifier version, every obligation with status and message, summary and
+  completeness (HMAC-SHA256 when `HATTELE_CERT_KEY` is set). `--check-cert cert.json`
+  compares a certificate with a fresh verification and exits 1 on any mismatch.
 - `build`: writes a `.htb` bytecode bundle (JSON); `--target js` writes transpiled
   JS; `--exe` writes a standalone binary from the transpiled JS (Bun-compiled).
 - `run --native`: transpiles to JS and executes it under Bun/Node (release
