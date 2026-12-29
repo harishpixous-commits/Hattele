@@ -2600,7 +2600,35 @@ function __cast(v, t) {
 }
 const __METHODS = {};
 function __reg(k, f) { __METHODS[k] = f; }
-function __cmpVal(a, b) { if (a === b) return 0; if (typeof a === "number" && typeof b === "number") return a < b ? -1 : 1; if (typeof a === "string" && typeof b === "string") return a < b ? -1 : 1; const sa = __disp(a), sb = __disp(b); return sa < sb ? -1 : sa > sb ? 1 : 0; }
+function __cmpStr(a, b) {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    let x = a.charCodeAt(i), y = b.charCodeAt(i);
+    if (x === y) continue;
+    if (x >= 0xd800 && y >= 0xd800) { x = x < 0xe000 ? x + 0x2000 : x - 0x800; y = y < 0xe000 ? y + 0x2000 : y - 0x800; }
+    return x < y ? -1 : 1;
+  }
+  return Math.sign(a.length - b.length);
+}
+const __rank = { None: 0, Some: 1, Ok: 0, Err: 1 };
+function __cmpVal(a, b) {
+  if (a === b) return 0;
+  if (typeof a === "number") return a < b ? -1 : a > b ? 1 : a === a ? (b === b ? 0 : -1) : b === b ? 1 : 0;
+  if (typeof a === "string") return __cmpStr(a, b);
+  if (typeof a === "boolean") return a ? 1 : -1;
+  if (Array.isArray(a)) {
+    for (let i = 0; i < a.length && i < b.length; i++) { const c = __cmpVal(a[i], b[i]); if (c) return c; }
+    return Math.sign(a.length - b.length);
+  }
+  return a.$v === b.$v ? __cmpVal(a.a, b.a) : __rank[a.$v] - __rank[b.$v];
+}
+function __order(f, a, b) { const c = f(a, b); return typeof c === "number" ? c : c ? -1 : f(b, a) ? 1 : 0; }
+function __best(list, min, cmp) {
+  if (!list.length) return __variant("None");
+  let m = list[0];
+  for (let i = 1; i < list.length; i++) { const c = cmp(list[i], m); if (min ? c < 0 : c >= 0) m = list[i]; }
+  return __variant("Some", m);
+}
 function __gcd(a, b) { a = Math.abs(Math.trunc(a)); b = Math.abs(Math.trunc(b)); while (b) { const t = a % b; a = b; b = t; } return a; }
 function __mapMethod(m, args) {
   switch (m) {
@@ -2687,19 +2715,18 @@ function __callm(o, m, ...args) {
     case "map": if (vn === "Some" || vn === "Ok") return __variant(vn, args[0](o.a[0])); if (vn === "None" || vn === "Err") return o; return (Array.isArray(o) ? o : [...o]).map(args[0]);
     case "filter": return o.filter(args[0]);
     case "fold": { let acc = args[0]; for (const x of o) acc = args[1](acc, x); return acc; }
-    case "reduce": { if (!o.length) throw new Error("reduce of an empty collection"); let acc = o[0]; for (let i = 1; i < o.length; i++) acc = args[0](acc, o[i]); return acc; }
+    case "reduce": { if (!o.length) return __variant("None"); let acc = o[0]; for (let i = 1; i < o.length; i++) acc = args[0](acc, o[i]); return __variant("Some", acc); }
     case "sum": return o.reduce(function (a, x) { return a + (typeof x === "number" ? x : 0); }, 0);
     case "count": return __len(o);
     case "find": { const f = o.find(args[0]); return f === undefined ? __variant("None") : __variant("Some", f); }
     case "any": return o.some(args[0]);
     case "all": return o.every(args[0]);
-    case "min": if (Array.isArray(o)) { if (!o.length) return __variant("None"); let mm = o[0]; for (const x of o) if (x < mm) mm = x; return mm; } return Math.min(Number(o), Number(args[0]));
-    case "max": if (Array.isArray(o)) { if (!o.length) return __variant("None"); let mm = o[0]; for (const x of o) if (x > mm) mm = x; return mm; } return Math.max(Number(o), Number(args[0]));
-    case "min_by": case "max_by": { if (!o.length) return __variant("None"); let best = o[0]; for (const x of o) { const c = args[0](x, best); if (m === "min_by" ? c < 0 : c > 0) best = x; } return best; }
+    case "min": case "max": if (Array.isArray(o)) return __best(o, m === "min", __cmpVal); if (typeof o === "string") return (__cmpStr(o, args[0]) <= 0) === (m === "min") ? o : args[0]; return m === "min" ? Math.min(o, args[0]) : Math.max(o, args[0]);
+    case "min_by": case "max_by": return __best(o, m === "min_by", function (a, b) { return __order(args[0], a, b); });
     case "dedup": { let w = 0; for (let i = 0; i < o.length; i++) { if (i === 0 || !__eq(o[i], o[w - 1])) o[w++] = o[i]; } o.length = w; return null; }
     case "bytes": { if (typeof o === "string") return __utf8Bytes(o); if (Array.isArray(o)) return [...o]; throw new Error("bytes() on an unsupported value"); }
     case "sort": o.sort(__cmpVal); return null;
-    case "sort_by": o.sort(function (a, b) { const c = args[0](a, b); return typeof c === "number" ? c : c ? -1 : 1; }); return null;
+    case "sort_by": o.sort(function (a, b) { return __order(args[0], a, b); }); return null;
     case "sort_by_key": { const keyed = o.map(function (x) { return [args[0](x), x]; }); keyed.sort(function (a, b) { return __cmpVal(a[0], b[0]); }); o.length = 0; o.push(...keyed.map(function (k) { return k[1]; })); return null; }
     case "reverse": o.reverse(); return null;
     case "retain": { for (let i = o.length - 1; i >= 0; i--) if (!args[0](o[i])) o.splice(i, 1); return null; }
@@ -2740,7 +2767,8 @@ function __callm(o, m, ...args) {
     case "saturating_mul": return Number(o) * Number(args[0]);
     case "saturating_div": return Math.trunc(Number(o) / Number(args[0]));
     case "saturating_neg": return -Number(o);
-    case "cmp": case "partial_cmp": return __cmpVal(o, args[0]);
+    case "cmp": return __cmpVal(o, args[0]);
+    case "partial_cmp": return o !== o || args[0] !== args[0] ? __variant("None") : __variant("Some", __cmpVal(o, args[0]));
     case "to_string": return __disp(o);
     case "as_str": return typeof o === "string" ? o : __disp(o);
     case "clone": case "to_owned": return Array.isArray(o) ? [...o] : (o && typeof o === "object" ? { ...o } : o);

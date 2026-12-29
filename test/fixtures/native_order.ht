@@ -1,0 +1,23 @@
+// One order for every type that has one: numbers, text by code point, tuples and options part by part.
+fn main() {
+    let v = vec![3, 1, 2, 3];
+    println!("{:?} {:?} {:?}", v.iter().max(), v.iter().min(), v.iter().reduce(|a, b| a + b));
+    let e: Vec<i64> = vec![];
+    println!("{:?} {:?} {:?} {:?}", e.iter().max(), e.iter().min(), e.iter().reduce(|a, b| a + b), e.iter().min_by(|a, b| a.cmp(b)));
+    let mut t = vec![(10, "b"), (9, "z"), (9, "a"), (1, "q")];
+    t.sort();
+    println!("{}", t.iter().map(|x| format!("{}{}", x.0, x.1)).join(" "));
+    let mut o = vec![Some(3), None, Some(1)];
+    o.sort();
+    println!("{:?} {}", o, t.iter().max_by(|a, b| a.0.cmp(b.0)).unwrap().1);
+    let mut w = vec![5, 2, 9, 2, 5];
+    w.sort_by(|a, b| a > b); // true: `a` goes first
+    println!("{:?} {:?}", w, w.iter().max_by(|a, b| a.cmp(b)).unwrap());
+    let mut s = vec!["😀", "\u{FFFD}", "a", "Z", "ab"];
+    s.sort();
+    println!("{:?} {} {}", s, "b".min("a"), "b".max("a"));
+    println!("{:?} {:?}", 1.5.partial_cmp(2.5), (-1.0).sqrt().partial_cmp(1.0));
+    let mut b = vec![true, false, true];
+    b.sort();
+    println!("{:?} {}", b, 7.min(3) + 7.max(9));
+}

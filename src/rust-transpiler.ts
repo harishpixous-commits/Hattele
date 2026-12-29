@@ -3974,7 +3974,7 @@ fn __cmp_val(a: &V, b: &V) -> i64 {
     if __is_num(a) && __is_num(b) {
         if matches!(a, V::Float(_)) || matches!(b, V::Float(_)) {
             let x = __as_f64(a); let y = __as_f64(b);
-            return if x < y { -1 } else if x > y { 1 } else { 0 };
+            return if x < y { -1 } else if x > y { 1 } else { x.is_nan() as i64 - y.is_nan() as i64 };
         }
         let x = __as_i64(a, 0); let y = __as_i64(b, 0);
         return if x < y { -1 } else if x > y { 1 } else { 0 };
@@ -3982,16 +3982,33 @@ fn __cmp_val(a: &V, b: &V) -> i64 {
     if let (V::Str(x), V::Str(y)) = (a, b) {
         return if x < y { -1 } else if x > y { 1 } else { 0 };
     }
-    let xs = __disp(a); let ys = __disp(b);
-    if xs < ys { -1 } else if xs > ys { 1 } else { 0 }
-}
-fn __cmp_from_call(v: &V) -> i64 {
-    match v {
-        V::Int(i) => *i,
-        V::Float(f) => if *f < 0.0 { -1 } else if *f > 0.0 { 1 } else { 0 },
-        V::Bool(b) => if *b { -1 } else { 1 },
-        _ => __cmp_val(v, &__intv(0)),
+    if let (V::Bool(x), V::Bool(y)) = (a, b) { return *x as i64 - *y as i64; }
+    if let (V::Arr(x), V::Arr(y)) = (a, b) { return __cmp_seq(&x.borrow(), &y.borrow()); }
+    if let (V::Obj(x), V::Obj(y)) = (a, b) {
+        let (x, y) = (x.borrow(), y.borrow());
+        let rank = |n: &str| (n == "Some" || n == "Err") as i64;
+        return if x.name == y.name { __cmp_seq(&x.items, &y.items) } else { rank(&x.name) - rank(&y.name) };
     }
+    0
+}
+fn __cmp_seq(a: &[V], b: &[V]) -> i64 {
+    for (x, y) in a.iter().zip(b) { let c = __cmp_val(x, y); if c != 0 { return c; } }
+    a.len().cmp(&b.len()) as i64
+}
+// What a comparison closure says: a number, or "a comes before b" as a bool.
+fn __cmp_from_call(f: &V, a: &V, b: &V) -> i64 {
+    match __call_value(f, vec![a.clone(), b.clone()]) {
+        V::Bool(true) => -1,
+        V::Bool(false) => __truthy(&__call_value(f, vec![b.clone(), a.clone()])) as i64,
+        c => __cmp_val(&c, &__intv(0)),
+    }
+}
+// The first smallest or, like Rust, the last largest element.
+fn __best(items: Vec<V>, min: bool, cmp: &dyn Fn(&V, &V) -> i64) -> V {
+    let mut it = items.into_iter();
+    let mut m = match it.next() { Some(x) => x, None => return __opt_none() };
+    for x in it { let c = cmp(&x, &m); if if min { c < 0 } else { c >= 0 } { m = x; } }
+    __opt_some(m)
 }
 fn __arr_snapshot(v: &V, line: i64) -> Vec<V> {
     match v {
@@ -4497,11 +4514,11 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
         }
         "reduce" => {
             let items = __arr_snapshot(recv, line);
-            if items.is_empty() { __trap("reduce of an empty collection", line); }
+            if items.is_empty() { return __opt_none(); }
             let f = arg(0);
             let mut acc = items[0].clone();
             for x in items.into_iter().skip(1) { acc = __call_value(&f, vec![acc, x]); }
-            acc
+            __opt_some(acc)
         }
         "sum" => {
             let items = __arr_snapshot(recv, line);
@@ -4533,15 +4550,10 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
         }
         "min" | "max" => {
             if let V::Arr(_) = recv {
-                let items = __arr_snapshot(recv, line);
-                if items.is_empty() { __opt_none() } else {
-                    let mut best = items[0].clone();
-                    for x in items.into_iter().skip(1) {
-                        let c = __cmp_val(&x, &best);
-                        if (name == "min" && c < 0) || (name == "max" && c > 0) { best = x; }
-                    }
-                    best
-                }
+                __best(__arr_snapshot(recv, line), name == "min", &__cmp_val)
+            } else if let V::Str(s) = recv {
+                let other = __as_str(&arg(0));
+                V::Str(if (s.as_str() <= other.as_str()) == (name == "min") { s.clone() } else { other })
             } else if matches!(recv, V::Int(_)) {
                 let y = __as_i64(&arg(0), line);
                 let x = __as_i64(recv, line);
@@ -4552,16 +4564,8 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
             }
         }
         "min_by" | "max_by" => {
-            let items = __arr_snapshot(recv, line);
-            if items.is_empty() { __opt_none() } else {
-                let f = arg(0);
-                let mut best = items[0].clone();
-                for x in items.into_iter().skip(1) {
-                    let c = __cmp_from_call(&__call_value(&f, vec![x.clone(), best.clone()]));
-                    if (name == "min_by" && c < 0) || (name == "max_by" && c > 0) { best = x; }
-                }
-                best
-            }
+            let f = arg(0);
+            __best(__arr_snapshot(recv, line), name == "min_by", &|a: &V, b: &V| __cmp_from_call(&f, a, b))
         }
         "dedup" => match recv {
             V::Arr(a) => {
@@ -4590,7 +4594,7 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
             V::Arr(a) => {
                 let f = arg(0);
                 let mut items = a.borrow().clone();
-                items.sort_by(|x, y| __cmp_from_call(&__call_value(&f, vec![x.clone(), y.clone()])).cmp(&0));
+                items.sort_by(|x, y| __cmp_from_call(&f, x, y).cmp(&0));
                 *a.borrow_mut() = items;
                 V::Null
             }
@@ -4691,7 +4695,12 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
         "saturating_mul" => match (recv, &arg(0)) { (V::Int(x), V::Int(y)) => V::Int(x.saturating_mul(*y)), _ => V::Float(__as_f64(recv) * __as_f64(&arg(0))) },
         "saturating_div" => { let y = __as_i64(&arg(0), line); if y == 0 { __trap("division by zero", line); } match recv { V::Int(x) => V::Int(x.saturating_div(y)), _ => V::Float(__as_f64(recv) / __as_f64(&arg(0))) } }
         "saturating_neg" => match recv { V::Int(i) => V::Int(i.saturating_neg()), V::Float(f) => V::Float(-f), _ => recv.clone() },
-        "cmp" | "partial_cmp" => V::Int(__cmp_val(recv, &arg(0))),
+        "cmp" => V::Int(__cmp_val(recv, &arg(0))),
+        "partial_cmp" => {
+            let other = arg(0);
+            let nan = |v: &V| matches!(v, V::Float(f) if f.is_nan());
+            if nan(recv) || nan(&other) { __opt_none() } else { __opt_some(V::Int(__cmp_val(recv, &other))) }
+        }
         "to_string" => V::Str(__disp(recv)),
         "as_str" => match recv { V::Str(s) => V::Str(s.clone()), _ => V::Str(__disp(recv)) },
         "clone" | "to_owned" => __shallow_clone(recv),

@@ -3190,10 +3190,11 @@ export class VM {
         return acc;
       }
       case "reduce": {
-        if (!Array.isArray(r) || !r.length) return this.trap("reduce of an empty collection", fn, ip);
+        if (!Array.isArray(r)) return this.trap("reduce on a non-Vec value", fn, ip);
+        if (!r.length) return makeVariant("None", []);
         let acc = r[0];
         for (let i = 1; i < r.length; i++) acc = invoke(args[0], [acc, r[i]]);
-        return acc;
+        return makeVariant("Some", [acc]);
       }
       case "sum": {
         if (!Array.isArray(r)) return this.trap("sum on a non-Vec value", fn, ip);
@@ -3217,32 +3218,14 @@ export class VM {
         if (!Array.isArray(r)) return true;
         return r.every((x) => invoke(args[0], [x]));
       }
-      case "min": {
-        if (Array.isArray(r)) {
-          if (!r.length) return makeVariant("None", []);
-          let m = r[0];
-          for (const x of r) if (x < m) m = x;
-          return m;
-        }
-        return Math.min(Number(r), Number(args[0]));
-      }
-      case "max": {
-        if (Array.isArray(r)) {
-          if (!r.length) return makeVariant("None", []);
-          let m = r[0];
-          for (const x of r) if (x > m) m = x;
-          return m;
-        }
-        return Math.max(Number(r), Number(args[0]));
+      case "min": case "max": {
+        if (Array.isArray(r)) return best(r, name === "min", cmpVal);
+        if (typeof r === "string") return (cmpStr(r, args[0]) <= 0) === (name === "min") ? r : args[0];
+        return name === "min" ? Math.min(r, args[0]) : Math.max(r, args[0]);
       }
       case "min_by": case "max_by": {
-        if (!Array.isArray(r) || !r.length) return makeVariant("None", []);
-        let best = r[0];
-        for (const x of r) {
-          const c = invoke(args[0], [x, best]);
-          if (name === "min_by" ? c < 0 : c > 0) best = x;
-        }
-        return best;
+        if (!Array.isArray(r)) return this.trap(`${name} on a non-Vec value`, fn, ip);
+        return best(r, name === "min_by", (a, b) => order(invoke, args[0], a, b));
       }
       case "dedup": {
         if (!Array.isArray(r)) return this.trap("dedup on a non-Vec value", fn, ip);
@@ -3263,12 +3246,7 @@ export class VM {
       }
       case "sort_by": {
         if (!Array.isArray(r)) return this.trap("sort_by on a non-Vec value", fn, ip);
-        r.sort((a, b) => {
-          const c = invoke(args[0], [a, b]);
-          if (typeof c === "number") return c;
-          if (typeof c === "boolean") return c ? -1 : 1;
-          return 0;
-        });
+        r.sort((a, b) => order(invoke, args[0], a, b));
         return null;
       }
       case "sort_by_key": {
@@ -3347,7 +3325,7 @@ export class VM {
       case "saturating_div": { if (Number(args[0]) === 0) return this.trap("division by zero", fn, ip); return clampI64(Math.trunc(Number(r) / Number(args[0]))); }
       case "saturating_neg": return clampI64(-Number(r));
       case "cmp": return cmpVal(r, args[0]);
-      case "partial_cmp": return cmpVal(r, args[0]);
+      case "partial_cmp": return r !== r || args[0] !== args[0] ? makeVariant("None", []) : makeVariant("Some", [cmpVal(r, args[0])]);
       case "to_string": return toDisplay(r);
       case "as_str": return typeof r === "string" ? r : toDisplay(r);
       case "is_some": return variantOf() === "Some";
@@ -3417,12 +3395,41 @@ export class VM {
   }
 }
 
-function cmpVal(a: any, b: any): number {
+/** Text by code point: UTF-16 units put emoji before some other characters. */
+export function cmpStr(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    let x = a.charCodeAt(i), y = b.charCodeAt(i);
+    if (x === y) continue;
+    if (x >= 0xd800 && y >= 0xd800) { x = x < 0xe000 ? x + 0x2000 : x - 0x800; y = y < 0xe000 ? y + 0x2000 : y - 0x800; }
+    return x < y ? -1 : 1;
+  }
+  return Math.sign(a.length - b.length);
+}
+const VARIANT_RANK: Record<string, number> = { None: 0, Some: 1, Ok: 0, Err: 1 };
+/** Rust's order: `false < true`, sequences element by element, `None < Some(_)`; NaN comes last. */
+export function cmpVal(a: any, b: any): number {
   if (a === b) return 0;
-  if (typeof a === "number" && typeof b === "number") return a < b ? -1 : 1;
-  if (typeof a === "string" && typeof b === "string") return a < b ? -1 : 1;
-  const sa = toDisplay(a), sb = toDisplay(b);
-  return sa < sb ? -1 : sa > sb ? 1 : 0;
+  if (typeof a === "number") return a < b ? -1 : a > b ? 1 : a === a ? (b === b ? 0 : -1) : b === b ? 1 : 0;
+  if (typeof a === "string") return cmpStr(a, b);
+  if (typeof a === "boolean") return a ? 1 : -1;
+  if (Array.isArray(a)) {
+    for (let i = 0; i < a.length && i < b.length; i++) { const c = cmpVal(a[i], b[i]); if (c) return c; }
+    return Math.sign(a.length - b.length);
+  }
+  return a?.$v === b?.$v ? cmpVal(a?.a, b?.a) : VARIANT_RANK[a?.$v] - VARIANT_RANK[b?.$v];
+}
+/** What a comparison closure says: a number, or `a < b` as a `bool`. */
+function order(invoke: (f: any, args: any[]) => any, f: any, a: any, b: any): number {
+  const c = invoke(f, [a, b]);
+  return typeof c === "number" ? c : c ? -1 : invoke(f, [b, a]) ? 1 : 0;
+}
+/** The first smallest or, like Rust, the last largest element. */
+function best(list: any[], min: boolean, cmp: (a: any, b: any) => number): any {
+  if (!list.length) return makeVariant("None", []);
+  let m = list[0];
+  for (let i = 1; i < list.length; i++) { const c = cmp(list[i], m); if (min ? c < 0 : c >= 0) m = list[i]; }
+  return makeVariant("Some", [m]);
 }
 function clampI64(v: number): number {
   if (v > I64_MAX) return I64_MAX;
