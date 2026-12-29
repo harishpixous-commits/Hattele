@@ -18,7 +18,7 @@ import { Lexer } from "./lexer.ts";
 import { parseSource } from "./parser.ts";
 import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
 import { analyzeMemory } from "./smartmem.ts";
-import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
+import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
 import { cpus, homedir } from "node:os";
 import { Compiler, NATIVES, setCheckerUtils, type Bundle } from "./compiler.ts";
 import { VM, VmTrap, serializeBundle, deserializeBundle, toDisplay } from "./vm.ts";
@@ -550,6 +550,7 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     mkdirSync(dir, { recursive: true });
     const file2 = join(dir, `${sha256(js)}.mjs`);
     if (!existsSync(file2)) writeFileSync(file2, js);
+    pruneNativeCache(dir);
     if (flags.input) {
       const inputText = readFileSync(flags.input, "utf8");
       const r = spawnSync(runBunCmd(), ["run", file2, ...flags.args], { input: inputText, stdio: ["pipe", "inherit", "inherit"] });
@@ -1380,7 +1381,7 @@ async function cmdServe(): Promise<number> {
             source, precompiled: res, release,
             cases: params?.cases !== undefined ? validateCases(params.cases) : undefined,
             input: typeof params?.input === "string" ? params.input : undefined,
-            args: Array.isArray(params?.args) ? params.args : undefined,
+            args: params?.args !== undefined ? validateArgs(params.args) : undefined,
             native: !!params?.native, bench: !!params?.bench,
             strict: !!params?.strict, lenient: !!params?.lenient,
             timeoutMs: typeof params?.timeoutMs === "number" ? params.timeoutMs : undefined,
@@ -1634,7 +1635,7 @@ async function cmdMcp(flags: Flags): Promise<number> {
           source, precompiled: res, release,
           cases: a?.cases !== undefined ? validateCases(a.cases) : undefined,
           input: typeof a?.input === "string" ? a.input : undefined,
-          args: Array.isArray(a?.args) ? a.args : undefined,
+          args: a?.args !== undefined ? validateArgs(a.args) : undefined,
           native: !!a?.native && !http, denyFs: http, bench: !!a?.bench,
           strict: !!a?.strict, lenient: !!a?.lenient,
           timeoutMs: timeout(a?.timeoutMs),
@@ -2741,6 +2742,24 @@ async function cmdDeploy(flags: Flags, files: string[]): Promise<number> {
 // Used identically by `hattele harness`, the daemon `harness` method, and
 // the MCP `hattele_harness` tool. Always sandboxed on the VM: network, exec
 // and fs-writes denied; step/time/memory limits on by default.
+// Keep the transpiled-native cache bounded: the newest keep files stay, older
+// hash-named scripts are removed (they are reproducible from source).
+const NATIVE_CACHE_KEEP = 64;
+function pruneNativeCache(dir: string, keep = NATIVE_CACHE_KEEP): void {
+  try {
+    const mjs = readdirSync(dir).filter((n) => n.endsWith(".mjs"));
+    if (mjs.length <= keep) return;
+    const rows = mjs.map((n) => {
+      const p = join(dir, n);
+      let t = 0;
+      try { t = statSync(p).mtimeMs; } catch { /* treat as oldest */ }
+      return { p, t };
+    });
+    rows.sort((a, b) => b.t - a.t);
+    for (const r of rows.slice(keep)) { try { rmSync(r.p, { force: true }); } catch { /* best effort */ } }
+  } catch { /* cache pruning is best effort */ }
+}
+
 interface HarnessOpts {
   files?: string[];
   source?: string;
@@ -2764,6 +2783,8 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
   const timeoutMs = opts.timeoutMs ?? 5000;
   const maxSteps = opts.maxSteps ?? 5_000_000;
   const maxMemoryBytes = opts.maxMemoryBytes ?? 64 * 1024 * 1024;
+  // An empty cases array means "no cases": fall back to the single-shot run stage.
+  const casesIn = opts.cases && opts.cases.length ? opts.cases : undefined;
   const skipped = (reason: string) => ({ pass: null as boolean | null, skipped: true, reason });
   const stages: Record<string, any> = {};
   let res: CompileResult | undefined;
@@ -2780,7 +2801,7 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
     stages.compile = { pass: false, error: compileError ?? "compilation failed" };
     stages.verify = skipped("compile failed");
     stages.mem = skipped("compile failed");
-    if (opts.cases) stages.cases = skipped("compile failed"); else stages.run = skipped("compile failed");
+    if (casesIn) stages.cases = skipped("compile failed"); else stages.run = skipped("compile failed");
     if (opts.native) stages.parity = skipped("compile failed");
     if (opts.bench) stages.bench = skipped("compile failed");
     const failures = collectFailures(stages);
@@ -2809,13 +2830,17 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
     ...(opts.strict ? { unknown: res.obligations.filter((o) => o.status === "unknown").map((o) => ({ kind: o.kind, fn: o.fn, line: o.line, column: o.col, message: o.msg })) } : {}),
   };
   if (res.program && !res.parseError) {
-    const mem = analyzeMemory(res.program);
-    stages.mem = {
-      pass: true,
-      totals: mem.totals,
-      suggestions: mem.suggestions,
-      hotFunctions: mem.functions.filter((f) => f.recommendations.length).map((f) => ({ name: f.name, allocations: f.allocations, loopAllocations: f.loopAllocations, clones: f.clones, pushes: f.pushes, recommendations: f.recommendations })),
-    };
+    try {
+      const mem = analyzeMemory(res.program);
+      stages.mem = {
+        pass: true,
+        totals: mem.totals,
+        suggestions: mem.suggestions,
+        hotFunctions: mem.functions.filter((f) => f.recommendations.length).map((f) => ({ name: f.name, allocations: f.allocations, loopAllocations: f.loopAllocations, clones: f.clones, pushes: f.pushes, recommendations: f.recommendations })),
+      };
+    } catch (e: any) {
+      stages.mem = { pass: false, error: `memory analysis failed: ${String(e?.message ?? e)}` };
+    }
   } else {
     stages.mem = skipped("parse error");
   }
@@ -2835,13 +2860,13 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
     }
   };
   let parityRuns: { name: string; input: string; args: string[]; raw: CaseRun & { ms: number; mem: any } }[] = [];
-  if (opts.cases) {
+  if (casesIn) {
     if (!canRun) {
-      stages.cases = { ...skipped(res.bundle ? "verification/compile gate failed" : "no bundle"), total: opts.cases.length };
+      stages.cases = { ...skipped(res.bundle ? "verification/compile gate failed" : "no bundle"), total: casesIn.length };
     } else {
-      const rawRuns = opts.cases.map((c) => runVM(c.input ?? "", c.args ?? []));
-      parityRuns = opts.cases.map((c, i) => ({ name: c.name, input: c.input ?? "", args: c.args ?? [], raw: rawRuns[i] }));
-      const results = opts.cases.map((c, i) => {
+      const rawRuns = casesIn.map((c) => runVM(c.input ?? "", c.args ?? []));
+      parityRuns = casesIn.map((c, i) => ({ name: c.name, input: c.input ?? "", args: c.args ?? [], raw: rawRuns[i] }));
+      const results = casesIn.map((c, i) => {
         const graded = evaluateCase(c, rawRuns[i]);
         const so = truncateText(graded.stdout);
         const se = truncateText(graded.stderr);
@@ -2879,6 +2904,7 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
         mkdirSync(dir, { recursive: true });
         const file2 = join(dir, `${sha256(js)}.mjs`);
         if (!existsSync(file2)) writeFileSync(file2, js);
+        pruneNativeCache(dir);
         // The native run gets the same sandbox env as the VM run.
         const env: Record<string, string | undefined> = {
           ...process.env,
@@ -2925,9 +2951,10 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
       stages.bench = skipped("parse error");
     } else {
       const iters = 10;
-      compileSource(res.source);
+      const benchOpts = { release: !!opts.release };
+      compileSource(res.source, benchOpts);
       const b0 = performance.now();
-      for (let i = 0; i < iters; i++) compileSource(res.source);
+      for (let i = 0; i < iters; i++) compileSource(res.source, benchOpts);
       stages.bench = { pass: true, iterations: iters, compileAvgMs: Math.round(((performance.now() - b0) / iters) * 100) / 100, hash: res.hash };
     }
   }
@@ -3104,8 +3131,8 @@ function buildSchema(): any {
     harness: {
       description: "Single agent evaluation loop returning one structured verdict {ok, verdict, failures[], stages{compile,verify,mem,run|cases,parity?,bench?}}.",
       surfaces: ["CLI: hattele harness <file.ht> [--cases cases.json] [--input in.txt] [--native] [--bench] [--strict] [--lenient] [limits] [--json]", "daemon: hattele serve method 'harness' {source|path, cases?, input?, args?, native?, bench?, strict?, lenient?, release?, timeoutMs?, maxSteps?, maxMemoryBytes?}", "MCP: hattele_harness tool (same arguments)"],
-      caseFormat: "[{name?, input?, args?, expectedStdout?, expectedExitCode?}] — stdout compared after CRLF/trailing-newline normalization; a runtime trap always fails the case; the harness continues with remaining cases.",
-      stages: ["compile (ok, hash, diagnostics[{line,column,severity,message,code}], fixableDiagnostics)", "verify (summary{proved,failed,unknown,total}, failed[])", "mem (smart-memory totals + suggestions)", "run (single sandboxed VM run: exitCode, stdout, trap?, memStats)", "cases (per-case input/args grading + memStats)", "parity (optional --native: JS-backend stdout and exit code == VM for every case, with the same input/args and the same sandbox env)", "bench (optional --bench: warm compile average)"],
+      caseFormat: "[{name?, input?, args?, expectedStdout?, expectedExitCode?}] — stdout compared after CRLF/trailing-newline normalization; a runtime trap always fails the case; the harness continues with remaining cases; an empty array runs the single-shot `run` stage instead.",
+      stages: ["compile (ok, hash, diagnostics[{line,column,severity,message,code}], fixableDiagnostics)", "verify (summary{proved,failed,unknown,total}, failed[])", "mem (smart-memory totals + suggestions)", "run (single sandboxed VM run: exitCode, stdout, trap?, memStats)", "cases (per-case input/args grading + memStats)", "parity (optional --native: JS-backend stdout and exit code == VM for every case, with the same input/args and the same sandbox env)", "bench (optional --bench: warm compile average in the same debug/release mode as the run)"],
       sandboxDefaults: { timeoutMs: 5000, maxSteps: 5000000, maxMemoryBytes: 67108864, capabilities: "deny-net, deny-exec, deny-fs-write (fs reads allowed)" },
     },
     effects: ["fs", "net", "exec"],

@@ -4,7 +4,7 @@ import { mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
-import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateCases } from "../src/harness.ts";
+import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases } from "../src/harness.ts";
 import { transpile } from "../src/transpiler.ts";
 import { runSource } from "./helpers.ts";
 
@@ -56,6 +56,12 @@ describe("harness pure helpers", () => {
     expect(trap.trap).toContain("boom");
     const exit = evaluateCase({ name: "e", expectedExitCode: 3 }, { stdout: "", stderr: "", exitCode: 3 });
     expect(exit.pass).toBe(true);
+  });
+  test("validateArgs accepts only string arrays", () => {
+    expect(validateArgs(["a", "b"])).toEqual(["a", "b"]);
+    expect(validateArgs([])).toEqual([]);
+    expect(() => validateArgs("a")).toThrow(/array of strings/);
+    expect(() => validateArgs(["a", 2])).toThrow(/array of strings/);
   });
   test("truncateText and collectFailures", () => {
     expect(truncateText("ab", 5)).toEqual({ text: "ab", truncated: false });
@@ -210,6 +216,23 @@ describe("hattele harness CLI", () => {
     expect(r.stdout).toContain("verdict: PASS");
   }, 60000);
 
+  test("empty cases array falls back to the single-shot run stage", () => {
+    const dir = tmpDir();
+    const cases = join(dir, "empty.json");
+    const input = join(dir, "in.txt");
+    writeFileSync(cases, "[]");
+    writeFileSync(input, "7\n");
+    try {
+      const r = spawnCli(["harness", DEMO, "--cases", cases, "--input", input, "--json"], dir);
+      expect(r.status).toBe(0);
+      const j = JSON.parse(r.stdout);
+      expect(j.ok).toBe(true);
+      expect(j.stages.cases).toBeUndefined();
+      expect(j.stages.run.pass).toBe(true);
+      expect(j.stages.run.stdout).toBe("28\n");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60000);
+
   test("invalid cases file is a usage error (exit 2)", () => {
     const dir = tmpDir();
     const cases = join(dir, "cases.json");
@@ -252,6 +275,10 @@ describe("harness over daemon + MCP + schema", () => {
       expect(res.result.ok).toBe(true);
       expect(res.result.verdict).toBe("pass");
       expect(res.result.stages.cases.passed).toBe(1);
+      await send({ id: 3, method: "harness", params: { source, args: [1, 2] } });
+      const bad = await next();
+      expect(bad.ok).toBe(false);
+      expect(String(bad.error)).toContain("array of strings");
     } finally { proc.kill(); }
   }, 60000);
 

@@ -353,14 +353,16 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   execution (single-shot via `--input`/args, or case-based via `--cases`) →
   optional native-backend parity (`--native`: for every case, the JS-backend
   run with the same input/args and the same sandbox env must match the VM
-  stdout and exit code) → optional compile bench (`--bench`), and returns one structured
+  stdout and exit code) → optional compile bench (`--bench`: warm compile
+  average in the same debug/release mode as the run), and returns one structured
   verdict `{ok, verdict, failures[], hash, durationMs, limits{timeoutMs,
   maxSteps, maxMemoryBytes}, stages{compile,verify,mem,run|cases,parity?,bench?}}`.
   Exit code is 0 iff no stage failed (skipped stages never fail the verdict).
   Cases are a JSON array `[{name?, input?, args?, expectedStdout?,
   expectedExitCode?}]`: stdout is compared after CRLF/trailing-newline
   normalization, a runtime trap always fails its case, and later cases still
-  run after a failure. Runs are always sandboxed (network/exec/fs-writes
+  run after a failure. An empty `cases` array runs the single-shot `run`
+  stage. `args` must be an array of strings. Runs are always sandboxed (network/exec/fs-writes
   denied; fs reads allowed) with step/time/memory limits (defaults 5s /
   5,000,000 steps / 64 MiB). The same loop is exposed to every agent surface:
   daemon method `harness` on `hattele serve` and MCP tool `hattele_harness`

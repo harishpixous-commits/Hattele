@@ -57,6 +57,12 @@ export function validateCases(raw: unknown): HarnessCase[] {
   });
 }
 
+/** Validate the program arguments (daemon/MCP boundary). */
+export function validateArgs(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.some((a) => typeof a !== "string")) throw new Error("harness args must be an array of strings");
+  return raw as string[];
+}
+
 /** Grade one case run against its expectations. A trap always fails the case. */
 export function evaluateCase(c: HarnessCase, run: CaseRun): CaseResult {
   const expectedExitCode = c.expectedExitCode ?? 0;
