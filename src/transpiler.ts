@@ -2558,7 +2558,7 @@ function __mod(a, b) {
 function __band(a, b) { return Number(BigInt(Math.trunc(a)) & BigInt(Math.trunc(b))); }
 function __bor(a, b) { return Number(BigInt(Math.trunc(a)) | BigInt(Math.trunc(b))); }
 function __bxor(a, b) { return Number(BigInt(Math.trunc(a)) ^ BigInt(Math.trunc(b))); }
-function __shl(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out of range [0, 64)"); return Number(BigInt(Math.trunc(a)) << BigInt(Math.trunc(b))); }
+function __shl(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out of range [0, 64)"); const r = BigInt(Math.trunc(a)) << BigInt(Math.trunc(b)); const m = 1n << 54n; let w = ((r % m) + m) % m; if (w >= (1n << 53n)) w -= m; return Number(w); }
 function __shr(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out of range [0, 64)"); return Number(BigInt(Math.trunc(a)) >> BigInt(Math.trunc(b))); }
 function __toInt(v) {
   if (typeof v === "number") return Math.trunc(v);
@@ -3253,9 +3253,10 @@ class Transpiler {
   /** `l op r`, wrapped to the declared width for i8..u32 (the native backend has release semantics). */
   fitInt(ty: unknown, op: string, l: string, r: string): string {
     const narrow = narrowInt(ty);
-    if (!narrow || !["+", "-", "*"].includes(op)) return `(${l} ${op} ${r})`;
-    // Math.imul keeps the low 32 bits exact where a double product would round.
-    const v = op === "*" ? `Math.imul(${l}, ${r})` : `(${l} ${op} ${r})`;
+    if (!narrow || !["+", "-", "*", "<<", ">>"].includes(op)) return `(${l} ${op} ${r})`;
+    // Math.imul keeps the low 32 bits exact where a double product would round;
+    // __shl already wrapped the value into the exact range, so its low bits are exact too.
+    const v = op === "*" ? `Math.imul(${l}, ${r})` : op === "<<" ? `__shl(${l}, ${r})` : op === ">>" ? `__shr(${l}, ${r})` : `(${l} ${op} ${r})`;
     switch (narrow) {
       case "i32": return `(${v} | 0)`;
       case "u32": return `(${v} >>> 0)`;
@@ -3310,8 +3311,8 @@ class Transpiler {
           case "&": return `__band(${l}, ${r})`;
           case "|": return `__bor(${l}, ${r})`;
           case "^": return `__bxor(${l}, ${r})`;
-          case "<<": return `__shl(${l}, ${r})`;
-          case ">>": return `__shr(${l}, ${r})`;
+          case "<<": return narrowInt(e._ty) ? this.fitInt(e._ty, "<<", l, r) : `__shl(${l}, ${r})`;
+          case ">>": return narrowInt(e._ty) ? this.fitInt(e._ty, ">>", l, r) : `__shr(${l}, ${r})`;
           default: return bothInt ? this.fitInt(e._ty, e.op, l, r) : `(${l} ${e.op} ${r})`;
         }
       }
@@ -3508,8 +3509,8 @@ class Transpiler {
           return family(e.value?._ty ?? "unknown") === "int" ? this.fitInt(t._ty, e.op[0], cur, val) : `(${cur} ${e.op[0]} ${val})`;
         case "/=": return `__div(${cur}, ${val})`;
         case "%=": return `__mod(${cur}, ${val})`;
-        case "<<=": return `__shl(${cur}, ${val})`;
-        case ">>=": return `__shr(${cur}, ${val})`;
+        case "<<=": return narrowInt(t._ty) ? this.fitInt(t._ty, "<<", cur, val) : `__shl(${cur}, ${val})`;
+        case ">>=": return narrowInt(t._ty) ? this.fitInt(t._ty, ">>", cur, val) : `__shr(${cur}, ${val})`;
         default: return val;
       }
     };

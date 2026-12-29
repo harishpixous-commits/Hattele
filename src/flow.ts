@@ -357,6 +357,16 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
       const n = evalIv(r, s);
       const st: Obligation["status"] = n.lo >= 0 && n.hi < 64 ? "proved" : n.hi < 0 || n.lo >= 64 ? "failed" : "unknown";
       report("shift", `shift amount ${st === "proved" ? "is in [0,64)" : "may be out of [0,64)"}`, sp, st);
+      // `<<` multiplies by 2^n: its result must fit the declared type like `*` does.
+      if (op === "<<") {
+        const b = baseType(ty);
+        const range = INT_RANGES[b] ?? (b === "int" ? INT_RANGES.i64 : null);
+        if (range) {
+          const v = evalIv({ k: "binary", op, l, r, _ty: ty }, s);
+          const os: Obligation["status"] = v.lo >= range.lo && v.hi <= range.hi ? "proved" : v.lo > range.hi || v.hi < range.lo ? "failed" : "unknown";
+          report("overflow", `\`<<\` result ${os === "proved" ? "fits in " : os === "failed" ? "overflows " : "may overflow "}${b}`, sp, os);
+        }
+      }
     } else if (op === "+" || op === "-" || op === "*") {
       const b = baseType(ty);
       const range = INT_RANGES[b] ?? (b === "int" ? INT_RANGES.i64 : null);

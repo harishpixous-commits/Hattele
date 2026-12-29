@@ -13,7 +13,7 @@ import { checkMutRefs } from "./lower.ts";
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
 // version so a verifier fix is never masked by stale "proved" entries.
-export const VERIFY_CACHE_VERSION = 5;
+export const VERIFY_CACHE_VERSION = 6;
 
 export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; status: "proved" | "failed" | "unknown" }
 
@@ -2004,7 +2004,7 @@ export class Checker {
         case "+": return a + b; case "-": return a - b; case "*": return a * b;
         case "/": return b === 0 ? null : Math.trunc(a / b);
         case "%": return b === 0 ? null : a % b;
-        case "<<": return b >= 0 && b <= 62 ? a * 2 ** b : null;
+        case "<<": { if (b < 0 || b > 62 || !Number.isSafeInteger(a)) return null; const r = a * 2 ** b; return Number.isSafeInteger(r) ? r : null; }
         case ">>": return b >= 0 && b <= 62 ? Math.floor(a / 2 ** b) : null;
         case "&": case "|": case "^": {
           if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return null;

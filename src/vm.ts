@@ -2146,7 +2146,11 @@ export class VM {
       case OP.BitXor: r = ai ^ bi; break;
       case OP.Shl: {
         if (bi < 0n || bi >= 64n) return this.trap("shift amount out of range [0, 64)", fn, ip);
-        r = ai << bi; break;
+        r = ai << bi;
+        // Like + - *: debug traps outside the checked envelope, release wraps.
+        if (this.release) return wrapToBits(r, "i64");
+        if (r < BigInt(I64_MIN) || r > BigInt(I64_MAX)) return this.trap("overflow: shift result exceeds the checked i64 envelope (use --release)", fn, ip);
+        return Number(r);
       }
       case OP.Shr: {
         if (bi < 0n || bi >= 64n) return this.trap("shift amount out of range [0, 64)", fn, ip);

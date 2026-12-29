@@ -5311,7 +5311,7 @@ class RustTranspiler {
       case "*": return this.fitRaw(ty, `(${l}).wrapping_mul(${r})`);
       case "/": return `__divi(${l}, ${r}, ${line})`;
       case "%": return `__modi(${l}, ${r}, ${line})`;
-      case "<<": return `__shli(${l}, ${r}, ${line})`;
+      case "<<": return this.fitRaw(ty, `__shli(${l}, ${r}, ${line})`);
       case ">>": return `__shri(${l}, ${r}, ${line})`;
       default: return `(${l} ${op} ${r})`;
     }

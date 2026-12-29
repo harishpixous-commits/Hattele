@@ -10,18 +10,23 @@ import { runSource } from "./helpers.ts";
 const statusOf = (src: string, kind: string) => compileSource(src).obligations.filter((o) => o.kind === kind).map((o) => o.status);
 const codesOf = (src: string) => compileSource(src).diagnostics.filter((d) => d.level === "error").map((d) => d.code);
 
-/** VM and JS backend must print the same thing. */
-function runBoth(src: string): string {
-  const vm = runSource(src).stdout;
+/** What the JS backend (release semantics) prints. */
+function jsOut(src: string): string {
   const res = compileSource(src);
   const dir = mkdtempSync(join(tmpdir(), "ht-sound-"));
   try {
     const file = join(dir, "p.mjs");
     writeFileSync(file, transpile(res.program!, res.checker!));
     const r = spawnSync(process.execPath, ["run", file], { encoding: "utf8" });
-    expect(r.stdout.replace(/\r\n/g, "\n").trim()).toBe(vm.trim());
+    return r.stdout.replace(/\r\n/g, "\n").trim();
   } finally { rmSync(dir, { recursive: true, force: true }); }
-  return vm.trim();
+}
+
+/** VM and JS backend must print the same thing. */
+function runBoth(src: string): string {
+  const vm = runSource(src).stdout.trim();
+  expect(jsOut(src)).toBe(vm);
+  return vm;
 }
 
 describe("verifier never proves what can fail", () => {
@@ -144,6 +149,31 @@ describe("integer widths", () => {
     expect(runBoth(`fn w(a: i32, b: i32) -> i32 { a.wrapping_add(b) } fn s(a: i32, b: i32) -> i32 { a.saturating_add(b) }
       fn m(a: u32, b: u32) -> u32 { a.wrapping_mul(b) } fn u(a: u8) -> u8 { a + 5 }
       fn main() { println!("{} {} {} {}", w(2147483647, 1), s(2147483647, 1), m(4294967295, 4294967295), u(250)); }`)).toBe("-2147483648 2147483647 1 255");
+  });
+});
+
+describe("shift overflow is checked, proved or wrapped like + - *", () => {
+  const main = (body: string) => `fn main() { ${body} }`;
+  test("a shift that leaves the declared type fails verification", () => {
+    expect(statusOf(`fn f() -> i64 { 1 << 63 } fn main() { }`, "overflow")).toEqual(["failed"]);
+    expect(statusOf(`fn f() -> u8 { 100 << 2 } fn main() { }`, "narrowing")).toEqual(["failed"]);
+    expect(statusOf(`fn f() -> u8 { let a: u8 = 100; a << 2 } fn main() { }`, "overflow")).toEqual(["failed"]);
+    expect(statusOf(`fn g(x: i64, n: i64) -> i64 requires { x >= 0 && x < 1000 && n >= 0 && n <= 10 } { x << n } fn main() { }`, "overflow")).toEqual(["proved"]);
+  });
+  test("shift overflow traps in debug and wraps in release, matching the JS backend", () => {
+    const src = main('println!("{}", 1 << 63);');
+    expect(() => runSource(src)).toThrow(/overflow/);
+    expect(runSource(src, { release: true }).stdout.trim()).toBe("0");
+    expect(jsOut(src)).toBe("0");
+  });
+  test("narrow shifts and shift-assignments keep their width in release", () => {
+    const src = main('let a: u8 = 200; println!("{}", a << 1);');
+    expect(() => runSource(src)).toThrow(/does not fit in u8/);
+    expect(runSource(src, { release: true }).stdout.trim()).toBe("144");
+    expect(jsOut(src)).toBe("144");
+    const src2 = main('let mut a: u8 = 200; a <<= 1; let mut b: i8 = -128; b >>= 1; let c: i8 = -128; println!("{} {} {}", a, b, c << 1);');
+    expect(runSource(src2, { release: true }).stdout.trim()).toBe("144 -64 0");
+    expect(jsOut(src2)).toBe("144 -64 0");
   });
 });
 
