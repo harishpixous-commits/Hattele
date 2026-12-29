@@ -30,6 +30,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
 import { cpSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { serveHttp, serveStdio, type McpServer } from "./mcp.ts";
 import { basename, dirname, join, resolve, extname, relative, sep } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -411,7 +412,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; ssr: boolean; noSsr: boolean; registry: string | null; watchInterval: number; watchRun: boolean; certOut: string | null; certCheck: string | null; registryUrl: string | null }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; http: boolean; ssr: boolean; noSsr: boolean; registry: string | null; watchInterval: number; watchRun: boolean; certOut: string | null; certCheck: string | null; registryUrl: string | null }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -450,7 +451,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, ssr: false, noSsr: false, registry: null, watchInterval: 0, watchRun: false, certOut: null, certCheck: null, registryUrl: null };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, http: false, ssr: false, noSsr: false, registry: null, watchInterval: 0, watchRun: false, certOut: null, certCheck: null, registryUrl: null };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -492,8 +493,9 @@ function parseFlags(argv: string[]): Flags {
     else if (a.startsWith("--check-cert=")) f.certCheck = a.slice("--check-cert=".length);
     else if (a === "--registry-url") f.registryUrl = argv[++i] ?? null;
     else if (a.startsWith("--registry-url=")) f.registryUrl = a.slice("--registry-url=".length);
-    else if (a === "--port") f.port = parseInt(argv[++i] ?? "", 10) || null;
+    else if (a === "--port") { const n = parseInt(argv[++i] ?? "", 10); f.port = n >= 0 ? n : null; }
     else if (a === "--host") f.host = argv[++i] ?? null;
+    else if (a === "--http") f.http = true;
     else if (a === "--ssr") f.ssr = true;
     else if (a === "--no-ssr") f.noSsr = true;
     else if (a === "--triple") f.triple = argv[++i] ?? null;
@@ -1355,16 +1357,25 @@ async function cmdServe(): Promise<number> {
 // ---- MCP server (Model Context Protocol over stdio) ----
 // Works with Claude Code/Desktop, Cursor, VS Code (Copilot agents), and any
 // MCP client: `hattele mcp` (see .mcp.json / .cursor/mcp.json / .vscode/mcp.json).
-const MCP_TOOLS = [
+const MCP_TIMEOUT_MS = 30_000; // a program that never ends must not hang the server
+const MCP_MEMORY_BYTES = 512 * 1024 * 1024;
+const MCP_TOOLS: any[] = [
   { name: "hattele_check", description: "Parse, type-check and verify Hattele source. Returns JSON {ok, hash, cached, diagnostics, obligations, summary, compileMs}. Fix every failed obligation before running.", inputSchema: { type: "object", properties: { source: { type: "string", description: "Hattele source code" }, path: { type: "string", description: "Path to a .ht file (alternative to source)" }, release: { type: "boolean" } } } },
-  { name: "hattele_run", description: "Compile and run a Hattele program on the VM backend. Returns JSON {stdout, stderr, exitCode, diagnostics}. Input lines are fed via `input`; program args via `args`.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" }, args: { type: "array", items: { type: "string" } }, input: { type: "string" }, release: { type: "boolean" }, lenient: { type: "boolean" } } } },
+  { name: "hattele_run", description: "Compile and run a Hattele program on the VM backend. Returns JSON {stdout, stderr, exitCode, diagnostics}. Input lines are fed via `input`; program args via `args`.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" }, args: { type: "array", items: { type: "string" } }, input: { type: "string" }, release: { type: "boolean" }, lenient: { type: "boolean" }, sandbox: { type: "boolean", description: "Block network, processes and file writes" }, timeoutMs: { type: "integer", description: "Default 30000" }, maxSteps: { type: "integer" } } } },
   { name: "hattele_verify", description: "Run only the mathematical verifier: returns every proof obligation (overflow, division, indexing, ensures, termination, ghost invariants) with status proved/failed/unknown.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_format", description: "Format Hattele source canonically (idempotent).", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_disasm", description: "Disassemble a Hattele program to bytecode listings.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_symbols", description: "List top-level functions, structs, enums and consts in Hattele source.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
-  { name: "hattele_repl", description: "Evaluate one line in a persistent Hattele REPL session (state replays from session history). Pass session id to continue a session.", inputSchema: { type: "object", properties: { line: { type: "string" }, session: {type: "string"} } } },
-  { name: "hattele_harness", description: "Run the full Hattele Harness evaluation loop and return one structured verdict: compile (diagnostics + fixable count) -> verify (obligations proved/failed/unknown) -> smart-memory report -> sandboxed VM run (single input or case-based: cases=[{name?,input?,args?,expectedStdout?,expectedExitCode?}]) -> optional native-backend parity (--native) and compile bench (--bench). Returns {ok, verdict, failures, hash, durationMs, limits{timeoutMs,maxSteps,maxMemoryBytes}, stages{compile,verify,mem,run,cases,parity,bench}}. Use this as the single submit-and-check step in an agent loop: fix failures by stage/code and resubmit.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" }, cases: { type: "array", items: { type: "object" } }, input: { type: "string" }, args: { type: "array", items: { type: "string" } }, native: { type: "boolean" }, bench: { type: "boolean" }, strict: { type: "boolean" }, lenient: { type: "boolean" }, release: { type: "boolean" }, timeoutMs: { type: "number" }, maxSteps: { type: "number" }, maxMemoryBytes: { type: "number" } } } },
+  { name: "hattele_repl", description: "Evaluate one line in a persistent Hattele REPL session (state replays from session history). Pass session id to continue a session.", inputSchema: { type: "object", properties: { line: { type: "string" }, session: { type: "string" } }, required: ["line"] } },
+  { name: "hattele_harness", description: "Run the full Hattele Harness evaluation loop and return one structured verdict: compile (diagnostics + fixable count) -> verify (obligations proved/failed/unknown) -> smart-memory report -> sandboxed VM run (single input or case-based: cases=[{name?,input?,args?,expectedStdout?,expectedExitCode?}]) -> optional native-backend parity (--native) and compile bench (--bench). Returns {ok, verdict, failures, hash, durationMs, limits{timeoutMs,maxSteps,maxMemoryBytes}, stages{compile,verify,mem,run,cases,parity,bench}}. Use this as the single submit-and-check step in an agent loop: fix failures by stage/code and resubmit.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" }, cases: { type: "array", items: { type: "object", properties: { name: { type: "string" }, input: { type: "string" }, args: { type: "array", items: { type: "string" } }, expectedStdout: { type: "string" }, expectedExitCode: { type: "integer" } } } }, input: { type: "string" }, args: { type: "array", items: { type: "string" } }, native: { type: "boolean" }, bench: { type: "boolean" }, strict: { type: "boolean" }, lenient: { type: "boolean" }, release: { type: "boolean" }, timeoutMs: { type: "integer" }, maxSteps: { type: "integer" }, maxMemoryBytes: { type: "integer" } } } },
 ];
+
+// Only running a program can have effects; everything else just reads its input.
+for (const t of MCP_TOOLS) {
+  const runs = t.name === "hattele_run" || t.name === "hattele_repl";
+  t.title = "Hattele " + t.name.slice("hattele_".length);
+  t.annotations = { title: t.title, readOnlyHint: !runs, destructiveHint: runs, idempotentHint: !runs, openWorldHint: runs };
+}
 
 const MCP_RESOURCES = [
   { uri: "hattele://schema", name: "Hattele language schema", description: "Machine-readable language schema: commands, builtins, types, effects, diagnostic codes (same as `hattele schema`).", mimeType: "application/json" },
@@ -1475,7 +1486,9 @@ function mcpPromptGet(name: string, args: Record<string, string>): any {
   }
 }
 
-async function cmdMcp(): Promise<number> {
+async function cmdMcp(flags: Flags): Promise<number> {
+  // Over HTTP the caller may be another program or machine: always sandboxed, and no local files.
+  const http = flags.http, confined = http || flags.sandbox;
   const replSessions = new Map<string, any>();
   let replCounter = 0;
   const cache = new Map<string, CompileResult>();
@@ -1485,14 +1498,22 @@ async function cmdMcp(): Promise<number> {
     const hit = cache.get(key);
     if (hit) return { res: hit, cached: true };
     const res = compileSource(source, { release, verifyCache });
+    if (cache.size >= 200) cache.delete(cache.keys().next().value!);
     cache.set(key, res);
     return { res, cached: false };
   };
   const srcOf = (a: any): string => {
     if (typeof a?.source === "string") return a.source;
-    if (typeof a?.path === "string") return readFileSync(a.path, "utf8");
+    if (typeof a?.path === "string") {
+      if (http) throw new Error("`path` is not available over HTTP: send the program as `source`");
+      return readFileSync(a.path, "utf8");
+    }
     throw new Error("tool requires `source` or `path`");
   };
+  const num = (v: unknown): number | undefined => (typeof v === "number" && v > 0 ? v : undefined);
+  // A remote caller may ask for less than the limits, never for more.
+  const timeout = (v: unknown, otherwise?: number) => { const n = num(v) ?? otherwise; return http && n !== undefined ? Math.min(n, MCP_TIMEOUT_MS) : n; };
+  const memory = (v: unknown) => (http ? Math.min(num(v) ?? MCP_MEMORY_BYTES, MCP_MEMORY_BYTES) : num(v));
   const jsonText = (obj: any) => ({ content: [{ type: "text", text: JSON.stringify(obj) }] });
   const textText = (t: string) => ({ content: [{ type: "text", text: t }] });
 
@@ -1519,7 +1540,7 @@ async function cmdMcp(): Promise<number> {
         if (!res.ok || !res.bundle) return { ...jsonText({ ok: false, cached, diagnostics: res.diagnostics, parseError: res.parseError, compilerErrors: res.compilerErrors }), isError: true };
         const failed = res.obligations.filter((o) => o.status === "failed");
         if (failed.length && !a?.lenient) return { ...jsonText({ ok: false, cached, error: "verification failed", obligations: failed }), isError: true };
-        const vm = new VM(res.bundle, { args: a?.args ?? [], input: a?.input ?? "", release, denyNet: !!(a?.sandbox || a?.denyNet), denyFs: !!a?.denyFs, denyFsWrite: !!(a?.sandbox || a?.denyFsWrite), denyExec: !!(a?.sandbox || a?.denyExec), maxSteps: typeof a?.maxSteps === "number" ? a.maxSteps : undefined, timeoutMs: typeof a?.timeoutMs === "number" ? a.timeoutMs : undefined, maxMemoryBytes: typeof a?.maxMemoryBytes === "number" ? a.maxMemoryBytes : undefined });
+        const vm = new VM(res.bundle, { args: a?.args ?? [], input: a?.input ?? "", release, denyNet: !!(confined || a?.sandbox || a?.denyNet), denyFs: !!(http || a?.denyFs), denyFsWrite: !!(confined || a?.sandbox || a?.denyFsWrite), denyExec: !!(confined || a?.sandbox || a?.denyExec), maxSteps: num(a?.maxSteps), timeoutMs: timeout(a?.timeoutMs, MCP_TIMEOUT_MS), maxMemoryBytes: memory(a?.maxMemoryBytes) });
         try {
           const r = vm.run();
           return jsonText({ ok: r.exitCode === 0, stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, cached });
@@ -1559,18 +1580,21 @@ async function cmdMcp(): Promise<number> {
           cases: a?.cases !== undefined ? validateCases(a.cases) : undefined,
           input: typeof a?.input === "string" ? a.input : undefined,
           args: Array.isArray(a?.args) ? a.args : undefined,
-          native: !!a?.native, bench: !!a?.bench,
+          native: !!a?.native && !http, denyFs: http, bench: !!a?.bench,
           strict: !!a?.strict, lenient: !!a?.lenient,
-          timeoutMs: typeof a?.timeoutMs === "number" ? a.timeoutMs : undefined,
-          maxSteps: typeof a?.maxSteps === "number" ? a.maxSteps : undefined,
-          maxMemoryBytes: typeof a?.maxMemoryBytes === "number" ? a.maxMemoryBytes : undefined,
+          timeoutMs: timeout(a?.timeoutMs),
+          maxSteps: num(a?.maxSteps),
+          maxMemoryBytes: http && a?.maxMemoryBytes !== undefined ? memory(a.maxMemoryBytes) : num(a?.maxMemoryBytes),
         });
         return { ...jsonText({ ...report, cached }), ...(report.ok ? {} : { isError: true }) };
       }
       case "hattele_repl": {
         const { ReplSession } = await import("./repl.ts");
         const sid = typeof a?.session === "string" ? a.session : `repl-${++replCounter}`;
-        if (!replSessions.has(sid)) replSessions.set(sid, new ReplSession());
+        if (!replSessions.has(sid)) {
+          if (replSessions.size >= 100) replSessions.delete(replSessions.keys().next().value!);
+          replSessions.set(sid, new ReplSession({ denyNet: confined, denyFs: http, denyFsWrite: confined, denyExec: confined, timeoutMs: MCP_TIMEOUT_MS, maxMemoryBytes: memory(undefined) }));
+        }
         const r = replSessions.get(sid).evalLine(String(a?.line ?? ""));
         return jsonText({ session: sid, stdout: r.stdout, diagnostics: r.diagnostics, pending: r.pending });
       }
@@ -1579,62 +1603,22 @@ async function cmdMcp(): Promise<number> {
     }
   };
 
-  const send = (obj: any) => process.stdout.write(JSON.stringify(obj) + "\n");
-  const rl = (await import("node:readline")).createInterface({ input: process.stdin, terminal: false });
-  for await (const line of rl) {
-    if (!line.trim()) continue;
-    let req: any;
-    try { req = JSON.parse(line); } catch { continue; }
-    const { id, method, params } = req;
-    const isNotification = id === undefined || id === null;
-    try {
-      switch (method) {
-        case "initialize":
-          if (!isNotification) send({
-            jsonrpc: "2.0", id,
-            result: {
-              protocolVersion: params?.protocolVersion ?? "2024-11-05",
-              capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false }, prompts: { listChanged: false } },
-              serverInfo: { name: "hattele", version: VERSION },
-              instructions: "Hattele: Rust-like language with mathematical verification for AI agents. Prefer hattele_harness as the single evaluation loop (compile+verify+mem+sandboxed run/cases+optional native parity) and fix failures by stage; or call hattele_check/hattele_verify before hattele_run. Diagnostics carry stable codes; obligations are proved/failed/unknown.",
-            },
-          });
-          break;
-        case "ping":
-          if (!isNotification) send({ jsonrpc: "2.0", id, result: {} });
-          break;
-        case "tools/list":
-          if (!isNotification) send({ jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } });
-          break;
-        case "tools/call": {
-          const result = await callTool(params?.name, params?.arguments ?? {});
-          if (!isNotification) send({ jsonrpc: "2.0", id, result });
-          break;
-        }
-        case "resources/list":
-          if (!isNotification) send({ jsonrpc: "2.0", id, result: { resources: MCP_RESOURCES } });
-          break;
-        case "resources/read": {
-          const content = mcpResourceRead(String(params?.uri ?? ""));
-          if (!isNotification) send({ jsonrpc: "2.0", id, result: { contents: [content] } });
-          break;
-        }
-        case "prompts/list":
-          if (!isNotification) send({ jsonrpc: "2.0", id, result: { prompts: MCP_PROMPTS } });
-          break;
-        case "prompts/get": {
-          const prompt = mcpPromptGet(String(params?.name ?? ""), (params?.arguments ?? {}) as Record<string, string>);
-          if (!isNotification) send({ jsonrpc: "2.0", id, result: prompt });
-          break;
-        }
-        default:
-          if (!isNotification) send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
-      }
-    } catch (e: any) {
-      if (!isNotification) send({ jsonrpc: "2.0", id, error: { code: e?.rpcCode ?? -32000, message: String(e?.message ?? e) } });
-    }
-  }
-  return 0;
+  const server: McpServer = {
+    name: "hattele", version: VERSION, tools: MCP_TOOLS, resources: MCP_RESOURCES, prompts: MCP_PROMPTS,
+    instructions: "Hattele: Rust-like language with mathematical verification for AI agents. Prefer hattele_harness as the single evaluation loop (compile+verify+mem+sandboxed run/cases+optional native parity) and fix failures by stage; or call hattele_check/hattele_verify before hattele_run. Diagnostics carry stable codes; obligations are proved/failed/unknown.",
+    callTool, readResource: mcpResourceRead, getPrompt: mcpPromptGet,
+  };
+  if (!http) { await serveStdio(server); return 0; }
+  const host = flags.host ?? "127.0.0.1";
+  let port: number;
+  try {
+    port = await serveHttp(server, {
+      port: flags.port ?? 3333, host, token: process.env.HATTELE_MCP_TOKEN || null,
+      origins: (process.env.HATTELE_MCP_ORIGINS ?? "").split(",").map((o) => o.trim()).filter(Boolean),
+    });
+  } catch (e: any) { process.stderr.write(`hattele mcp: ${e?.message ?? e}\n`); return 1; }
+  process.stderr.write(`hattele mcp: http://${host.includes(":") ? `[${host}]` : host}:${port}/mcp\n`);
+  return new Promise<number>(() => {});
 }
 
 function cmdLock(): number {
@@ -2710,6 +2694,7 @@ interface HarnessOpts {
   input?: string;
   args?: string[];
   native?: boolean;
+  denyFs?: boolean;
   bench?: boolean;
   strict?: boolean;
   lenient?: boolean;
@@ -2783,7 +2768,7 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
   const runVM = (input: string, args: string[]): CaseRun & { ms: number; mem: any } => {
     const vm = new VM(res!.bundle!, {
       args, input, release: opts.release,
-      denyNet: true, denyFs: false, denyFsWrite: true, denyExec: true,
+      denyNet: true, denyFs: !!opts.denyFs, denyFsWrite: true, denyExec: true,
       maxSteps, timeoutMs, maxMemoryBytes,
     });
     const s0 = performance.now();
@@ -3014,7 +2999,7 @@ function buildSchema(): any {
       { name: "debug", synopsis: "hattele debug <file.ht>  (break/step/print/continue/quit)" },
       { name: "repl", synopsis: "hattele repl" },
       { name: "serve", synopsis: "hattele serve  (newline JSON-RPC daemon: compile/run/check/verify/format/disasm/symbols/repl_eval)" },
-      { name: "mcp", synopsis: "hattele mcp  (Model Context Protocol server: hattele_check/run/verify/format/disasm/symbols/repl)" },
+      { name: "mcp", synopsis: "hattele mcp [--sandbox] [--http [--port 3333] [--host H]]  (Model Context Protocol server: hattele_check/run/verify/format/disasm/symbols/repl)" },
       { name: "lsp", synopsis: "hattele lsp  (Language Server over stdio)" },
       { name: "schema", synopsis: "hattele schema  (this document, as JSON)" },
       { name: "doc", synopsis: "hattele doc <file> [-o out.html]" },
@@ -3371,6 +3356,7 @@ Usage:
   hattele disasm <file.ht>
   hattele serve            agent daemon: newline-delimited JSON-RPC on stdio
   hattele mcp              MCP server (Model Context Protocol) for any MCP client
+  hattele mcp --http       same over Streamable HTTP at http://127.0.0.1:3333/mcp (sandboxed)
   hattele lsp              Language server (LSP) for editors
   hattele test <files...>  run #[test] functions [--native] [--json]
   hattele fuzz <file>      fuzz fuzz_case(x) with mutated seeds [--runs N] [--seed N]
@@ -3412,7 +3398,7 @@ export async function main(argv: string[]): Promise<number> {
     case "repl": return cmdRepl();
     case "debug": return cmdDebug(flags, flags.files);
     case "serve": return cmdServe();
-    case "mcp": return cmdMcp();
+    case "mcp": return cmdMcp(flags);
     case "new": return flags.files[0] ? cmdNew(flags.files[0]) : (process.stderr.write("hattele new: missing name\n"), 2);
     case "add": return flags.files[0] ? cmdAdd(flags.files[0], flags.registry) : (process.stderr.write("hattele add: missing path\n"), 2);
     case "lock": return cmdLock();

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { transpile } from "../src/transpiler.ts";
-import { checkSource, runSource } from "./helpers.ts";
+import { checkSource, findBrowser, runSource } from "./helpers.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const ROOT = join(import.meta.dir, "..");
@@ -134,14 +134,7 @@ describe("--target web builds a browser app from Hattele UI code", () => {
   });
 
   test("real browser: app mounts and click/input handlers update the DOM", () => {
-    const edgeCandidates = [
-      process.env.HATTELE_BROWSER ?? "",
-      "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-      "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-      "C:/Program Files/Google/Chrome/Application/chrome.exe",
-      "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
-    ].filter(Boolean);
-    const browser = edgeCandidates.find((p) => existsSync(p));
+    const browser = findBrowser();
     if (!browser) return; // no browser in this environment; build step above still covers output
     const dir = mkdtempSync(join(tmpdir(), "hattele-web-run-"));
     try {

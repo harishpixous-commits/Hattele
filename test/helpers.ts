@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { VM } from "../src/vm.ts";
 
@@ -27,4 +31,35 @@ export function runSource(source: string, opts: { release?: boolean; args?: stri
 
 export function checkSource(source: string) {
   return compileSource(source);
+}
+
+let browser: string | null | undefined;
+/** A browser that can really dump a page headless, or null. Some installed ones start and print nothing. */
+export function findBrowser(): string | null {
+  if (browser !== undefined) return browser;
+  const candidates = [
+    process.env.HATTELE_BROWSER ?? "",
+    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
+  ].filter((p) => p && existsSync(p));
+  browser = null;
+  for (const p of candidates) {
+    const profile = mkdtempSync(join(tmpdir(), "hattele-browser-"));
+    const r = spawnSync(p, ["--headless=new", "--disable-gpu", "--no-sandbox", `--user-data-dir=${profile}`, "--dump-dom", "data:text/html,<p>works</p>"], { encoding: "utf8", timeout: 20000 });
+    const works = r.stdout?.includes("works");
+    if (!works && process.platform === "win32") {
+      // The launcher may have left a detached browser behind: stop the one using this profile.
+      spawnSync("powershell", ["-NoProfile", "-Command", `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*${basename(profile)}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`]);
+    }
+    try { rmSync(profile, { recursive: true, force: true }); } catch { /* still closing */ }
+    if (works) { browser = p; break; }
+  }
+  if (!browser) {
+    const why = `no browser here can run headless (tried ${candidates.join(", ") || "none"}); set HATTELE_BROWSER to run the browser checks`;
+    if (process.env.CI) throw new Error(why); // never skip them silently there
+    console.warn(why);
+  }
+  return browser;
 }

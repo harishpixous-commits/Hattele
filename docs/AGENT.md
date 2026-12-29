@@ -39,6 +39,41 @@ Errors at the protocol level: `{id, ok: false, error}`.
 - Programs read stdin lines via `input()`; provide them in `run.input`.
   Program arguments are `args()` / the `run.args` array.
 
+## MCP server (`hattele mcp`)
+
+The same compiler for any Model Context Protocol client. It speaks both forms of
+the protocol: clients that open with `initialize` (2024-11-05 to 2025-11-25) and
+clients of 2026-07-28, which send the version with every request.
+
+| Client | Configuration |
+|---|---|
+| Claude Code, Claude Desktop, Cursor, Gemini CLI, Windsurf | `{"mcpServers": {"hattele": {"command": "hattele", "args": ["mcp"]}}}` |
+| VS Code, GitHub Copilot | `{"servers": {"hattele": {"type": "stdio", "command": "hattele", "args": ["mcp"]}}}` |
+| Codex (`config.toml`) | `[mcp_servers.hattele]` with `command = "hattele"` and `args = ["mcp"]` |
+
+From a checkout, use `bun` with `["run", "src/cli.ts", "mcp"]` instead; this repo
+ships that as `.mcp.json`, `.cursor/mcp.json` and `.vscode/mcp.json`.
+
+Tools: `hattele_check`, `hattele_verify`, `hattele_run`, `hattele_harness`,
+`hattele_format`, `hattele_disasm`, `hattele_symbols`, `hattele_repl`. A program is
+passed as `source` (or `path` over stdio). Resources: `hattele://schema`,
+`hattele://spec`, `hattele://examples`, `hattele://version`. Prompts:
+`hattele-verified-fn`, `hattele-webapp`, `hattele-fix-failures`. A run is stopped
+after 30 seconds unless `timeoutMs` says otherwise. `--sandbox` denies network,
+processes and file writes to every program.
+
+### Over HTTP
+
+`hattele mcp --http [--port 3333] [--host 127.0.0.1]` serves Streamable HTTP at `/mcp`.
+
+- Every program is sandboxed: no network, processes or files, at most 30 seconds
+  and 512 MiB allocated. `path` and native parity are not available.
+- Requests from web pages of other origins are refused. Allow some with
+  `HATTELE_MCP_ORIGINS=https://a.example,https://b.example`.
+- `HATTELE_MCP_TOKEN` makes clients send `Authorization: Bearer <token>`. It is
+  required for any `--host` other than this machine. There is no TLS here: put a
+  proxy that has it in front.
+
 ## Minimal client (Python)
 
 ```python

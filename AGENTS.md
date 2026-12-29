@@ -54,8 +54,9 @@ to spawn the CLI, never hardcode `bun`.
 
 Agent programmatic access (prefer these over scraping stderr):
 
-- **MCP**: `hattele mcp` — tools `hattele_check`, `hattele_run`,
-  `hattele_verify`, `hattele_format`, `hattele_disasm`, `hattele_symbols`.
+- **MCP**: `hattele mcp` (stdio) or `hattele mcp --http` — tools `hattele_check`,
+  `hattele_run`, `hattele_verify`, `hattele_harness`, `hattele_format`,
+  `hattele_disasm`, `hattele_symbols`, `hattele_repl`. See `docs/AGENT.md`.
 - **Daemon**: `hattele serve` — newline JSON-RPC (`compile` cached by
   content hash, `run`, `format`, ...). See `docs/AGENT.md`.
 - **CLI JSON**: `check --json`, `verify --json` emit structured diagnostics
@@ -134,7 +135,8 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/vm.ts` | stack VM, checked arithmetic, runtime contracts |
 | `src/transpiler.ts` | AST → JS (native/JIT backend, `--exe`) |
 | `src/formatter.ts` | idempotent AST printer |
-| `src/cli.ts` | CLI + `serve` daemon + `mcp` server + REPL |
+| `src/cli.ts` | CLI + `serve` daemon + MCP tools, resources and prompts |
+| `src/mcp.ts` | MCP protocol: versions, stdio and HTTP transports |
 | `examples/*.ht` | runnable examples (keep VM/native parity for all examples; ui_framework runs headless on VM/native/AOT, ui_app needs `--target web`) |
 | `test/*.test.ts` | suites incl. native parity + MCP protocol |
 | `docs/SPEC.md`, `docs/AGENT.md` | language spec, daemon protocol |

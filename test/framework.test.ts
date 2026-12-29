@@ -8,23 +8,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { transpile } from "../src/transpiler.ts";
-import { runSource } from "./helpers.ts";
+import { findBrowser, runSource } from "./helpers.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const ROOT = join(import.meta.dir, "..");
 const EXAMPLE = join(ROOT, "examples", "ui_framework.ht");
 const DATA = join(ROOT, "examples", "ui_data.json");
-
-function browserPath(): string | undefined {
-  const candidates = [
-    process.env.HATTELE_BROWSER ?? "",
-    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-    "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
-    "C:/Program Files/Google/Chrome/Application/chrome.exe",
-    "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome",
-  ].filter(Boolean);
-  return candidates.find((p) => existsSync(p));
-}
 
 function findRustc(): string | null {
   const exe = process.platform === "win32" ? "rustc.exe" : "rustc";
@@ -132,7 +121,7 @@ async function stopProcess(child: ChildProcess): Promise<void> {
 }
 
 async function runHeadless(url: string, timeoutMs = 30000): Promise<string> {
-  const browser = browserPath();
+  const browser = findBrowser();
   if (!browser) throw new Error("no browser found");
   const profile = mkdtempSync(join(tmpdir(), "hattele-fw-browser-"));
   try {
@@ -445,7 +434,7 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
       expect(appJs.status).toBe(200);
       expect(await appJs.text()).toContain("__htHydrate");
 
-      if (browserPath()) {
+      if (findBrowser()) {
         const proxyServer = createHttpServer(async (req, res) => {
           try {
             const upstream = await fetch(base + (req.url ?? "/"));

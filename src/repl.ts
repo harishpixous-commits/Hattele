@@ -46,6 +46,7 @@ export interface ReplResult {
 }
 
 export class ReplSession {
+  constructor(private limits: ConstructorParameters<typeof VM>[1] = {}) {}
   itemsText = "";
   stmtsText = "";
   pending = "";
@@ -62,7 +63,7 @@ export class ReplSession {
       if (res.parseError) diags.push(`error: ${res.parseError.msg}`);
       return { stdout: "", diagnostics: diags, pending: false };
     }
-    const vm = new VM(res.bundle, {});
+    const vm = new VM(res.bundle, this.limits);
     try {
       const r = vm.run();
       return { stdout: r.stdout + r.stderr, diagnostics: [], pending: false };
