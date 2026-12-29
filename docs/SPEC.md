@@ -42,8 +42,8 @@ Attributes: `#[total]` (no panics + terminates — verified as far as obligation
 `#![total]` / `#![never_panics]` crate defaults; trait default method bodies are used
 when an impl omits them.
 
-Parameters: `name: Type`, `mut name: Type`, `&self`, `&mut self`, `self`. Type
-annotations may be omitted (inferred); return types may be omitted.
+Parameters: `name: Type`, `mut name: Type`, `&self`, `&mut self`, `self`. Parameter and
+return types may be omitted; section 2 says how they are found.
 
 ## 2. Types
 
@@ -54,14 +54,42 @@ annotations may be omitted (inferred); return types may be omitted.
 References are erased at runtime (values are shared where the host semantics requires);
 the checker distinguishes `&self` (no field assignment) from `&mut self`.
 
+### Type rules
+
+Every expression has one type, known before the program runs. What does not fit is an error,
+and so is a type nothing in the program decides (`type-unknown`: write an annotation).
+
+- `let` types, closure types, omitted parameter and return types and the type arguments of
+  generic code are worked out from their use. A function with omitted parameter types, or with
+  generics, is checked once for each set of types it is called with, so
+  `fn add(a, b) { a + b }` works for two numbers and for two strings and is an error for one of each.
+- The only conversions without `as` or a call: any integer where another integer type is
+  declared (range-checked, section 4) and an integer where a float is declared. In arithmetic
+  and comparisons an integer and a float give a float. `str`, `char`, `bool`, `Option` and
+  `Result` never convert by themselves.
+- `==` and `!=` need two values of the same type (not functions). `< <= > >=` work on numbers,
+  `str` and `char`. `sort`, `min` and `max` also order `bool` (`false` first), tuples and `Vec`
+  (element by element), `Option` (`None` first) and `Result` (`Ok` first); text is ordered by
+  code point and NaN comes last. A struct or enum has no order: use `sort_by_key` or `sort_by`.
+- `as` converts between numbers, from `bool` and `char` to an integer, from an integer to
+  `char`, and anything printable to `str`. Text becomes a number with `parse`, `int` or `float`.
+- Conditions are `bool`. The branches of an `if` or `match` whose value is used have one type;
+  an `if` without `else` has no value.
+- A trait value (`x: Show`, `Vec<Show>`) holds a struct that implements the trait. When a generic
+  function calls a trait method on several types, only structs can be mixed so far
+  (`unsupported` otherwise).
+- A name means its innermost binding: a local, then the program's own functions and constants,
+  then the built-in functions. Two items of the same kind cannot share a name.
+
 ## 3. Expressions (precedence low → high)
 
 assignment `= += -= *= /= %= <<= >>=` · range `.. ..=` · `||` · `&&` ·
 `== !=` · `< <= > >=` · `|` · `^` · `&` · `<< >>` · `+ -` · `* / %` ·
 `as` cast · unary `- ! ~ * & &mut` · postfix calls/index/field/method/`?`
 
-Forms: literals (int decimal/hex/oct/bin with `_`, floats, strings with `\n \t \r \\ \" \0 \u{...}` and
-line continuations, raw strings `r"..."`/`r#"..."#`, chars), names/paths, tuple `(a, b)`,
+Forms: literals (int decimal/hex/oct/bin with `_`, floats, both with an optional
+type suffix as in `200u8` or `1.5f32`, strings with `\n \t \r \\ \" \' \0 \x41 \u{...}` and
+line continuations (any other escape is an error), raw strings `r"..."`/`r#"..."#`, chars), names (letters and digits of any script, `_`)/paths, tuple `(a, b)`,
 array `[a, b]`, repeat `[v; n]` / `vec![v; n]`, struct literals `Name { f: v, g }`, blocks, `if/else if/else`,
 `match`, `while`, `loop`, `for pat in expr`, closures `|a, b| expr` / `|a| { block }`,
 calls `f(x)`, associated `Type::method(x)`, methods `x.m(y)`, turbofish `x.m::<T>(y)`,
@@ -75,7 +103,10 @@ macros `println!(...) print! eprintln! format! assert!(c, msg) assert_eq!(a, b) 
 `name`, `mut name`, `_`, literals, ranges `0..=9`, tuples `(a, b)`, struct
 `Name { f, g: pat, .. }`, variants `Enum::Var(pat)` / `Some(pat)` / unit `None`,
 references `&pat`, or-patterns `A | B` (match arms, with optional `if guard`).
-Match exhaustiveness is checked for enums and `bool`.
+A `match` has to cover every value: enums, `bool`, tuples and structs at any depth, integer and
+`char` ranges, with `_` for `str` and floats. Missing patterns are listed (`non-exhaustive`), an
+arm that can never be reached is a warning (`unreachable-arm`), and the pattern of a `let` or
+`for` has to match always (`refutable-pattern`).
 
 ### Loops and termination annotations
 
@@ -92,8 +123,6 @@ variant that is known to stay non-negative; without a lower bound the result is 
 - `i8 i16 i32 u8 u16 u32` arithmetic is held to the declared width: a result outside it
   traps in debug and wraps in release, on every backend. `wrapping_*`/`saturating_*` use the
   declared width too. A literal outside its declared type is a compile error (`literal-range`).
-- Declared types are enforced (`type-mismatch`) at `let`, assignment, arguments, struct
-  fields, enum payloads and `Vec::push`.
 - `&mut` to a scalar (`int`, float, `bool`, `char`, `str`) is allowed as a call argument, on
   a variable, field or element; writes are visible to the caller when the call returns.
   Binding, storing or returning one, or replacing a whole `Vec`/struct through `&mut`, is
@@ -112,6 +141,9 @@ variant that is known to stay non-negative; without a lower bound the result is 
   trunc fract sin cos tan ln log2 log10 exp pow powi powf signum clamp gcd lcm
   rem_euclid div_euclid wrapping_* saturating_* is_nan is_finite is_infinite cmp`,
   Option/Result `unwrap expect unwrap_or unwrap_or_else is_some is_none is_ok is_err ok map and_then flatten`.
+  On a `Vec`, `min max min_by max_by reduce first last get find pop` give an `Option`, `None` when
+  there is no element. The function given to `sort_by`, `min_by` and `max_by` answers with a number
+  like `a.cmp(b)`, or with a `bool` that is true when `a` goes first.
 - Builtin functions: `len(x)`, `str(x)`, `int(x)`, `float(x)`, `abs`, `min`, `max`,
   `sqrt`, `pow`, `input()` (next stdin line, `""` at EOF), `args()` (`Vec<str>` program args), `exit(code)`,
   `env(name)`, `env_or(name, default)`, `time_ms()`, `sleep_ms(n)`, `random_i64(bound)` (uniform in `[0, bound)`),
@@ -525,8 +557,13 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 
 ## 7. Diagnostics
 
-Stable codes: `unknown-name unknown-function unknown-field unknown-method unknown-variant
-unknown-struct unknown-trait missing-field missing-trait-method arity return-type
-branch-type cond-type operand-type assert-type prove-type contract-type ghost-type
-assign-immutable assign-const assign-ref-self assign-target break-outside
-continue-outside non-exhaustive empty-match use-after-move unreachable-arm unused-variable`.
+`file:line:col: error[code]: message`, or `diagnostics` in `--json`. A program with an error is
+never run or built. The codes are stable; `hattele schema` lists them too:
+
+- names: `unknown-name unknown-function unknown-field unknown-method unknown-variant unknown-struct unknown-type unknown-trait unknown-macro unknown-edition ambiguous-variant duplicate-definition`
+- types: `type-mismatch return-type branch-type cond-type operand-type arity index-type invalid-cast deref not-callable not-iterable try-type await-non-future break-value builtin-value if-without-else uninitialised format assert-type prove-type contract-type ghost-type`
+- declarations: `type-unknown type-arguments trait-bound trait-signature missing-field missing-trait-method literal-range integer-width unsupported`
+- patterns: `non-exhaustive unreachable-arm empty-match pattern-type constant-pattern refutable-pattern let-else`
+- variables, references, loops: `assign-immutable assign-const assign-ref-self assign-shared-ref assign-target use-after-move borrow-immutable double-mut-borrow mut-ref-unsupported break-outside continue-outside`
+- effects and data flow: `missing-effect tainted-sink secret-print unused-variable`
+- `parse-error` (editors): the text is not Hattele; the commands print it without a code.

@@ -2794,7 +2794,6 @@ interface FnCtx {
   node: any;
   jsName: string;
   paramJs: string[];
-  topName: string | null; // bare name for top-level fns (self-call detection by name)
   selfTail: boolean;
   fnLabel: string | null;
 }
@@ -2938,42 +2937,28 @@ class Transpiler {
   isSelfCallNode(e: any): boolean {
     const ctx = this.fnCtx;
     if (!ctx || !e) return false;
-    if (e.k === "call") {
-      if (e._sig?.node === ctx.node) return true;
-      if (ctx.topName && e.f?.k === "name" && e.f.name === ctx.topName) return true;
-      return false;
-    }
-    if (e.k === "method") return e._sig?.node === ctx.node;
-    return false;
+    return (e.k === "call" || e.k === "method") && e._sig?.node === ctx.node;
   }
 
-  scanSelfTail(x: any, tail: boolean, fnNode: any, topName: string | null): boolean {
+  scanSelfTail(x: any, tail: boolean, fnNode: any): boolean {
     if (!x || typeof x !== "object") return false;
-    if (Array.isArray(x)) return x.some((y) => this.scanSelfTail(y, false, fnNode, topName));
+    if (Array.isArray(x)) return x.some((y) => this.scanSelfTail(y, false, fnNode));
     if (x.k === "closure") return false;
-    const selfCall = (e: any) => {
-      if (!e) return false;
-      if (e.k === "call") {
-        if (e._sig?.node === fnNode) return true;
-        if (topName && e.f?.k === "name" && e.f.name === topName) return true;
-      }
-      if (e.k === "method" && e._sig?.node === fnNode) return true;
-      return false;
-    };
+    const selfCall = (e: any) => (e?.k === "call" || e?.k === "method") && e._sig?.node === fnNode;
     if (tail && selfCall(x)) return true;
     if (x.k === "return") return x.value ? selfCall(x.value) : false;
     if (x.k === "block") {
-      for (const st of x.stmts ?? []) if (this.scanSelfTail(st, false, fnNode, topName)) return true;
-      return x.tail ? this.scanSelfTail(x.tail, true, fnNode, topName) : false;
+      for (const st of x.stmts ?? []) if (this.scanSelfTail(st, false, fnNode)) return true;
+      return x.tail ? this.scanSelfTail(x.tail, true, fnNode) : false;
     }
     if (x.k === "if") {
-      return this.scanSelfTail(x.then, true, fnNode, topName) || (x.els ? this.scanSelfTail(x.els, true, fnNode, topName) : false);
+      return this.scanSelfTail(x.then, true, fnNode) || (x.els ? this.scanSelfTail(x.els, true, fnNode) : false);
     }
-    if (x.k === "match") return (x.arms ?? []).some((a: any) => this.scanSelfTail(a.body, true, fnNode, topName));
+    if (x.k === "match") return (x.arms ?? []).some((a: any) => this.scanSelfTail(a.body, true, fnNode));
     for (const k in x) {
       if (k === "_sig" || k === "sp") continue;
       const v = x[k];
-      if (v && typeof v === "object" && this.scanSelfTail(v, false, fnNode, topName)) return true;
+      if (v && typeof v === "object" && this.scanSelfTail(v, false, fnNode)) return true;
     }
     return false;
   }
@@ -3002,10 +2987,9 @@ class Transpiler {
     this.loopStack = [];
     const params = node.params ?? [];
     const paramJs: string[] = params.map((p: any, i: number) => this.declare(p.selfKind ? "self" : p.name === "_" ? `_${i}` : p.name));
-    const topName = owner ? null : node.name;
-    const selfTail = this.scanSelfTail(node.body, false, node, topName);
+    const selfTail = this.scanSelfTail(node.body, false, node);
     const fnLabel = selfTail ? this.label() : null;
-    this.fnCtxs.push({ node, jsName, paramJs, topName, selfTail, fnLabel });
+    this.fnCtxs.push({ node, jsName, paramJs, selfTail, fnLabel });
     const bodyLines = this.genBlock(node.body, "return");
     this.fnCtxs.pop();
     this.scopes = savedScopes;
@@ -3618,14 +3602,12 @@ class Transpiler {
         const parts2 = argStrs().map((a: string, i: number) => `${JSON.stringify(String(i))}: ${a}`);
         return `{$t: ${JSON.stringify(last)}, ${parts2.join(", ")}}`;
       }
-      // builtins (mirror checker precedence)
+      if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
+        return `${this.fnByNode.get(e._sig.node)}(${argStrs().join(", ")})`;
+      }
       if (f.k === "name") {
         const b = this.genBuiltinCall(f.name, e);
         if (b !== null) return b;
-      }
-      // direct known function
-      if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
-        return `${this.fnByNode.get(e._sig.node)}(${argStrs().join(", ")})`;
       }
       const q = this.fnByQualified.get(parts.join("::"));
       if (q) return `${q}(${argStrs().join(", ")})`;

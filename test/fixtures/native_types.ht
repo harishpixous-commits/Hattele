@@ -1,0 +1,68 @@
+// Types nobody wrote down, generic code and trait values: every backend prints the same.
+struct P { x: i64, name: str }
+enum E { A(i64), B { w: f64 }, C }
+trait Show { fn show(&self) -> str; fn twice(&self) -> str { self.show() + self.show() } }
+impl Show for P { fn show(&self) -> str { self.name } }
+struct Dot {}
+impl Show for Dot { fn show(&self) -> str { "dot" } }
+impl Show for E { fn show(&self) -> str { match self { E::A(n) => format!("A{}", n), E::B { w } => format!("B{}", w), E::C => "C" } } }
+fn opt(b: bool) -> Option<i64> { if b { Some(1) } else { None } }
+fn res(b: bool) -> Result<i64, str> { if b { Ok(1) } else { Err("no") } }
+
+// types left out are worked out from the calls
+fn add(a, b) { a + b }
+fn first<T>(v: Vec<T>) -> Option<T> { if v.is_empty() { None } else { Some(v[0]) } }
+fn swap<A, B>(p: (A, B)) -> (B, A) { (p.1, p.0) }
+fn apply(f, x) { f(f(x)) }
+fn all(items: Vec<Show>) -> str { let mut s = ""; for i in items { s = s + i.show() + i.twice() + ";"; } s }
+fn total(b: bool) -> Result<i64, str> { let a = res(b)?; let c = res(true)?; Ok(a + c) }
+fn maybe(b: bool) -> Option<str> { let a = opt(b)?; Some(format!("got {}", a)) }
+fn early(n: i64) -> str { if n > 10 { return "big"; } let t = if n > 5 { "mid" } else { return "small"; }; t }
+fn fact(n: i64) -> i64 { if n <= 1 { 1 } else { n * fact(n - 1) } }
+fn count(n) { if n == 0 { 0 } else { 1 + count(n - 1) } }
+struct Stack<T> { items: Vec<T> }
+impl<T> Stack<T> {
+    fn new() -> Stack<T> { Stack { items: vec![] } }
+    fn push(&mut self, x: T) { self.items.push(x); }
+    fn pop(&mut self) -> Option<T> { self.items.pop() }
+    fn size(&self) -> usize { self.items.len() }
+}
+
+fn main() {
+    println!("{} {} {}", add(1, 2), add(1.5, 2), add("a", "b"));
+    println!("{:?} {:?} {:?}", first(vec![7, 8]), first(vec!["x"]), first(vec![0; 0]));
+    let (a, b) = swap((1, "one"));
+    println!("{} {}", a, b);
+    println!("{} {}", apply(|x| x * 3, 2), apply(|s| s + "!", "hey"));
+    println!("{}", all(vec![P { x: 1, name: "p" }, Dot {}]));
+    println!("{:?} {:?}", total(true), total(false));
+    println!("{:?} {:?}", maybe(true), maybe(false));
+    println!("{} {} {}", early(20), early(7), early(1));
+    println!("{} {}", fact(10), count(5));
+    let mut s = Stack::new();
+    s.push(1.5); s.push(2.5);
+    println!("{} {:?} {}", s.size(), s.pop(), s.size());
+    let mut m = Map::new();
+    for w in "a b a c a".split(" ") { m.insert(w, m.get(w).unwrap_or(0) + 1); }
+    let mut ks = m.keys(); ks.sort();
+    for k in ks { print!("{}={} ", k, m[k]); }
+    println!("");
+    let nested = vec![Some(vec![1, 2]), None, Some(vec![])];
+    for n in nested { match n { Some(v) if v.len() > 1 => println!("many {}", v.len()), Some(v) => println!("few {}", v.len()), None => println!("none") } }
+    let words = vec!["pear", "fig", "apple"];
+    let mut by = words.clone(); by.sort_by_key(|w| w.len());
+    println!("{:?} {:?}", by, words.iter().map(|w| w.len()).max());
+    let big: Vec<i64> = (1..=5).filter(|n| n % 2 == 1).map(|n| n * n).collect();
+    println!("{:?} {}", big, big.iter().fold(0, |t, n| t + n));
+    let eb = E::B { w: 2.5 }; let v = match eb { E::A(n) => n as f64, E::B { w } => w, E::C => 0.0 };
+    println!("{} {}", v, if v > 2.0 { "over" } else { "under" });
+    let found = loop { break 42; };
+    println!("{} {}", found, 7 as f64 / 2.0);
+    let t: (i64, (str, bool)) = (1, ("in", true));
+    println!("{} {} {}", t.0, (t.1).0, (t.1).1);
+    let f: f64 = 3; let u: u8 = 200; let w: i64 = u; println!("{} {}", f, w + 100);
+    let mut grid = vec![vec![0; 3]; 2]; grid[1][2] = 5; println!("{:?}", grid);
+    println!("{}", res(false).unwrap_or(9) + opt(false).unwrap_or(1));
+    let c: char = "héy".chars()[1]; println!("{} {}", c, c == 'é');
+    let k = "12".parse::<i64>().unwrap() + int("30"); println!("{}", k);
+}

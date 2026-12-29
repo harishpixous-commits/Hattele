@@ -72,8 +72,9 @@ closures, `for`/`while`/`loop`, ranges, `as` casts, `?`, generics (erased),
 `Option`/`Result`/`Map`, ownership move-checking (use-after-move is a compile error),
 macros (`println!`, `vec!`, `assert!`, `assert_eq!`, `prove! {}`), module files via
 `mod name;`, project files (`hattele.toml` with `entry`/`deps`), and a system stdlib
-(`env`, `time_ms`, `sleep_ms`, `random_i64`, `input`, `args`). Types are inferred
-where convenient; annotations are checked where present. Full reference:
+(`env`, `time_ms`, `sleep_ms`, `random_i64`, `input`, `args`). Every
+expression has a type known before the program runs: most annotations can be left
+out, and code whose types do not fit is refused with the reason and the place. Full reference:
 [`docs/SPEC.md`](docs/SPEC.md).
 
 **Full-stack reactive UI in Hattele itself:** signals (`signal`/`state`,
@@ -159,7 +160,8 @@ with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
 .HT source
   └─ lexer.ts      single pass, interned symbols, spans
   └─ parser.ts     recursive descent + Pratt expressions, Rust-like grammar
-  └─ checker.ts    type checker (inference)
+  ├─ types.ts      type engine: one type for every expression, or an error
+  └─ checker.ts    moves, borrows, effects, taint; runs the verifier
   └─ flow.ts       verifier: flow-sensitive interval/relational analysis of obligations
   └─ lower.ts      `&mut` scalar lowering + integer-width rules shared by all backends
   └─ compiler.ts   one-pass AST → flat bytecode (constant folding, tail calls, closures)

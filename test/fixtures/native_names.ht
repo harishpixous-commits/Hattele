@@ -1,0 +1,30 @@
+// A name means the innermost thing it is bound to, also when a built-in has the same name.
+trait Show { fn show(&self) -> str; fn twice(&self) -> str { self.show() + self.show() } }
+struct P { n: i64 }
+struct Q { n: i64 }
+impl Show for P { fn show(&self) -> str { format!("P{}", self.n) } }
+impl Show for Q { fn show(&self) -> str { format!("Q{}", self.n) } }
+impl P { fn len(&self) -> i64 { 7 } fn get(&self, i: i64) -> i64 { i } fn push(&self, i: i64) -> i64 { self.n + i } }
+fn abs(x: i64) -> i64 { x * 100 }
+fn count(x: i64) -> i64 { x + 1 }
+fn double(x: i64) -> i64 { x * 2 }
+fn step(n: i64) -> i64 { let step = |x| x + 1; step(n) }
+fn both<T: Show>(x: T) -> str { x.twice() + x.show() }
+fn down(n: i64, acc: i64) -> i64 { if n == 0 { acc } else { down(n - 1, acc + n) } }
+
+fn main() {
+    println!("{} {}", abs(-5), count(1));
+    let double = |x| x * 3;
+    println!("{}", double(5));
+    let max = |a, b| a;
+    println!("{} {}", max(1, 2), step(5));
+    for i in 0..3 { print!("{} ", max(i, 9)); }
+    println!("");
+    let p = P { n: 1 };
+    println!("{} {} {}", p.len(), p.get(5), p.push(2));
+    println!("{} {}", both(P { n: 3 }), both(Q { n: 4 }));
+    println!("{}", P::show(P { n: 5 }) + Show::show(Q { n: 6 }));
+    let len = vec![1, 2, 3].len(); println!("{} {}", len, down(100, 0));
+    { let len = "inner"; println!("{}", len); }
+    println!("{}", len);
+}

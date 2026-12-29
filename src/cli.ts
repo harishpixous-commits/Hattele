@@ -14,8 +14,8 @@
 //   hattele bench [file.ht]
 //   hattele --version | --help
 
-import { Lexer } from "./lexer.ts";
-import { parseSource } from "./parser.ts";
+import { Lexer, LexError } from "./lexer.ts";
+import { ParseError, parseSource } from "./parser.ts";
 import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
 import { analyzeMemory } from "./smartmem.ts";
 import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
@@ -30,6 +30,7 @@ async function loadTranspile(): Promise<(program: any, checker: any) => string> 
 }
 import { formatProgram, formatExpr } from "./formatter.ts";
 import { buildCertificate, verifyCertificate, sourceHashOf } from "./certify.ts";
+import { DIAGNOSTIC_CODES } from "./codes.ts";
 import { cpSync, existsSync, mkdirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { serveHttp, serveStdio, type McpServer } from "./mcp.ts";
 import { basename, dirname, join, resolve, extname, relative, sep } from "node:path";
@@ -49,7 +50,7 @@ export interface CompileResult {
   program?: any;
   checker?: Checker;
   compilerErrors: { msg: string; line: number; col: number; pos: number }[];
-  parseError?: { msg: string; line: number; col: number };
+  parseError?: { msg: string; line: number; col: number; file?: string };
   source: string;
   hash: string;
   ms: number;
@@ -98,44 +99,50 @@ function maybeSaveDiskCache(before: number): void {
   if (Date.now() - _lastCacheSave >= 250) saveDiskCacheNow();
 }
 
+const sourceHash = (source: string, release: boolean) => sha256(source + (release ? ":release" : ":debug"));
+
+/** What compiling a text that does not parse gives. Any other error is thrown again. */
+function syntaxError(e: any, source: string, release: boolean, t0: number): CompileResult {
+  if (!(e instanceof ParseError || e instanceof LexError)) throw e;
+  return {
+    ok: false, diagnostics: [], obligations: [], compilerErrors: [], parseError: { msg: e.message, line: e.line, col: e.col, file: (e as any).file },
+    source, hash: sourceHash(source, release), ms: performance.now() - t0,
+  };
+}
+
+/** The result of compiling a checked program. Code is generated only when it has no errors. */
+function generate(program: any, checker: Checker, source: string, release: boolean, t0: number): CompileResult {
+  const result = (compilerErrors: CompileResult["compilerErrors"], bundle?: Bundle): CompileResult => ({
+    ok: !!bundle && !compilerErrors.length && bundle.main >= 0, diagnostics: checker.diags, obligations: checker.obligations,
+    compilerErrors, bundle, program, checker, source, hash: sourceHash(source, release), ms: performance.now() - t0,
+  });
+  if (checker.diags.some((d) => d.level === "error")) return result([]);
+  const compiler = new Compiler(program, checker, { release });
+  try {
+    const bundle = compiler.compile();
+    bundle.source = source;
+    return result(compiler.errors, bundle);
+  } catch (e: any) {
+    return result([{ msg: String(e?.message ?? e), line: 1, col: 1, pos: 0 }]);
+  }
+}
+
 export function compileSource(source: string, opts: { release?: boolean; name?: string; verifyCache?: Map<string, Obligation[]> } = {}): CompileResult {
   const t0 = performance.now();
-  const hash = sha256(source + (opts.release ? ":release" : ":debug"));
   const lexer = new Lexer();
   let program: any;
   try {
     const toks = lexer.tokenize(source);
     program = parseSource(toks, lexer);
   } catch (e: any) {
-    return {
-      ok: false, diagnostics: [], obligations: [], compilerErrors: [],
-      parseError: { msg: e.message, line: e.line ?? 1, col: e.col ?? 1 },
-      source, hash, ms: performance.now() - t0,
-    };
+    return syntaxError(e, source, !!opts.release, t0);
   }
   const diskCache = opts.verifyCache ? null : diskVerifyCache();
   const cacheBefore = diskCache ? diskCache.size : 0;
   const checker = new Checker(program, { verifyCache: opts.verifyCache ?? diskCache ?? undefined });
   checker.check();
   if (diskCache) maybeSaveDiskCache(cacheBefore);
-  const compiler = new Compiler(program, checker, { release: !!opts.release });
-  let bundle: Bundle | undefined;
-  try {
-    bundle = compiler.compile();
-    bundle.source = source;
-  } catch (e: any) {
-    return {
-      ok: false, diagnostics: checker.diags, obligations: checker.obligations,
-      compilerErrors: [{ msg: String(e?.message ?? e), line: 1, col: 1, pos: 0 }],
-      program, checker, source, hash, ms: performance.now() - t0,
-    };
-  }
-  const hasError = checker.diags.some((d) => d.level === "error") || compiler.errors.length > 0 || bundle.main < 0;
-  return {
-    ok: !hasError, diagnostics: checker.diags, obligations: checker.obligations,
-    compilerErrors: compiler.errors, bundle, program, checker,
-    source, hash, ms: performance.now() - t0,
-  };
+  return generate(program, checker, source, !!opts.release, t0);
 }
 
 export function loadProgramFromFiles(paths: string[]): { source: string; program: any } {
@@ -153,8 +160,9 @@ export function loadProgramFromFiles(paths: string[]): { source: string; program
     const source = readFileSync(file, "utf8");
     combinedSource += source + "\n";
     const lexer = new Lexer();
-    const toks = lexer.tokenize(source);
-    const prog = parseSource(toks, lexer);
+    let prog: any;
+    try { prog = parseSource(lexer.tokenize(source), lexer); }
+    catch (e: any) { throw Object.assign(e, { file: relative(process.cwd(), file).replace(/\\/g, "/"), source: combinedSource }); }
     crateAttrs.push(...(prog.crateAttrs ?? []));
     imports.push(...(prog.imports ?? []));
     for (const item of prog.items) {
@@ -179,32 +187,17 @@ export function loadProgramFromFiles(paths: string[]): { source: string; program
 }
 
 export function compileFiles(paths: string[], opts: { release?: boolean; verifyCache?: Map<string, Obligation[]> } = {}): CompileResult {
-  const { source, program } = loadProgramFromFiles(paths);
   const t0 = performance.now();
-  const hash = sha256(source + (opts.release ? ":release" : ":debug"));
+  let loaded: { source: string; program: any };
+  try { loaded = loadProgramFromFiles(paths); }
+  catch (e: any) { return syntaxError(e, e.source, !!opts.release, t0); }
+  const { source, program } = loaded;
   const diskCache = opts.verifyCache ? null : diskVerifyCache();
   const cacheBefore = diskCache ? diskCache.size : 0;
   const checker = new Checker(program, { verifyCache: opts.verifyCache ?? diskCache ?? undefined });
   checker.check();
   if (diskCache) maybeSaveDiskCache(cacheBefore);
-  const compiler = new Compiler(program, checker, { release: !!opts.release });
-  let bundle: Bundle | undefined;
-  try {
-    bundle = compiler.compile();
-    bundle.source = source;
-  } catch (e: any) {
-    return {
-      ok: false, diagnostics: checker.diags, obligations: checker.obligations,
-      compilerErrors: [{ msg: String(e?.message ?? e), line: 1, col: 1, pos: 0 }],
-      program, checker, source, hash, ms: performance.now() - t0,
-    };
-  }
-  const hasError = checker.diags.some((d) => d.level === "error") || compiler.errors.length > 0 || bundle.main < 0;
-  return {
-    ok: !hasError, diagnostics: checker.diags, obligations: checker.obligations,
-    compilerErrors: compiler.errors, bundle, program, checker,
-    source, hash, ms: performance.now() - t0,
-  };
+  return generate(program, checker, source, !!opts.release, t0);
 }
 
 function obligationSummary(obs: Obligation[]) {
@@ -229,7 +222,7 @@ function printDiagnostics(res: CompileResult, file: string) {
     process.stderr.write(`${file}:${e.line}:${e.col}: error: ${e.msg}\n`);
   }
   if (res.parseError) {
-    process.stderr.write(`${file}:${res.parseError.line}:${res.parseError.col}: error: ${res.parseError.msg}\n`);
+    process.stderr.write(`${res.parseError.file ?? file}:${res.parseError.line}:${res.parseError.col}: error: ${res.parseError.msg}\n`);
   }
 }
 
@@ -378,30 +371,15 @@ async function parallelVerify(program: any, checker: Checker): Promise<Obligatio
 }
 
 async function compileFilesParallel(files: string[], opts: { release?: boolean; verifyCache?: Map<string, Obligation[]> } = {}): Promise<CompileResult> {
-  const { source, program } = loadProgramFromFiles(files);
   const t0 = performance.now();
-  const hash = sha256(source + (opts.release ? ":release" : ":debug"));
+  let loaded: { source: string; program: any };
+  try { loaded = loadProgramFromFiles(files); }
+  catch (e: any) { return syntaxError(e, e.source, !!opts.release, t0); }
+  const { source, program } = loaded;
   const checker = new Checker(program, { verifyCache: opts.verifyCache, deferVerify: true });
   checker.check();
   checker.obligations = await parallelVerify(program, checker);
-  const compiler = new Compiler(program, checker, { release: !!opts.release });
-  let bundle: Bundle | undefined;
-  try {
-    bundle = compiler.compile();
-    bundle.source = source;
-  } catch (e: any) {
-    return {
-      ok: false, diagnostics: checker.diags, obligations: checker.obligations,
-      compilerErrors: [{ msg: String(e?.message ?? e), line: 1, col: 1, pos: 0 }],
-      program, checker, source, hash, ms: performance.now() - t0,
-    };
-  }
-  const hasError = checker.diags.some((d) => d.level === "error") || compiler.errors.length > 0 || bundle.main < 0;
-  return {
-    ok: !hasError, diagnostics: checker.diags, obligations: checker.obligations,
-    compilerErrors: compiler.errors, bundle, program, checker,
-    source, hash, ms: performance.now() - t0,
-  };
+  return generate(program, checker, source, !!opts.release, t0);
 }
 
 async function readStdinText(): Promise<string> {
@@ -633,20 +611,7 @@ function cmdVerify(flags: Flags, files: string[]): number {
   if (!files.length) { process.stderr.write("hattele verify: missing file\n"); return 2; }
   let res: CompileResult;
   try { res = compileFiles(files, { release: flags.release }); }
-  catch (e: any) {
-    process.stderr.write(`error: ${e.message}\n`);
-    if (flags.certOut) {
-      // Parse failure: still write a certificate, marked incomplete, bound to what was on disk.
-      let text = "";
-      try { text = files.map((f) => readFileSync(f, "utf8")).join("\n"); } catch { /* unreadable */ }
-      try {
-        const cert = buildCertificate({ sourceHash: sourceHashOf(text), obligations: [], summary: obligationSummary([]), hatteleVersion: VERSION, signKey: process.env.HATTELE_CERT_KEY || undefined, compileOk: false });
-        writeFileSync(flags.certOut, JSON.stringify(cert, null, 2) + "\n");
-        console.log(`wrote certificate ${flags.certOut} (incomplete, 0 obligations)`);
-      } catch { /* writing is best effort here; the compile error is the reason for exit 1 */ }
-    }
-    return 1;
-  }
+  catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
   const file = files[0];
   const summary = obligationSummary(res.obligations);
   if (flags.json) {
@@ -665,7 +630,7 @@ function cmdVerify(flags: Flags, files: string[]): number {
     console.log(`verification: ${summary.proved} proved, ${summary.failed} failed, ${summary.unknown} unknown`);
   }
   const sourceHash = sourceHashOf(res.source ?? "");
-  const compileOk = res.ok && !res.parseError;
+  const compileOk = res.ok;
   const certKey = process.env.HATTELE_CERT_KEY || undefined;
   if (flags.certOut) {
     const cert = buildCertificate({ sourceHash, obligations: res.obligations, summary, hatteleVersion: VERSION, signKey: certKey, compileOk });
@@ -949,7 +914,7 @@ async function cmdDev(flags: Flags, files: string[]): Promise<number> {
       return false;
     }
     if (!res.ok || !res.program || !res.checker) {
-      const msg = [...res.diagnostics.map((d) => `${d.line}:${d.col}: ${d.msg}`), ...res.compilerErrors.map((e) => `${e.line}:${e.col}: ${e.msg}`)].join("\n") || "compile failed";
+      const msg = [...(res.parseError ? [`${res.parseError.line}:${res.parseError.col}: ${res.parseError.msg}`] : []), ...res.diagnostics.map((d) => `${d.line}:${d.col}: ${d.msg}`), ...res.compilerErrors.map((e) => `${e.line}:${e.col}: ${e.msg}`)].join("\n") || "compile failed";
       if (isReload) { process.stderr.write(`[hattele dev] compile error:\n${msg}\n`); sendEvent("compile-error", msg); }
       else printDiagnostics(res, file);
       return false;
@@ -1956,6 +1921,7 @@ function cmdDoc(flags: Flags, files: string[]): number {
   let res: CompileResult;
   try { res = compileFiles(files, { release: flags.release }); }
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+  if (!res.program) { printDiagnostics(res, files[0]); return 1; }
   const checker = res.checker!;
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const sigLine = (node: any): string => {
@@ -3138,7 +3104,7 @@ function buildSchema(): any {
     effects: ["fs", "net", "exec"],
     effectDeclaration: '#[effects("fs", "net")] on a fn (or #[unconfined] to allow all)',
     backends: ["vm (checked, reference)", "js (Bun/Node JIT via --native/--exe)", "rust-aot (native binary via --aot)", "browser (library module via --target browser)", "web (browser UI app via --target web)"],
-    diagnosticCodes: ["unknown-name", "unknown-function", "unknown-field", "unknown-method", "unknown-variant", "unknown-struct", "unknown-trait", "unknown-edition", "missing-field", "missing-trait-method", "missing-effect", "arity", "return-type", "branch-type", "cond-type", "operand-type", "assert-type", "prove-type", "contract-type", "ghost-type", "assign-immutable", "assign-const", "assign-ref-self", "assign-target", "break-outside", "continue-outside", "non-exhaustive", "empty-match", "use-after-move", "unreachable-arm", "unused-variable", "tainted-sink", "secret-print", "await-non-future"],
+    diagnosticCodes: DIAGNOSTIC_CODES,
   };
 }
 

@@ -212,7 +212,7 @@ export function formatExpr(e: any, level: number, ctxPrec: number): string {
 function formatExprInner(e: any, level: number): string {
   const pad = ind(level);
   switch (e.k) {
-    case "lit": return literalText(e.v, e.litKind);
+    case "lit": return literalText(e.v, e.litKind) + (e.suffix ?? "");
     case "name": return e.name;
     case "path": return e.parts.join("::");
     case "unary": return e.op + formatExpr(e.expr, level, 13);

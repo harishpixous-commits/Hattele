@@ -22,7 +22,7 @@ fn at(&self, i: i64) -> i64
 { self.data[i] }
 ```
 
-Non-Copy values move (use-after-move is a compile error); integers are exact within ±(2⁵³−1); the verifier reports obligations as proved/failed/unknown. Warm agent-loop compiles measure ~0.03–0.7 ms for small programs (see BENCHMARKS.md for measured numbers and caveats).
+Every expression has one type known before the program runs; annotations are mostly optional, wrong code does not compile (stable codes in docs/SPEC.md section 7). Non-Copy values move (use-after-move is a compile error); integers are exact within ±(2⁵³−1); the verifier reports obligations as proved/failed/unknown. Warm agent-loop compiles measure ~0.03–0.7 ms for small programs (see BENCHMARKS.md for measured numbers and caveats).
 
 ## Docs
 

@@ -29,10 +29,11 @@ function compileText(source: string): CompiledLike {
   }
   const checker = new Checker(program);
   checker.check();
+  if (checker.diags.some((d) => d.level === "error")) return { ok: false, parseError: null, diagnostics: checker.diags, compilerErrors: [] };
   const compiler = new Compiler(program, checker, {});
   try {
     const bundle = compiler.compile();
-    const ok = !checker.diags.some((d) => d.level === "error") && compiler.errors.length === 0 && bundle.main >= 0;
+    const ok = compiler.errors.length === 0 && bundle.main >= 0;
     return { ok, parseError: null, diagnostics: checker.diags, compilerErrors: compiler.errors, bundle };
   } catch (e: any) {
     return { ok: false, parseError: null, diagnostics: checker.diags, compilerErrors: [{ msg: String(e?.message ?? e) }] };

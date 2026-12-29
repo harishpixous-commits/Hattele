@@ -79,6 +79,9 @@ Agent programmatic access (prefer these over scraping stderr):
 
 - Rust-like syntax: `fn`, `struct`, `enum`, `impl`, `trait`, `match`,
   closures `|x| ...`, `let mut`, ranges `a..b` / `a..=b`, `as` casts, `?`.
+- Every expression has one type, or the program does not compile. No implicit conversions
+  except between integer types (range-checked) and from integers to floats. Leave types out
+  freely; `type-unknown` asks for an annotation. `match` has to cover every value.
 - Contracts on functions: `requires { P }`, `ensures { Q }` (`result` =
   return value), `decreases { m }`, attributes `#[total]`,
   `#[never_panics]`; loop annotations `invariant { P } decreases { m }`;
@@ -130,7 +133,10 @@ Agent programmatic access (prefer these over scraping stderr):
 |---|---|
 | `src/lexer.ts` | single-pass lexer, interned symbols |
 | `src/parser.ts` | recursive-descent + Pratt parser, contracts syntax |
-| `src/checker.ts` | type checker + interval/relational verifier + ownership moves |
+| `src/types.ts` | type engine: infers and checks every type, binds each call to its function |
+| `src/signatures.ts`, `src/patterns.ts` | types of all built-ins; exhaustiveness of `match` |
+| `src/codes.ts` | the stable diagnostic codes |
+| `src/checker.ts` | ownership moves, borrows, effects, taint, integer ranges + the verifier |
 | `src/compiler.ts` | AST → bytecode (VM backend) |
 | `src/vm.ts` | stack VM, checked arithmetic, runtime contracts |
 | `src/transpiler.ts` | AST → JS (native/JIT backend, `--exe`) |

@@ -4860,7 +4860,7 @@ const isVecTy = (ty: unknown) => typeof ty === "string" && /^(&mut\s+|&)?(Vec<|\
 interface RVar { rust: string; cell: boolean; ty: string; rep?: Rep | null; vec?: Rep | null }
 interface RCap { kind: string; idx: number; rust: string; cell: boolean; rep?: Rep | null }
 interface RFnCtx {
-  node: any; rustName: string; topName: string | null;
+  node: any; rustName: string;
   selfTail: boolean; fnLabel: string | null;
   frames: Map<string, RVar>[];
   captures: RCap[]; capMap: Map<string, number>;
@@ -5019,40 +5019,26 @@ class RustTranspiler {
   isSelfCallNode(e: any): boolean {
     const ctx = this.ctx;
     if (!ctx || !e) return false;
-    if (e.k === "call") {
-      if (e._sig?.node === ctx.node) return true;
-      if (ctx.topName && e.f?.k === "name" && e.f.name === ctx.topName) return true;
-      return false;
-    }
-    if (e.k === "method") return e._sig?.node === ctx.node;
-    return false;
+    return (e.k === "call" || e.k === "method") && e._sig?.node === ctx.node;
   }
 
-  scanSelfTail(x: any, tail: boolean, fnNode: any, topName: string | null): boolean {
+  scanSelfTail(x: any, tail: boolean, fnNode: any): boolean {
     if (!x || typeof x !== "object") return false;
-    if (Array.isArray(x)) return x.some((y) => this.scanSelfTail(y, false, fnNode, topName));
+    if (Array.isArray(x)) return x.some((y) => this.scanSelfTail(y, false, fnNode));
     if (x.k === "closure") return false;
-    const selfCall = (e: any) => {
-      if (!e) return false;
-      if (e.k === "call") {
-        if (e._sig?.node === fnNode) return true;
-        if (topName && e.f?.k === "name" && e.f.name === topName) return true;
-      }
-      if (e.k === "method" && e._sig?.node === fnNode) return true;
-      return false;
-    };
+    const selfCall = (e: any) => (e?.k === "call" || e?.k === "method") && e._sig?.node === fnNode;
     if (tail && selfCall(x)) return true;
     if (x.k === "return") return x.value ? selfCall(x.value) : false;
     if (x.k === "block") {
-      for (const st of x.stmts ?? []) if (this.scanSelfTail(st, false, fnNode, topName)) return true;
-      return x.tail ? this.scanSelfTail(x.tail, true, fnNode, topName) : false;
+      for (const st of x.stmts ?? []) if (this.scanSelfTail(st, false, fnNode)) return true;
+      return x.tail ? this.scanSelfTail(x.tail, true, fnNode) : false;
     }
-    if (x.k === "if") return this.scanSelfTail(x.then, true, fnNode, topName) || (x.els ? this.scanSelfTail(x.els, true, fnNode, topName) : false);
-    if (x.k === "match") return (x.arms ?? []).some((a: any) => this.scanSelfTail(a.body, true, fnNode, topName));
+    if (x.k === "if") return this.scanSelfTail(x.then, true, fnNode) || (x.els ? this.scanSelfTail(x.els, true, fnNode) : false);
+    if (x.k === "match") return (x.arms ?? []).some((a: any) => this.scanSelfTail(a.body, true, fnNode));
     for (const k in x) {
       if (k === "_sig" || k === "sp") continue;
       const v = x[k];
-      if (v && typeof v === "object" && this.scanSelfTail(v, false, fnNode, topName)) return true;
+      if (v && typeof v === "object" && this.scanSelfTail(v, false, fnNode)) return true;
     }
     return false;
   }
@@ -5079,11 +5065,10 @@ class RustTranspiler {
     const savedLoops = this.loops;
     this.fnCtxs = [];
     this.loops = [];
-    const topName = owner ? null : node.name;
-    const selfTail = this.scanSelfTail(node.body, false, node, topName);
+    const selfTail = this.scanSelfTail(node.body, false, node);
     const fnLabel = selfTail ? `__fnloop${this.lbl++}` : null;
     const ctx: RFnCtx = {
-      node, rustName, topName, selfTail, fnLabel,
+      node, rustName, selfTail, fnLabel,
       frames: [{ vars: new Map() } as any], captures: [], capMap: new Map(),
       cellVars: computeCellVarsR(node), paramVars: [],
     } as any;
@@ -6025,7 +6010,7 @@ class RustTranspiler {
     this.loops = [];
     const fakeNode = { params: e.params ?? [], body: e.body };
     const ctx: RFnCtx = {
-      node: e, rustName: `__closure_${id}`, topName: null,
+      node: e, rustName: `__closure_${id}`,
       selfTail: false, fnLabel: null,
       frames: [new Map()], captures: [], capMap: new Map(),
       cellVars: computeCellVarsR(fakeNode), paramVars: [],
@@ -6142,14 +6127,14 @@ class RustTranspiler {
         const parts2 = argStrs().map((a: string, i: number) => `(${rustStr(String(i))}.to_string(), ${a})`);
         return `__objv(${rustStr(last)}, vec![${parts2.join(", ")}])`;
       }
-      if (f.k === "name") {
-        const b = this.genBuiltin(f.name, e, line);
-        if (b !== null) return b;
-      }
       if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
         const rn = this.fnByNode.get(e._sig.node)!;
         const call = `${rn}(vec![${argStrs().join(", ")}], vec![])`;
         return e._sig.node.async ? `__future(${call})` : call;
+      }
+      if (f.k === "name") {
+        const b = this.genBuiltin(f.name, e, line);
+        if (b !== null) return b;
       }
       const q = this.fnByQualified.get(parts.join("::"));
       if (q) {

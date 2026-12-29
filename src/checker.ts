@@ -9,6 +9,9 @@
 import { createHash } from "node:crypto";
 import { verifyFlow } from "./flow.ts";
 import { checkMutRefs } from "./lower.ts";
+import { I64_MAX, I64_MIN, INT_RANGES, TypeEngine, type Interval } from "./types.ts";
+
+export { I64_MAX, I64_MIN, INT_RANGES, type Interval };
 
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
@@ -87,6 +90,9 @@ export function substType(t: string, map: Map<string, string>): string {
 interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string; async?: boolean }
 interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any; tainted?: boolean; secret?: boolean }
 
+/** The type engine decides these. The older pass below stays for moves, borrows, effects, taint and integer ranges. */
+const TYPE_CODES = new Set(["type-mismatch", "return-type", "operand-type", "cond-type", "branch-type", "arity", "unknown-name", "unknown-field", "unknown-function", "unknown-method", "unknown-struct", "unknown-variant", "missing-field", "non-exhaustive", "empty-match", "unreachable-arm", "contract-type", "ghost-type", "prove-type", "assert-type", "await-non-future"]);
+
 export class Checker {
   diags: Diag[] = [];
   obligations: Obligation[] = [];
@@ -104,6 +110,7 @@ export class Checker {
 
   verifyCache?: Map<string, Obligation[]>;
   private _registryFp: string | null = null;
+  private typed = false;
   private _deferVerify = false;
   private _verifyOnly = false;
   constructor(public program: any, opts?: { verifyCache?: Map<string, Obligation[]>; deferVerify?: boolean }) {
@@ -149,10 +156,20 @@ export class Checker {
   }
 
   error(msg: string, sp: any, code?: string) {
+    if (this.typed && TYPE_CODES.has(code ?? "")) return;
     this.diags.push({ level: "error", msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0, code });
   }
   warn(msg: string, sp: any, code?: string) {
+    if (this.typed && TYPE_CODES.has(code ?? "")) return;
     this.diags.push({ level: "warning", msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0, code });
+  }
+
+  private sigs = new Map<any, Sig>();
+  /** The signature of a declared function. */
+  sigFor(node: any, owner?: string): Sig {
+    let s = this.sigs.get(node);
+    if (!s) this.sigs.set(node, (s = { name: node.name, params: node.params ?? [], ret: node.ret ? this.resolveAlias(typeStr(node.ret)) : "unknown", generics: node.generics ?? [], node, owner, async: !!node.async }));
+    return s;
   }
 
   resolveAlias(t: string): string {
@@ -220,14 +237,7 @@ export class Checker {
       ]));
     }
 
-    const sigOf = (node: any, owner?: string): Sig => ({
-      name: node.name,
-      params: node.params ?? [],
-      ret: node.ret ? this.resolveAlias(typeStr(node.ret)) : "unknown",
-      generics: node.generics ?? [],
-      node, owner,
-      async: !!node.async,
-    });
+    const sigOf = (node: any, owner?: string): Sig => this.sigFor(node, owner);
 
     // consts (including impl consts under Type::NAME)
     const regConst = (c: any, prefix?: string) => {
@@ -317,6 +327,8 @@ export class Checker {
   }
 
   check(): Diag[] {
+    new TypeEngine(this).run();
+    this.typed = true;
     // ghost invariants: field exprs must be bool-typed over fields
     for (const [sname, sdef] of this.structs) {
       for (const g of sdef.ghost) {
@@ -533,7 +545,7 @@ export class Checker {
     };
     // Through `&mut` values travel both ways, so the integer types have to agree exactly.
     if (/^&mut\b/.test(expected.trim()) && /^&mut\b/.test(actual.trim()) && (narrows(x, a, true) !== null || narrows(a, x, true) !== null)) {
-      this.error(`mismatched types: expected ${expected}, found ${actual}; a \`&mut\` argument must have exactly the parameter's integer type`, e.sp, "type-mismatch");
+      this.error(`mismatched types: expected ${expected}, found ${actual}; a \`&mut\` argument must have exactly the parameter's integer type`, e.sp, "integer-width");
       return;
     }
     guess = false;
@@ -542,7 +554,7 @@ export class Checker {
     if (r === null && !guess) return;
     if (owned && r !== false && (r || /^(\[|Vec<|Option<)/.test(x))) { e._fit = x; return; }
     if (r === null) return;
-    this.error(`mismatched types: expected ${expected}, found ${actual}, whose integers may not fit; declare the value with the type ${x}`, e.sp, "type-mismatch");
+    this.error(`mismatched types: expected ${expected}, found ${actual}, whose integers may not fit; declare the value with the type ${x}`, e.sp, "integer-width");
   }
   private genericsOf(owner: string | undefined): string[] {
     return this.structs.get(owner ?? "")?.node?.generics ?? this.enumGenerics.get(owner ?? "") ?? [];
@@ -665,9 +677,7 @@ export class Checker {
     switch (e.k) {
       case "lit": {
         if (e.litKind === "int") {
-          ty = INT_FAMILY.has(baseType(expected)) ? baseType(expected) : "i64";
-          const r = INT_RANGES[ty];
-          if (r && (e.v < r.lo || e.v > r.hi)) this.error(`literal ${e.v} does not fit in ${ty} (${r.lo}..=${r.hi})`, e.sp, "literal-range");
+          ty = e.suffix ?? (INT_FAMILY.has(baseType(expected)) ? baseType(expected) : "i64");
         }
         else if (e.litKind === "float") ty = FLOAT_FAMILY.has(baseType(expected)) ? baseType(expected) : "f64";
         else if (e.litKind === "str") ty = "str";
@@ -896,7 +906,7 @@ export class Checker {
     const strip = (t: string) => baseType(this.resolveAlias(t.replace(/^(&mut\s+|&)+/, "").trim()));
     const L = INT_RANGES[strip(lt)], R = INT_RANGES[strip(rt)];
     if (!L || !R) return l?.k === "lit" ? rt : lt;
-    const fits = (x: any, t: Interval) => x?.k === "lit" && x.litKind === "int" && x.v >= t.lo && x.v <= t.hi;
+    const fits = (x: any, t: Interval) => x?.k === "lit" && x.litKind === "int" && !x.suffix && x.v >= t.lo && x.v <= t.hi;
     if (fits(l, R)) return rt;
     if (fits(r, L)) return lt;
     return L.lo <= R.lo && L.hi >= R.hi ? lt : R.lo <= L.lo && R.hi >= L.hi ? rt : "i64";
@@ -1130,12 +1140,12 @@ export class Checker {
       }
     }
     // builtins by name
-    if (calleeName && !calleeName.includes("::")) {
+    if (calleeName && !calleeName.includes("::") && !e._sig) {
       const b = this.inferBuiltinCall(calleeName, e, scopes, ctx, expected);
       if (b !== null) return b;
     }
     // known function
-    const sig = (calleeName && (this.fns.get(calleeName) ?? this.fns.get(calleeName.split("::").pop()!))) || null;
+    const sig: Sig | undefined = e._sig ?? (calleeName ? this.fns.get(calleeName) ?? this.fns.get(calleeName.split("::").pop()!) : undefined);
     if (sig) {
       this.checkArity(sig, e, calleeName!);
       const argTys = sig.params.map((p: any, i: number) => {
@@ -1537,7 +1547,7 @@ export class Checker {
     const args = e.args ?? [];
     // inherent / trait methods on known types
     const table = this.methods.get(b);
-    let sig = table?.get(name);
+    let sig: Sig | undefined = e._sig ?? table?.get(name);
     if (!sig) {
       // trait default methods
       for (const tname of this.traitImpls.get(b) ?? []) {
@@ -1689,11 +1699,11 @@ export class Checker {
         for (let i = 2; i < args.length; i++) this.infer(args[i], "unknown", scopes, ctx);
         return initTy;
       }
-      case "reduce": inferLambda(0, [elem, elem]); return elem;
+      case "reduce": case "min_by": case "max_by": inferLambda(0, [elem, elem]); return `Option<${elem}>`;
       case "sum": inferArgs(); return elem === "unknown" ? "i64" : elem;
       case "find": inferLambda(0, [elem]); return `Option<${elem}>`;
       case "min": case "max": {
-        if (b === "Vec" || ot.startsWith("[")) { inferArgs(); return elem; }
+        if (b === "Vec" || ot.startsWith("[")) { inferArgs(); return `Option<${elem}>`; }
         const at = inferArgs(ot)[0];
         return at === undefined ? ot : this.joinInt(ot, at, e.obj, args[0]);
       }
@@ -1720,7 +1730,8 @@ export class Checker {
       case "is_some": case "is_none": case "is_ok": case "is_err": inferArgs(); return "bool";
       case "ok": inferArgs(); return `Option<${typeArgsOf(ot)[0] ?? "unknown"}>`;
       case "to_owned": inferArgs(); return ot;
-      case "cmp": case "partial_cmp": inferArgs(ot); return "i64";
+      case "cmp": inferArgs(ot); return "i64";
+      case "partial_cmp": inferArgs(ot); return "Option<i64>";
       case "to_vec": inferArgs(); return ot.startsWith("[") ? `Vec<${elem}>` : ot;
       case "as_slice": inferArgs(); return ot;
       case "repeat_str": inferArgs(); return "str";
@@ -2428,15 +2439,7 @@ export function collectCheckableFns(program: any): { node: any; owner: string }[
   return out;
 }
 
-export interface Interval { lo: number; hi: number }
 export type Tri = boolean | null;
-export const I64_MIN = -(2 ** 53) + 1; // exact-integer JS number range used as Hattele's checked i64 envelope
-export const I64_MAX = 2 ** 53 - 1;
-export const INT_RANGES: Record<string, Interval> = {
-  i8: { lo: -128, hi: 127 }, i16: { lo: -32768, hi: 32767 }, i32: { lo: -(2 ** 31), hi: 2 ** 31 - 1 },
-  i64: { lo: I64_MIN, hi: I64_MAX }, u8: { lo: 0, hi: 255 }, u16: { lo: 0, hi: 65535 },
-  u32: { lo: 0, hi: 2 ** 32 - 1 }, u64: { lo: 0, hi: I64_MAX }, usize: { lo: 0, hi: I64_MAX }, isize: { lo: I64_MIN, hi: I64_MAX },
-};
 
 function cmpInterval(op: string, a: Interval, b: Interval, le: any, re: any, excl: Map<string, Set<number>>, checker: Checker): Tri {
   switch (op) {

@@ -962,12 +962,12 @@ export class Parser {
         const hi = this.next();
         return { k: "prange", lo: lit.v, hi: hi.v, incl: op === "..=", litKind: lit.t, sp: span(lit) };
       }
-      return { k: "plit", v: lit.v, litKind: lit.t, sp: span(lit) };
+      return { k: "plit", v: lit.v, litKind: lit.t, ...(lit.f && { f: true }), sp: span(lit) };
     }
     if (this.at("-")) {
       this.next();
       const lit = this.expect("num");
-      return { k: "plit", v: -lit.v, litKind: "num", sp: span(lit) };
+      return { k: "plit", v: -lit.v, litKind: "num", ...(lit.f && { f: true }), sp: span(lit) };
     }
     if (this.at("true") || this.at("false")) {
       const lit = this.next();
@@ -1182,7 +1182,7 @@ export class Parser {
     }
     const t = this.peek();
 
-    if (t.t === "num") { this.next(); return { k: "lit", v: t.v, litKind: t.f ? "float" : "int", sp: span(t) }; }
+    if (t.t === "num") { this.next(); return { k: "lit", v: t.v, litKind: t.f ? "float" : "int", ...(t.x && { suffix: t.x }), sp: span(t) }; }
     if (t.t === "str") { this.next(); return { k: "lit", v: t.v, litKind: "str", sp: span(t) }; }
     if (t.t === "char") { this.next(); return { k: "lit", v: t.v, litKind: "char", sp: span(t) }; }
     if (t.t === "true" || t.t === "false") { this.next(); return { k: "lit", v: t.t === "true", litKind: "bool", sp: span(t) }; }

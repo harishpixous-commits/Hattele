@@ -25,7 +25,7 @@ function buildAot(dir: string, file: string): { exe: string; status: number; std
 }
 
 describe("AOT native backend (rustc)", () => {
-  for (const name of ["native_scalars", "native_maps", "native_arrays"]) {
+  for (const name of ["native_scalars", "native_maps", "native_arrays", "native_types", "native_names", "native_order"]) {
     test(`${name}: unboxed native code prints what the VM and JS backend print`, () => {
       const file = join(import.meta.dir, "fixtures", `${name}.ht`);
       const expected = runSource(readFileSync(file, "utf8"), { release: true }).stdout.trim();

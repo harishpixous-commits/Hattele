@@ -61,8 +61,8 @@ describe("a declared integer type always holds", () => {
   });
 
   test("shared containers and &mut need the right type; mixed arithmetic takes the wider one", () => {
-    expect(codes(`fn f(v: &Vec<u8>) -> usize { len(v) } fn main() { let v = vec![1]; f(&v); }`)).toContain("type-mismatch");
-    expect(codes(`fn f(p: &mut i64) { *p = 0 - 5; } fn main() { let mut c: u8 = 1; f(&mut c); println!("{}", c); }`)).toContain("type-mismatch");
+    expect(codes(`fn f(v: &Vec<u8>) -> usize { len(v) } fn main() { let v = vec![1]; f(&v); }`)).toContain("integer-width");
+    expect(codes(`fn f(p: &mut i64) { *p = 0 - 5; } fn main() { let mut c: u8 = 1; f(&mut c); println!("{}", c); }`)).toContain("integer-width");
     expect(codes(`fn main() { let v: Vec<u8> = vec![300]; println!("{:?}", v); }`)).toContain("literal-range");
     expect(runSource(`fn main() { let a: u8 = 200; let b: i64 = 0 - 7; println!("{} {} {}", min(a, b), a.max(b), 100 / min(a, b)); println!("{}", a + b); }`).stdout.trim()).toBe("-7 200 -14\n193");
   });

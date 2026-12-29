@@ -53,13 +53,13 @@ describe("execution", () => {
       fn half(x: i64) -> Result<i64, str> {
         if x % 2 == 0 { Ok(x / 2) } else { Err("odd") }
       }
+      fn quarter(x: i64) -> Result<i64, str> { Ok(half(half(x)?)?) }
       fn main() {
         println!("{:?} {:?}", half(10), half(7));
-        match half(8)? { v => println!("ok {}", v) }
+        match quarter(8) { Ok(v) => println!("ok {}", v), Err(e) => println!("err {}", e) }
+        match quarter(6) { Ok(v) => println!("ok {}", v), Err(e) => println!("err {}", e) }
       }`;
-    // note: ? inside main returning Result is not valid main signature change;
-    // this exercises Ok/Err printing and match
-    expect(out(src)).toContain("ok 4");
+    expect(out(src)).toBe('Ok(5) Err("odd")\nok 2\nerr odd\n');
   });
 
   test("vec methods: push/pop/map/filter/fold/join", () => {
