@@ -167,7 +167,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
   (data in `args` and `input` is allowed). The called library itself is not sandboxed.
 - Backend servers (native backend only): `serve(port, handler)` starts an HTTP server
   (Bun runtime). `handler` receives a `Request` value with fields `method`, `path`,
-  `query`, `body`, `headers`, and returns a response: a `str` (200 text/plain), a
+  `query`, `body`, `headers`, and returns a response (it may be an `async fn` and may
+  take as long as it needs): a `str` (200 text/plain), a
   `Json` value (200 application/json), or a `Response` built by `respond(status, body)`,
   `html_response(body)`, `json_response(v)`, or `file_response(path)` (static files
   with content type by extension, 404 when missing). `with_header(resp, k, v)` and

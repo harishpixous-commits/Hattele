@@ -441,10 +441,12 @@ function __serve(port, handler) {
   if (typeof Bun !== "undefined") {
     const server = Bun.serve({
       port: Number(port),
-      async fetch(req) {
+      async fetch(req, server) {
         try {
           const url = new URL(req.url);
           const body = await req.text();
+          // The request is complete: from here on the handler decides how long the answer takes.
+          if (server.timeout) server.timeout(req, 0);
           const headers = new Map();
           req.headers.forEach(function (value, key) { headers.set(key, value); });
           const request = { $t: "Request", method: req.method, path: url.pathname, query: url.search.slice(1), body: body, headers: headers };

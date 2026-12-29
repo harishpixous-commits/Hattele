@@ -65,7 +65,7 @@ export function show(t0: Ty): string {
     case "!": return "never";
     case "?": return "_";
     case "Range": return "range";
-    case "Reply": return "Response` or `str";
+    case "Reply": return "Response`, `Json` or `str";
     case "Chan": case "Thread": if (prune(t.a[0]).v) return t.n; break;
   }
   return t.n + (t.a.length ? `<${t.a.map(show).join(", ")}>` : "");
@@ -300,8 +300,8 @@ export class TypeEngine {
       this.why = `only a struct can stand for \`${want.n.slice(4)}\` so far: put the value in one`;
       return false;
     }
-    // What a request handler answers with: a `str` becomes a plain-text response.
-    if (want.n === "Reply") return got.n === "str" || got.n === "Response" || got.n === "Reply";
+    // What a request handler answers with, now or later: `Json` is sent as JSON, `str` as plain text.
+    if (want.n === "Reply") return got.n === "Future" ? this.within(got.a[0], want) : ["Response", "Json", "str", "Reply"].includes(got.n);
     if (got.n !== want.n) return this.unify(got, want);
     if (got.a.length !== want.a.length) { if (got.n === "fn") this.why = `it takes ${plural(got.a.length - 1, "argument")}, not ${want.a.length - 1}`; return false; }
     if (got.n === "fn") {

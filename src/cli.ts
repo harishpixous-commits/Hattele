@@ -944,10 +944,11 @@ async function cmdDev(flags: Flags, files: string[]): Promise<number> {
   const reloadScript = "<script>(function(){try{var es=new EventSource(\"/__hattele/reload\");es.addEventListener(\"reload\",function(){location.reload();});es.addEventListener(\"compile-error\",function(ev){try{var d=JSON.parse(ev.data);var p=document.getElementById(\"ht-dev-error\");if(!p){p=document.createElement(\"pre\");p.id=\"ht-dev-error\";p.style.cssText=\"position:fixed;left:0;right:0;bottom:0;margin:0;padding:12px;background:#220d0d;color:#ffb4b4;font:12px monospace;z-index:99999;white-space:pre-wrap;\";document.body.appendChild(p);}p.textContent=d;}catch(e){}});}catch(e){}})();</script>";
   const server = BunGlobal.serve({
     hostname: host, port,
-    async fetch(req: any) {
+    async fetch(req: any, server: any) {
       const url = new URL(req.url);
       const pathname = url.pathname;
       if (pathname === "/__hattele/reload") {
+        server.timeout?.(req, 0); // stays open until the page goes away
         let ctrl: any = null;
         const stream = new ReadableStream({
           start(controller: any) {

@@ -332,3 +332,35 @@ describe("MySQL caching_sha2 full-auth handshake (mock wire server)", () => {
     }
   }, 90000);
 });
+
+describe("request handlers", () => {
+  // One answer that comes later than Bun's own limit of 10 idle seconds; the native server has no such limit.
+  const source = (wait: number) => `async fn later(req: Request) -> Json {
+    sleep_async(${wait}).await;
+    Json::Str("answer for " + req.path)
+}
+fn main() { serve(0, |req| later(req)); }`;
+  const ask = async (cmd: string[]) => {
+    const proc = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "inherit", cwd: ROOT });
+    try {
+      const out = proc.stdout.getReader();
+      let text = "", m: RegExpMatchArray | null = null;
+      while (!(m = text.match(/port (\d+)/))) { const r = await out.read(); if (r.done) throw new Error("server ended: " + text); text += new TextDecoder().decode(r.value); }
+      const r = await fetch(`http://127.0.0.1:${m[1]}/x`, { timeout: false } as any);
+      return `${r.status} ${await r.text()}`;
+    } finally { proc.kill(); await proc.exited; }
+  };
+  test("a handler can be async and can take longer than ten seconds", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hattele-later-"));
+    try {
+      const slow = join(dir, "slow.ht"), quick = join(dir, "quick.ht"), exe = join(dir, "quick.exe");
+      writeFileSync(slow, source(13000));
+      writeFileSync(quick, source(10));
+      const js = ask([process.execPath, "run", CLI, "run", "--native", slow]);
+      const b = Bun.spawn([process.execPath, "run", CLI, "build", quick, "--aot", "-o", exe], { stdout: "ignore", stderr: "inherit", cwd: dir });
+      expect(await b.exited).toBe(0);
+      expect(await ask([exe])).toBe('200 "answer for /x"');
+      expect(await js).toBe('200 "answer for /x"');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 120000);
+});

@@ -3160,6 +3160,11 @@ fn __try_op(v: V, line: i64) -> Result<V, V> {
         _ => __trap("? operator used on a value that is not Option/Result", line),
     }
 }
+// The answer of a handler that may be an async fn.
+fn __ready(v: V) -> V {
+    let done = matches!(&v, V::Obj(o) if o.borrow().name == "Future");
+    if done { __get_field(&v, "value", 0) } else { v }
+}
 fn __await(v: &V, line: i64) -> V {
     match v {
         V::Obj(o) if o.borrow().name == "Future" => __get_field(v, "value", line),
@@ -3889,7 +3894,7 @@ fn __http_run(handler: &V, q: HttpReq) -> Vec<u8> {
         ("headers".to_string(), headers),
     ]);
     __IN_REQUEST.with(|f| f.set(true));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __response_parts(&__call_value(handler, vec![req]))));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __response_parts(&__ready(__call_value(handler, vec![req])))));
     __IN_REQUEST.with(|f| f.set(false));
     let (status, body, ctype, extra) = match result {
         Ok(r) => r,
