@@ -50,14 +50,6 @@ fn __mod_pow(b: i64, e: i64, m: i64, line: i64) -> i64 {
 #[inline] fn __num_round(v: f64) -> f64 { let t = v.trunc(); if (v - t).abs() >= 0.5 { t + 1f64.copysign(v) } else { t } }
 #[inline] fn __num_trunc(v: f64) -> f64 { v.trunc() }
 #[inline] fn __num_fract(v: f64) -> f64 { v - v.trunc() }
-#[inline] fn __num_sin(v: f64) -> f64 { v.sin() }
-#[inline] fn __num_cos(v: f64) -> f64 { v.cos() }
-#[inline] fn __num_tan(v: f64) -> f64 { v.tan() }
-#[inline] fn __num_ln(v: f64) -> f64 { v.ln() }
-#[inline] fn __num_log2(v: f64) -> f64 { v.log2() }
-#[inline] fn __num_log10(v: f64) -> f64 { v.log10() }
-#[inline] fn __num_exp(v: f64) -> f64 { v.exp() }
-#[inline] fn __num_powf(v: f64, n: f64) -> f64 { v.powf(n) }
 #[inline] fn __int_min(a: i64, b: i64) -> i64 { a.min(b) }
 #[inline] fn __int_max(a: i64, b: i64) -> i64 { a.max(b) }
 /// A number wins over NaN.

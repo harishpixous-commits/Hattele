@@ -145,6 +145,7 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/vm.ts` | stack VM, checked arithmetic, runtime contracts |
 | `src/transpiler.ts` | core → JS (native/JIT backend, `--exe`, browser) |
 | `src/common.ts` | the built-ins that only compute, for the VM and for JS |
+| `src/math.ts`, `src/native/math.rs` | `sin` … `powf`: the same steps twice, always the nearest float. Change both; `test/math.test.ts` proves the errors from the text of the first |
 | `src/rust-transpiler.ts` | core → Rust (`--aot`, `--target wasm`) |
 | `src/native/*.rs` | the runtime of native programs, all built-ins among it |
 | `src/formatter.ts` | idempotent AST printer |

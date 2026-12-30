@@ -6,9 +6,10 @@
 // `num` is int and float. Arguments have the types that signatures.ts gives them: nothing is checked
 // again here. The text is plain JavaScript for every host (Bun, Node, browsers), without backticks or `${`.
 
+import { MATH } from "./math.ts";
 import { firstName } from "./signatures.ts";
 
-export const COMMON = String.raw`
+export const COMMON = MATH + String.raw`
 function __variant(n, ...a) { return { $v: n, a }; }
 
 // ---- values as text ----
@@ -663,15 +664,6 @@ function __num_ceil(v) { return Math.ceil(v); }
 function __num_round(v) { return v < 0 ? -Math.round(-v) : Math.round(v); }
 function __num_trunc(v) { return Math.trunc(v); }
 function __num_fract(v) { return v - Math.trunc(v); }
-function __num_sin(v) { return Math.sin(v); }
-function __num_cos(v) { return Math.cos(v); }
-function __num_tan(v) { return Math.tan(v); }
-function __num_ln(v) { return Math.log(v); }
-function __num_log2(v) { return Math.log2(v); }
-function __num_log10(v) { return Math.log10(v); }
-function __num_exp(v) { return Math.exp(v); }
-/** 1 to any power is 1, also to NaN, which only JavaScript sees in another way. */
-function __num_powf(v, n) { return v === 1 || (v === -1 && Math.abs(n) === Infinity) ? 1 : v ** n; }
 /** A number wins over NaN. */
 function __num_min(a, b) { return a <= b || b !== b ? a : b; }
 function __num_max(a, b) { return a >= b || b !== b ? a : b; }

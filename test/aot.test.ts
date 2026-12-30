@@ -20,6 +20,19 @@ function hasRustc(): boolean {
 
 const HAS_RUSTC = hasRustc();
 
+/** Prints every line of test/fixtures/math.txt (function, x, y of a power, answer) with another answer than this program gets. */
+const MATH_PROGRAM = `fn main() {
+  let mut wrong = 0;
+  for line in ${JSON.stringify(readFileSync(join(import.meta.dir, "fixtures", "math.txt"), "utf8").trim().replace(/\r/g, ""))}.lines() {
+    let w = line.split(" ");
+    let x = float(w[1]);
+    let r = match w[0] { "sin" => x.sin(), "cos" => x.cos(), "tan" => x.tan(), "exp" => x.exp(), "ln" => x.ln(), "log2" => x.log2(), "log10" => x.log10(), _ => x.powf(float(w[2])) };
+    let want = float(w[len(w) - 1]);
+    if r != want || 1.0 / r != 1.0 / want { println!("{} but here {}", line, r); wrong += 1; }
+  }
+  println!("{} wrong", wrong);
+}`;
+
 function buildAot(dir: string, file: string): { exe: string; status: number; stderr: string } {
   mkdirSync(dir, { recursive: true });
   const exe = join(dir, exeName);
@@ -48,6 +61,7 @@ describe("AOT native backend (rustc)", () => {
   // One executable for each program, run once with every number it takes: a failure ends the program.
   for (const [name, source, count] of [
     ["native_traps", readFileSync(join(import.meta.dir, "fixtures", "native_traps.ht"), "utf8"), 44],
+    ["math functions", MATH_PROGRAM, 1],
     ["random programs", fuzzProgram(11, { functions: 16 }), 1],
     ["random programs that fail", fuzzProgram(13, { functions: 12, traps: true }), 12],
   ] as const) {
@@ -72,8 +86,8 @@ describe("AOT native backend (rustc)", () => {
 
   test("every built-in: native code gives the answer of the VM", async () => {
     if (!HAS_RUSTC) return;
-    // Not in native code yet: regular expressions and gzip. The last digits of powers, sin … come from the system's library, room from its allocator.
-    const other = /^\.(regex_|gzip|gunzip)|^float\.pow|^Map\.capacity|\.(pow[if]|sin|cos|tan|exp|ln|log2|log10)$/;
+    // Not in native code yet: regular expressions and gzip. How much room a Map has is up to its allocator.
+    const other = /^\.(regex_|gzip|gunzip)|^Map\.capacity/;
     const calls = [...answerCalls(), ...builtinCalls(1).filter((c) => !other.test(`${c.type}.${c.name}`))], source = `${everyBuiltin()}\n${builtinProgram(calls)}`;
     const dir = join(tmpdir(), `hattele-aot-builtins-${process.pid}`), file = join(dir, "prog.ht");
     mkdirSync(dir, { recursive: true });

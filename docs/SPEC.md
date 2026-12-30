@@ -179,9 +179,11 @@ variant that is known to stay non-negative; without a lower bound the result is 
 - An integer `pow`, `lcm`, `binom` or `sum` whose result is outside ±(2⁵³−1) stops the program, on every
   backend and in every build mode.
 - Every built-in that a backend has gives the same answer there (`test/builtins.ts` calls all that only
-  compute). Two exceptions so far: in native code `sin cos tan exp ln log2 log10 powi powf` and `pow` of
-  floats come from the system's library and can differ in the last digits; and an `effect` runs again as
-  soon as a signal changes, but in JavaScript only after the code that is running.
+  compute). One exception so far: an `effect` runs again as soon as a signal changes, but in JavaScript
+  only after the code that is running.
+- `sin cos tan exp ln log2 log10 sqrt powi powf` and `pow` of floats give the float nearest to the exact
+  value. The functions of processors, C libraries and browsers do not, and differ from each other;
+  `test/math.test.ts` holds the proof that these do.
 - `Vec<T>` is a growable array. Methods include (non-exhaustive): `len is_empty push pop
   insert get first last iter into_iter cloned collect map filter fold reduce sum count
   find any all min max sort sort_by sort_by_key reverse retain enumerate zip join

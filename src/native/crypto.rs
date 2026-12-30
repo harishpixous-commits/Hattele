@@ -15,7 +15,7 @@ fn __md5(data: &[u8]) -> [u8; 16] {
         for i in 0..16 { m[i] = u32::from_le_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]); }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
-            let k = (((i as f64 + 1.0).sin().abs()) * 4294967296.0) as u32;
+            let k = (__num_sin(i as f64 + 1.0).abs() * 4294967296.0) as u32;
             let (f, g) = match i / 16 {
                 0 => ((b & c) | (!b & d), i),
                 1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
