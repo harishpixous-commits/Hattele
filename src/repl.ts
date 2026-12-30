@@ -5,11 +5,10 @@
 
 import { Lexer } from "./lexer.ts";
 import { parseSource } from "./parser.ts";
-import { Checker, typeStr, baseType } from "./checker.ts";
-import { Compiler, setCheckerUtils } from "./compiler.ts";
+import { Checker } from "./checker.ts";
+import { Compiler } from "./compiler.ts";
 import { VM } from "./vm.ts";
 
-setCheckerUtils({ typeStr, baseType });
 
 interface CompiledLike {
   ok: boolean;

@@ -17,6 +17,8 @@ export class VmTrap extends Error {
   line?: number;
   constructor(msg: string, line?: number) { super(msg); this.line = line; }
 }
+/** Endless recursion ends with an error, not with all the memory in use. */
+const MAX_FRAMES = 200_000, TOO_DEEP = "stack overflow (call depth exceeded)";
 class ExitSignal extends Error { constructor(public code: number) { super("exit"); } }
 
 export interface RunOptions {
@@ -1453,7 +1455,6 @@ self.onmessage = (e) => {
 }
 
 export class VM {
-  byName = new Map<string, CompiledFn>();
   stdout = "";
   stderr = "";
   private inputLines: string[];
@@ -1480,7 +1481,6 @@ export class VM {
 
   constructor(public bundle: Bundle, public opts: RunOptions = {}) {
     this.ht = new HtRuntime(this);
-    for (const fn of bundle.functions) this.byName.set(fn.name, fn);
     this.release = opts.release ?? !!bundle.release;
     this.maxSteps = opts.maxSteps ?? Infinity;
     this._profile = !!opts.profile;
@@ -1516,8 +1516,9 @@ export class VM {
     }
   }
 
-  writeOut(s: string) { this.stdout += s; this.opts.onOut?.(s); }
-  writeErr(s: string) { this.stderr += s; this.opts.onErr?.(s); }
+  /** Output goes to the caller as it is made, or is collected for it. */
+  writeOut(s: string) { if (this.opts.onOut) this.opts.onOut(s); else this.stdout += s; }
+  writeErr(s: string) { if (this.opts.onErr) this.opts.onErr(s); else this.stderr += s; }
 
   runMain(): any {
     if (this.bundle.main < 0) throw new VmTrap("no `main` function in program");
@@ -1572,29 +1573,13 @@ export class VM {
     const fn = this.bundle.functions[fnIdx];
     if (!fn) throw new VmTrap(`no such function #${fnIdx}`);
     this.depth++;
-    if (this.depth > 20000) { this.depth--; throw new VmTrap("stack overflow (call depth exceeded)"); }
+    if (this.depth > 20000) { this.depth--; throw new VmTrap(TOO_DEEP); }
     try {
       // runtime contracts (debug only)
-      if (!this.release && fn.contractRequires !== undefined) {
-        const reqFn = this.bundle.functions[fn.contractRequires];
-        const locals = new Array(reqFn.locals).fill(null);
-        args.forEach((a, i) => (locals[i] = a));
-        if (reqFn.params.length > args.length) for (let i = args.length; i < reqFn.params.length; i++) locals[i] = null;
-        const ok = this.runContractChunk(reqFn, locals, []);
-        if (!ok) throw new VmTrap(`contract violation: \`requires\` of ${fn.name} was not satisfied`);
-      }
+      this.checkRequires(fn, args);
       const frame: Frame = this.newFrame(fn, args, upvals);
       const result = this.runLoop(frame);
-      if (!this.release && fn.contractEnsures) {
-        for (const ei of fn.contractEnsures) {
-          const eFn = this.bundle.functions[ei];
-          const locals = new Array(eFn.locals).fill(null);
-          args.forEach((a, i) => (locals[i] = a));
-          locals[args.length] = result;
-          const ok = this.runContractChunk(eFn, locals, []);
-          if (!ok) throw new VmTrap(`contract violation: \`ensures\` of ${fn.name} does not hold for the returned value`);
-        }
-      }
+      this.checkEnsures(fn, args, result);
       return result;
     } finally {
       this.depth--;
@@ -1735,23 +1720,14 @@ export class VM {
             stack.push(fitted);
             break;
           }
-          case OP.DivF: {
-            const b = stack.pop(), a = stack.pop();
-            if (typeof a !== "number" || typeof b !== "number") return this.trap("division on non-numbers", fn, ip0);
-            stack.push(a / b);
-            break;
-          }
-          case OP.ModF: {
-            const b = stack.pop(), a = stack.pop();
-            if (typeof a !== "number" || typeof b !== "number") return this.trap("remainder on non-numbers", fn, ip0);
-            stack.push(a % b);
-            break;
-          }
-          case OP.AddW: case OP.SubW: case OP.MulW: case OP.DivW: case OP.ModW: {
-            const b = stack.pop(), a = stack.pop();
-            stack.push(this.arithW(op, a, b, fn, ip0));
-            break;
-          }
+          // floats: nothing to check, whatever the size of the result
+          case OP.AddF: { const b = stack.pop(), a = stack.pop(); stack.push(a + b); break; }
+          case OP.SubF: { const b = stack.pop(), a = stack.pop(); stack.push(a - b); break; }
+          case OP.MulF: { const b = stack.pop(), a = stack.pop(); stack.push(a * b); break; }
+          case OP.DivF: { const b = stack.pop(), a = stack.pop(); stack.push(a / b); break; }
+          case OP.ModF: { const b = stack.pop(), a = stack.pop(); stack.push(a % b); break; }
+          // the position of a `for` loop
+          case OP.Next: stack.push(stack.pop() + 1); break;
           case OP.Neg: {
             const a = stack.pop();
             if (typeof a !== "number") return this.trap("cannot negate a non-number", fn, ip0);
@@ -1760,7 +1736,6 @@ export class VM {
             stack.push(r);
             break;
           }
-          case OP.NegW: { const a = stack.pop(); stack.push(typeof a === "number" ? wrapI64(-a) : a); break; }
           case OP.Not: { const a = stack.pop(); stack.push(!a); break; }
           case OP.BitAnd: case OP.BitOr: case OP.BitXor: case OP.Shl: case OP.Shr: {
             const b = stack.pop(), a = stack.pop();
@@ -1799,6 +1774,7 @@ export class VM {
             // contracts for callee (debug): requires checked here; ensures at Return
             if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
             const nf = this.newFrame(callee, args, []);
+            if (frames.length >= MAX_FRAMES) return this.trap(TOO_DEEP, fn, ip0);
             frame.ip = ip; frames.push(nf); frame = nf;
             break inner;
           }
@@ -1823,6 +1799,7 @@ export class VM {
               const callee = this.bundle.functions[cal.$fn];
               if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, args);
               const nf = this.newFrame(callee, args, cal.caps ?? []);
+              if (frames.length >= MAX_FRAMES) return this.trap(TOO_DEEP, fn, ip0);
               frame.ip = ip; frames.push(nf); frame = nf;
               break inner;
             } else {
@@ -1853,6 +1830,7 @@ export class VM {
               const callArgs = r.__args;
               if (!this.release && callee.contractRequires !== undefined) this.checkRequires(callee, callArgs);
               const nf = this.newFrame(callee, callArgs, r.__upvals ?? []);
+              if (frames.length >= MAX_FRAMES) return this.trap(TOO_DEEP, fn, ip0);
               frame.ip = ip; frames.push(nf); frame = nf;
               break inner;
             } else {
@@ -1901,7 +1879,7 @@ export class VM {
           }
           case OP.MakeRepeat: {
             const count = stack.pop(), elem = stack.pop();
-            const n = this.toIndex(count, fn, ip0);
+            const n = this.toCount(count, "repeat count must be non-negative", fn, ip0);
             this._alloc(n * 16, fn, ip0);
             const arr = new Array(n);
             for (let i = 0; i < n; i++) arr[i] = elem && typeof elem === "object" ? shallowClone(elem) : elem;
@@ -1956,6 +1934,7 @@ export class VM {
             this.storeIndex(obj, idx, val, fn, ip0);
             break;
           }
+          case OP.Iter: { const v = stack.pop(); stack.push(typeof v === "string" || v instanceof Map || v instanceof Set ? [...v] : v); break; }
           case OP.Len: {
             const obj = stack.pop();
             stack.push(this.lenOf(obj, fn, ip0));
@@ -1964,17 +1943,12 @@ export class VM {
           case OP.Range: {
             const incl = code[ip++];
             const hi = stack.pop(), lo = stack.pop();
-            if (typeof lo !== "number" || typeof hi !== "number" || hi === -1 && lo !== -1) {
-              // hi === -1 encodes open-ended when lo present & compiler used sentinel
-              if (hi === -1) return this.trap("open-ended range cannot be materialized as a collection", fn, ip0);
-            }
+            if (hi === null) return this.trap("open-ended range cannot be materialized as a collection", fn, ip0);
             const arr: number[] = [];
             const end = incl ? hi : hi - 1;
-            if (typeof end === "number" && typeof lo === "number") this._alloc(Math.max(0, end - lo + 1) * 16, fn, ip0);
-            if (typeof lo === "number" && typeof end === "number") {
-              if (end - lo > 10_000_000) return this.trap("range is too large to materialize", fn, ip0);
-              for (let i = lo; i <= end; i++) arr.push(i);
-            }
+            this._alloc(Math.max(0, end - lo + 1) * 16, fn, ip0);
+            if (end - lo > 10_000_000) return this.trap("range is too large to materialize", fn, ip0);
+            for (let i = lo; i <= end; i++) arr.push(i);
             setVecCap(arr, arr.length);
             stack.push(arr);
             break;
@@ -1988,13 +1962,11 @@ export class VM {
             break;
           }
           case OP.BuildVariantFields: {
-            const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
-            const argc = code[ip++];
-            const vals = stack.splice(stack.length - argc, argc);
-            const vname = consts[ni];
-            const vdef = this.bundle.variants?.find((v) => v.name === vname);
-            const obj: any = { $v: vname, a: [] };
-            (vdef?.fields ?? []).forEach((fname: string, i: number) => { obj[fname] = vals[i] ?? null; });
+            const [name, ...fields] = consts[code[ip] | (code[ip + 1] << 8)] as string[]; ip += 2;
+            const base = stack.length - fields.length, obj: any = { $v: name, a: [] };
+            this._alloc(fields.length * 32 + 64, fn, ip0);
+            fields.forEach((f, i) => { obj[f] = stack[base + i]; });
+            stack.length = base;
             stack.push(obj);
             break;
           }
@@ -2002,13 +1974,6 @@ export class VM {
             const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
             const v = stack.pop();
             stack.push(!!(v && typeof v === "object" && v.$v === consts[ni]));
-            break;
-          }
-          case OP.Assert2: {
-            ip += 2; // const idx unused (message is on the stack)
-            const msg = stack.pop();
-            const cond = stack.pop();
-            if (!cond) return this.trap(`assertion failed: ${typeof msg === "string" ? msg : toDisplay(msg)}`, fn, ip0);
             break;
           }
           case OP.Await: {
@@ -2047,7 +2012,7 @@ export class VM {
           case OP.Cast: {
             const ni = code[ip] | (code[ip + 1] << 8); ip += 2;
             const v = stack.pop();
-            stack.push(this.cast(v, consts[ni], fn, ip0));
+            stack.push(this.cast(v, consts[ni][0], consts[ni][1], fn, ip0));
             break;
           }
           default:
@@ -2062,12 +2027,13 @@ export class VM {
   }
 
   checkRequires(callee: CompiledFn, args: any[]) {
-    if (this.release || callee.contractRequires === undefined) return;
-    const reqFn = this.bundle.functions[callee.contractRequires];
-    const locals = new Array(reqFn.locals).fill(null);
-    args.forEach((a, i) => (locals[i] = a));
-    const ok = this.runContractChunk(reqFn, locals, []);
-    if (!ok) throw new VmTrap(`contract violation: \`requires\` of ${callee.name} was not satisfied`);
+    if (this.release || !callee.contractRequires) return;
+    for (const ri of callee.contractRequires) {
+      const reqFn = this.bundle.functions[ri];
+      const locals = new Array(reqFn.locals).fill(null);
+      args.forEach((a, i) => (locals[i] = a));
+      if (!this.runContractChunk(reqFn, locals, [])) throw new VmTrap(`contract violation: \`requires\` of ${callee.name} was not satisfied`);
+    }
   }
   checkEnsures(fn: CompiledFn, args: any[], result: any) {
     if (this.release || !fn.contractEnsures) return;
@@ -2122,20 +2088,6 @@ export class VM {
     return r;
   }
 
-  arithW(op: number, a: any, b: any, fn: CompiledFn, ip: number): any {
-    if (typeof a !== "number" || typeof b !== "number") return this.trap("arithmetic on non-numbers", fn, ip);
-    let r: number;
-    switch (op) {
-      case OP.AddW: r = a + b; break;
-      case OP.SubW: r = a - b; break;
-      case OP.MulW: r = a * b; break;
-      case OP.DivW: if (b === 0) return this.trap("division by zero", fn, ip); r = Math.trunc(a / b); break;
-      case OP.ModW: if (b === 0) return this.trap("remainder by zero", fn, ip); r = a % b; break;
-      default: r = NaN;
-    }
-    return Number.isInteger(r) ? wrapI64(r) : r;
-  }
-
   bitOp(op: number, a: any, b: any, fn: CompiledFn, ip: number): any {
     if (typeof a !== "number" || typeof b !== "number") return this.trap("bitwise operation on non-integers", fn, ip);
     const ai = BigInt(Math.trunc(a)), bi = BigInt(Math.trunc(b));
@@ -2165,16 +2117,11 @@ export class VM {
     if (typeof a === "number" && typeof b === "number") {
       switch (op) { case OP.Lt: return a < b; case OP.Le: return a <= b; case OP.Gt: return a > b; case OP.Ge: return a >= b; }
     }
-    if (typeof a === "string" && typeof b === "string") {
-      switch (op) { case OP.Lt: return a < b; case OP.Le: return a <= b; case OP.Gt: return a > b; case OP.Ge: return a >= b; }
-    }
+    if (typeof a === "string" && typeof b === "string") return this.compare(op, cmpStr(a, b), 0);
     return false;
   }
 
-  toIndex(v: any, fn: CompiledFn, ip: number): number {
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0) return this.trap(`expected a non-negative integer index, got a ${vmTypeName(v)} value`, fn, ip);
-    return v;
-  }
+  toCount(v: number, message: string, fn: CompiledFn, ip: number): number { return v >= 0 ? v : this.trap(message, fn, ip); }
 
   fdOf(v: any, want: string, fn: CompiledFn, ip: number): any {
     if (!v || typeof v !== "object" || v.$t !== want) return this.trap(`expected a ${want} value`, fn, ip);
@@ -2191,21 +2138,21 @@ export class VM {
 
   index(obj: any, idx: any, fn: CompiledFn, ip: number): any {
     if (obj instanceof Map) {
-      if (!obj.has(idx)) return this.trap(`no entry found for key`, fn, ip);
+      if (!obj.has(idx)) return this.trap(`no entry found for key ${toDisplay(idx)}`, fn, ip);
       return obj.get(idx);
     }
-    const i = this.toIndex(idx, fn, ip);
+    const i: number = idx;
     if (Array.isArray(obj)) {
-      if (i >= obj.length) return this.trap(`index out of bounds: the len is ${obj.length} but the index is ${i}`, fn, ip);
+      if (i < 0 || i >= obj.length) return this.trap(`index out of bounds: the len is ${obj.length} but the index is ${i}`, fn, ip);
       return obj[i];
     }
     if (typeof obj === "string") {
       const chars = [...obj];
-      if (i >= chars.length) return this.trap(`index out of bounds: the len is ${chars.length} but the index is ${i}`, fn, ip);
+      if (i < 0 || i >= chars.length) return this.trap(`index out of bounds: the len is ${chars.length} but the index is ${i}`, fn, ip);
       return chars[i];
     }
     if (obj && typeof obj === "object" && "$v" in obj && Array.isArray(obj.a)) {
-      if (i >= obj.a.length) return this.trap("variant index out of bounds", fn, ip);
+      if (i < 0 || i >= obj.a.length) return this.trap("variant index out of bounds", fn, ip);
       return obj.a[i];
     }
     return this.trap(`cannot index a value of type ${vmTypeName(obj)}`, fn, ip);
@@ -2217,9 +2164,9 @@ export class VM {
       obj.set(idx, val);
       return;
     }
-    const i = this.toIndex(idx, fn, ip);
+    const i: number = idx;
     if (Array.isArray(obj)) {
-      if (i >= obj.length) return this.trap(`index out of bounds: the len is ${obj.length} but the index is ${i}`, fn, ip);
+      if (i < 0 || i >= obj.length) return this.trap(`index out of bounds: the len is ${obj.length} but the index is ${i}`, fn, ip);
       obj[i] = val;
       return;
     }
@@ -2227,7 +2174,6 @@ export class VM {
   }
 
   loadField(obj: any, name: string, fn: CompiledFn, ip: number): any {
-    if (name === "old" || name === "new" || name === "now") return obj;
     if (obj === null || obj === undefined) return this.trap(`cannot access field \`${name}\` of ()`, fn, ip);
     if (typeof obj === "object") {
       if (name in obj) return obj[name];
@@ -2253,36 +2199,11 @@ export class VM {
     return this.trap("tuple index on a non-tuple value", fn, ip);
   }
 
-  cast(v: any, target: string, fn: CompiledFn, ip: number): any {
-    const t = target.replace(/^&mut\s|^&/, "").trim();
-    const base = t.includes("<") ? t.slice(0, t.indexOf("<")) : t;
-    if (base === "f32" || base === "f64" || base === "float") {
-      if (typeof v === "number") return v;
-      if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) return this.trap(`cannot cast string to float`, fn, ip); return n; }
-      if (typeof v === "boolean") return v ? 1 : 0;
-      if (typeof v === "string") return v.length ? v.codePointAt(0)! : 0;
-      return this.trap(`cannot cast a ${vmTypeName(v)} value to ${t}`, fn, ip);
-    }
-    if (["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"].includes(base)) {
-      let n: number;
-      if (typeof v === "number") n = Math.trunc(v);
-      else if (typeof v === "boolean") n = v ? 1 : 0;
-      else if (typeof v === "string") {
-        if (v.length === 1) { /* char */ }
-        const p = v.length === 1 ? v.codePointAt(0)! : parseInt(v, 10);
-        if (Number.isNaN(p)) return this.trap("cannot cast string to integer", fn, ip);
-        n = p;
-      } else return this.trap(`cannot cast a ${vmTypeName(v)} value to ${t}`, fn, ip);
-      return wrapToBits(n, base);
-    }
-    if (base === "str" || base === "String" || base === "string") return toDisplay(v);
-    if (base === "char") {
-      if (typeof v === "number") return String.fromCodePoint(Math.trunc(v));
-      if (typeof v === "string" && v.length) return [...v][0];
-      return this.trap(`cannot cast a ${vmTypeName(v)} value to char`, fn, ip);
-    }
-    if (base === "bool") return !!v;
-    return v;
+  /** See `cast` in lower.ts. */
+  cast(v: any, from: string, to: string, fn: CompiledFn, ip: number): any {
+    if (from === "other") return toDisplay(v);
+    if (to === "char") return v >= 0 && v <= 0x10ffff && (v < 0xd800 || v > 0xdfff) ? String.fromCodePoint(v) : this.trap(`${v} is not a char`, fn, ip);
+    return from === "float" ? nearestInt(v, to) : wrapInt(from === "bool" ? Number(v) : from === "char" ? v.codePointAt(0)! : v, to);
   }
 
   callNative(name: string, args: any[], fn: CompiledFn, ip: number): any {
@@ -2302,14 +2223,15 @@ export class VM {
       case "println_fmt": this.writeOut(formatHattele(args[0] ? String(args[0]) : "", args.slice(1)) + "\n"); return null;
       case "print_fmt": this.writeOut(formatHattele(args[0] ? String(args[0]) : "", args.slice(1))); return null;
       case "eprintln_fmt": this.writeErr(formatHattele(args[0] ? String(args[0]) : "", args.slice(1)) + "\n"); return null;
+      case "eprint_fmt": this.writeErr(formatHattele(args[0] ? String(args[0]) : "", args.slice(1))); return null;
       case "format_fmt": return formatHattele(args[0] ? String(args[0]) : "", args.slice(1));
       case "len": return args[0] === undefined ? 0 : this.lenOf(args[0], fn, ip);
       case "str": return toDisplay(args[0]);
       case "int": {
         const v = args[0];
-        if (typeof v === "number") return Math.trunc(v);
+        if (typeof v === "number") return nearestInt(v, "i64");
         if (typeof v === "boolean") return v ? 1 : 0;
-        if (typeof v === "string") { const n = parseInt(v, 10); return Number.isNaN(n) ? this.trap(`cannot parse int from a string value`, fn, ip) : n; }
+        if (typeof v === "string") { const n = parseInt(v, 10); return Number.isSafeInteger(n) ? n + 0 : this.trap(`cannot parse int from a string value`, fn, ip); }
         return this.trap("int() expects a number, string, or bool", fn, ip);
       }
       case "float": {
@@ -2334,13 +2256,13 @@ export class VM {
       case "exit": throw new ExitSignal(typeof args[0] === "number" ? Math.trunc(args[0]) : 0);
       case "map_new": return new Map();
       case "vec_with_capacity": {
-        const n = this.toIndex(args[0], fn, ip);
+        const n = this.toCount(args[0], "vec_with_capacity() expects a non-negative capacity", fn, ip);
         if (n > 100_000_000) return this.trap("vec_with_capacity() capacity is too large", fn, ip);
         this._alloc(n * 16 + 32, fn, ip);
         const arr: any[] = []; setVecCap(arr, n); return arr;
       }
       case "map_with_capacity": {
-        const n = this.toIndex(args[0], fn, ip);
+        const n = this.toCount(args[0], "map_with_capacity() expects a non-negative capacity", fn, ip);
         if (n > 100_000_000) return this.trap("map_with_capacity() capacity is too large", fn, ip);
         this._alloc(n * 32 + 64, fn, ip);
         const m = new Map(); setVecCap(m, n); return m;
@@ -3039,7 +2961,7 @@ export class VM {
         case "clear": receiver.clear(); return null;
         case "capacity": return getVecCap(receiver);
         case "reserve": {
-          const n = this.toIndex(args[0], fn, ip);
+          const n = this.toCount(args[0], "reserve() expects a non-negative capacity", fn, ip);
           if (n > 100_000_000) return this.trap("reserve() capacity is too large", fn, ip);
           const cap = getVecCap(receiver);
           if (n > cap) { this._alloc((n - cap) * 16, fn, ip); setVecCap(receiver, n); }
@@ -3056,17 +2978,8 @@ export class VM {
     }
     // struct / trait methods by $t
     if (receiver && typeof receiver === "object" && "$t" in receiver) {
-      const direct = this.byName.get(`${receiver.$t}::${name}`);
-      if (direct) {
-        if (!this.release && direct.contractRequires !== undefined) this.checkRequires(direct, [receiver, ...args]);
-        return { __callFn: direct.idx, __args: [receiver, ...args], __upvals: [] };
-      }
-      // trait default fallback: any Trait::name
-      for (const [k, f] of this.byName) {
-        if (k.endsWith(`::${name}`) && f.owner && f.owner !== receiver.$t) {
-          return { __callFn: f.idx, __args: [receiver, ...args], __upvals: [] };
-        }
-      }
+      const idx = this.bundle.methods[`${receiver.$t}::${name}`];
+      if (idx !== undefined) return { __callFn: idx, __args: [receiver, ...args], __upvals: [] };
     }
     return this.nativeMethod(receiver, name, args, fn, ip);
   }
@@ -3083,7 +2996,7 @@ export class VM {
         return this.trap("push on a non-Vec value", fn, ip);
       }
       case "reserve": {
-        const n = this.toIndex(args[0], fn, ip);
+        const n = this.toCount(args[0], "reserve() expects a non-negative capacity", fn, ip);
         if (n > 100_000_000) return this.trap("reserve() capacity is too large", fn, ip);
         if (Array.isArray(r) || r instanceof Map) {
           const cap = getVecCap(r);
@@ -3115,7 +3028,7 @@ export class VM {
         return this.trap("pop on a non-Vec value", fn, ip);
       }
       case "insert": {
-        if (Array.isArray(r)) { const i = this.toIndex(args[0], fn, ip); if (i > r.length) return this.trap("insert index out of bounds", fn, ip); r.splice(i, 0, args[1]); return null; }
+        if (Array.isArray(r)) { const i = args[0]; if (i < 0 || i > r.length) return this.trap("insert index out of bounds", fn, ip); r.splice(i, 0, args[1]); return null; }
         return this.trap("insert on a non-Vec value", fn, ip);
       }
       case "get": {
@@ -3151,7 +3064,7 @@ export class VM {
       case "ends_with": return typeof r === "string" && r.endsWith(String(args[0]));
       case "replace": return String(r).split(String(args[0] ?? "")).join(String(args[1] ?? ""));
       case "repeat": {
-        const n = this.toIndex(args[0], fn, ip);
+        const n = this.toCount(args[0], "repeat count must be non-negative", fn, ip);
         if (typeof r === "string") return r.repeat(n);
         if (Array.isArray(r)) { const out: any[] = []; for (let i = 0; i < n; i++) out.push(...r); return out; }
         return this.trap("repeat() on an unsupported value", fn, ip);
@@ -3175,6 +3088,9 @@ export class VM {
         return r.map((x) => toDisplay(x)).join(String(args[0] ?? ""));
       }
       case "map": {
+        const v = variantOf();
+        if (v === "Some" || v === "Ok") return makeVariant(v, [invoke(args[0], [r.a?.[0]])]);
+        if (v === "None" || v === "Err") return r;
         if (!Array.isArray(r) && typeof r !== "string") return this.trap("map on an unsupported value", fn, ip);
         const arr = Array.isArray(r) ? r : [...r];
         return arr.map((x) => invoke(args[0], [x]));
@@ -3282,7 +3198,7 @@ export class VM {
       case "sqrt": return typeof r === "number" ? Math.sqrt(r) : this.trap("sqrt on a non-number", fn, ip);
       case "floor": return Math.floor(Number(r));
       case "ceil": return Math.ceil(Number(r));
-      case "round": return Math.round(Number(r));
+      case "round": return r < 0 ? -Math.round(-r) : Math.round(r); // half away from zero
       case "trunc": return Math.trunc(Number(r));
       case "fract": { const x = Number(r); return x - Math.trunc(x); }
       case "sin": return Math.sin(Number(r));
@@ -3296,6 +3212,7 @@ export class VM {
       case "powf": return Math.pow(Number(r), Number(args[0]));
       case "pow": return Math.pow(Number(r), Number(args[0]));
       case "signum": return Math.sign(Number(r));
+      case "signum_f": return r > 0 || Object.is(r, 0) ? 1 : r !== r ? r : -1; // a float zero has a sign
       case "clamp": {
         const lo = Number(args[0]), hi = Number(args[1]);
         return Math.min(hi, Math.max(lo, Number(r)));
@@ -3311,14 +3228,16 @@ export class VM {
         while (y) { const t = x % y; x = y; y = t; }
         return (a / x) * b;
       }
-      case "rem_euclid": { const a = Math.trunc(Number(r)), b = Math.trunc(Number(args[0])); const m = ((a % b) + Math.abs(b)) % Math.abs(b); return b < 0 ? m - Math.abs(b) : m; }
-      case "div_euclid": { const a = Math.trunc(Number(r)), b = Math.trunc(Number(args[0])); return Math.floor(a / b); }
-      case "wrapping_add": return this.arithW(OP.AddW, r, args[0], fn, ip);
-      case "wrapping_sub": return this.arithW(OP.SubW, r, args[0], fn, ip);
-      case "wrapping_mul": return this.arithW(OP.MulW, r, args[0], fn, ip);
-      case "wrapping_div": return this.arithW(OP.DivW, r, args[0], fn, ip);
-      case "wrapping_rem": return this.arithW(OP.ModW, r, args[0], fn, ip);
-      case "wrapping_neg": return typeof r === "number" ? wrapI64(-r) : r;
+      case "rem_euclid": { const a = Math.trunc(Number(r)), b = Math.trunc(Number(args[0])); if (b === 0) return this.trap("remainder by zero", fn, ip); return a % b + (a % b < 0 ? Math.abs(b) : 0); }
+      case "div_euclid": { const a = Math.trunc(Number(r)), b = Math.trunc(Number(args[0])); if (b === 0) return this.trap("division by zero", fn, ip); return Math.trunc(a / b) - (a % b < 0 ? Math.sign(b) : 0) + 0; }
+      case "wrapping_add": return wrapToBits(BigInt(r) + BigInt(args[0]), "i64");
+      case "wrapping_sub": return wrapToBits(BigInt(r) - BigInt(args[0]), "i64");
+      case "wrapping_mul": return wrapToBits(BigInt(r) * BigInt(args[0]), "i64");
+      case "wrapping_div": case "wrapping_rem": {
+        if (args[0] === 0) return this.trap(name === "wrapping_div" ? "division by zero" : "remainder by zero", fn, ip);
+        return name === "wrapping_div" ? Math.trunc(r / args[0]) : r % args[0];
+      }
+      case "wrapping_neg": return wrapToBits(-BigInt(r), "i64");
       case "saturating_add": return clampI64(Number(r) + Number(args[0]));
       case "saturating_sub": return clampI64(Number(r) - Number(args[0]));
       case "saturating_mul": return clampI64(Number(r) * Number(args[0]));
@@ -3336,13 +3255,13 @@ export class VM {
         const v = variantOf();
         if (v === "Some" || v === "Ok") return r.a?.[0] ?? null;
         if (v === "None") return this.trap("called `Option::unwrap()` on a `None` value", fn, ip);
-        if (v === "Err") return this.trap(`called \`Result::unwrap()\` on an \`Err\` value`, fn, ip);
+        if (v === "Err") return this.trap(`called \`Result::unwrap()\` on an \`Err\` value: ${toDisplayDebug(r.a?.[0])}`, fn, ip);
         return r;
       }
       case "expect": {
         const v = variantOf();
         if (v === "Some" || v === "Ok") return r.a?.[0] ?? null;
-        return this.trap(String(args[0] ?? "expect failed"), fn, ip);
+        return this.trap(v === "Err" ? `${args[0]}: ${toDisplayDebug(r.a?.[0])}` : String(args[0]), fn, ip);
       }
       case "unwrap_or": {
         const v = variantOf();
@@ -3360,12 +3279,6 @@ export class VM {
         if (v === "Ok") return makeVariant("Some", [r.a?.[0]]);
         if (v === "Err") return makeVariant("None", []);
         return r;
-      }
-      case "map": {
-        const v = variantOf();
-        if (v === "Some" || v === "Ok") return makeVariant(v, [invoke(args[0], [r.a?.[0]])]);
-        if (v === "None" || v === "Err") return r;
-        return this.trap("map on an unsupported value", fn, ip);
       }
       case "and_then": {
         const v = variantOf();
@@ -3390,6 +3303,7 @@ export class VM {
       return { value, stdout: this.stdout, stderr: this.stderr, exitCode: 0 };
     } catch (e) {
       if (e instanceof ExitSignal) return { value: null, stdout: this.stdout, stderr: this.stderr, exitCode: e.code };
+      if (e instanceof RangeError && /call stack/.test(e.message)) throw new VmTrap(TOO_DEEP);
       throw e;
     }
   }
@@ -3441,6 +3355,24 @@ function shallowClone(v: any): any {
   if (v && typeof v === "object") return { ...v };
   return v;
 }
+/** An integer as type `to`, which may not have it: i8..u32 wrap at their width, u64 and usize at 2^53. */
+export function wrapInt(n: number, to: string): number {
+  switch (to) {
+    case "i8": return (n << 24) >> 24;
+    case "i16": return (n << 16) >> 16;
+    case "i32": return n | 0;
+    case "u8": return n & 255;
+    case "u16": return n & 65535;
+    case "u32": return n >>> 0;
+    case "u64": case "usize": return n < 0 ? n + 2 ** 53 : n;
+    default: return n;
+  }
+}
+/** The integer of type `to` that is nearest to a float, on the way to zero; 0 for NaN. */
+export function nearestInt(v: number, to: string): number {
+  const { lo, hi } = INT_RANGES[to];
+  return v !== v ? 0 : v <= lo ? lo : v >= hi ? hi : Math.trunc(v) + 0;
+}
 export function wrapToBits(n: number | bigint, typeName: string): number {
   const bits: Record<string, number> = { i8: 8, i16: 16, i32: 32, i64: 54, u8: 8, u16: 16, u32: 32, u64: 54, usize: 54, isize: 54, int: 54 };
   const signedMap: Record<string, boolean> = { i8: true, i16: true, i32: true, i64: true, u8: false, u16: false, u32: false, u64: false, usize: false, isize: true, int: true };
@@ -3455,7 +3387,7 @@ export function serializeBundle(bundle: Bundle): string {
   const plain = {
     main: bundle.main,
     structs: bundle.structs,
-    variants: bundle.variants,
+    methods: bundle.methods,
     release: bundle.release,
     source: bundle.source,
     functions: bundle.functions.map((f) => ({

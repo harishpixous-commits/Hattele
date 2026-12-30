@@ -1,0 +1,162 @@
+// Where control flow may stand, in which order parts run, and what names mean.
+// control_flow.test.ts holds the expected output; every backend has to print exactly that.
+
+enum Shape { Dot, Line(i64), Box2 { w: i64, h: i64 }, Pair(i64, bool) }
+enum Left { Move(i64), Stop }
+enum Right { Move { dx: i64 }, Go(Option<i64>) }
+struct P { a: i64, b: i64, v: Vec<i64> }
+struct Circle { r: i64 }
+trait Area { fn area(&self) -> i64; fn len(&self) -> i64 { self.area() + 1 } fn abs(&self) -> str { "own abs" } }
+impl Area for Circle { fn area(&self) -> i64 { self.r * self.r } }
+
+const THIRD: f64 = 1.0 / 3.0;
+const BIG: i64 = SMALL * 100 + 7;
+const SMALL: i64 = 7.9 as i64;
+impl P {
+    const K: i64 = 5;
+    fn new(a: i64) -> P { Self { v: vec![a, a + 1, a + 2], b: Self::K, a } }
+    fn add(&mut self, n: i64) -> i64 { self.a += n; self.a }
+}
+
+fn say(n: i64) -> i64 { print!("{} ", n); n }
+fn yes(n: i64) -> bool { print!("{}? ", n); true }
+fn half(n: i64) -> Option<i64> { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn small(n: i64) -> Result<i64, str> { if n < 10 { Ok(n) } else { Err(format!("{} is big", n)) } }
+fn three(a: i64, b: i64, c: i64) -> i64 { a * 100 + b * 10 + c }
+fn bump(n: &mut i64, by: i64) -> i64 { *n += by; *n * 2 }
+
+fn order() {
+    let mut v = vec![0, 0, 0];
+    let mut x = 1;
+    v[say(1) as usize] = say(2);
+    v[{ say(3); 0 }] += { x = 9; say(4) };
+    x += { x = 5; 1 };
+    println!("| {:?} {}", v, x);
+    let p = P { b: say(5), v: vec![say(6)], a: say(7) };
+    println!("| {} {} {:?}", p.a, p.b, p.v);
+    println!("| {}", three(say(1), { x = 2; say(x) }, { x += 1; say(x) }) + say(4) * x);
+    v[0] = { v = vec![7, 8, 9]; 5 };
+    println!("{:?} {:?}", v, (x, { x = 0; x }, x));
+    let w = say(1) > 5 && yes(2) || yes(3);
+    println!("| {} {}", w, if yes(4) { say(5) } else { say(6) });
+}
+
+fn leave(n: i64) -> i64 {
+    let a = three(1, if n == 1 { return 11 } else { 2 }, 3);
+    let b = [a, { if n == 2 { return 22; } n }, match n { 3 => return 33, k if k > 90 => return k, _ => 1 }];
+    let p = P { a: 1, b: match half(n) { Some(4) => return 44, Some(h) => h, None => 0 }, v: vec![] };
+    while { if n == 5 { return 55; } false } { }
+    println!("never {}", { if n == 6 { return 66; } b[1] });
+    a + p.b + { let k = n * 2; if k > 100 { return -k; } k }
+}
+fn tries(n: i64) -> Option<i64> { Some(three(half(n)?, half(half(n)?)?, 0) + if n > 20 { None? } else { 1 }) }
+fn fails(n: i64) -> Result<i64, str> { let v = vec![small(n)?, small(n + 1)?]; Ok(v[0] + small(v[1] * 2)?) }
+
+fn loops() {
+    let mut total = 0;
+    for i in 0..10 {
+        total += match i { 1 | 2 => continue, 7 => break, n if n % 3 == 0 => { if n == 3 { continue; } n } _ => 1 };
+    }
+    let mut k = 0;
+    let found = loop {
+        k += 1;
+        let q = three(0, k, if k < 4 { continue } else { 0 });
+        while { k += 1; k < 20 } { if k == 9 { break; } }
+        break if q > 40 { q } else { loop { break k; } };
+    };
+    let mut seen = vec![];
+    for x in vec![3, 4, 5, 6] {
+        for y in 0..x { if y == 2 { break; } if x == 5 { continue; } seen.push(x * 10 + y); }
+    }
+    for i in 0..=2 { let i = i * 2; if i == 2 { continue; } seen.push(i); }
+    for c in "añ😀".chars() { print!("{},", c); }
+    for (i, s) in vec!["x", "y"].iter().enumerate() { print!("{}{} ", i, s); }
+    println!("{} {} {} {:?}", total, found, k, seen);
+}
+
+fn shapes(s: Shape) -> str {
+    let mut asked = 0;
+    let r = match s {
+        Shape::Line(n) | Shape::Pair(n, true) | Shape::Box2 { w: n, .. } if { asked += 1; n > 10 } => format!("big {}", n),
+        Shape::Pair(1..=5, _) => "low pair",
+        Shape::Box2 { w, h: 3 } => format!("three high {}", w),
+        Shape::Box2 { h, w } => format!("{}x{}", w, h),
+        Shape::Dot => "dot",
+        Shape::Line(1 ) | Shape::Pair(_, _) => "one or pair",
+        Shape::Line(n) => { let n = n + 1; format!("line {}", n) }
+    };
+    format!("{}/{}", r, asked)
+}
+fn sides(l: Left, r: Right) -> i64 {
+    match (l, r) {
+        (Left::Move(n), Right::Move { dx }) => n * dx,
+        (Left::Stop, Right::Go(Some(3))) => 3,
+        (Left::Stop, Right::Go(Some(n))) => -n,
+        (_, Right::Go(None)) => 0,
+        (a, _) => match a { Left::Stop => 100, Left::Move(n) => n }
+    }
+}
+
+fn names() {
+    let x = 1;
+    let f = |n: i64| x + n;
+    let x = "two";
+    { let x = 3; print!("{} ", f(x)); }
+    let mut fs = vec![];
+    for i in 0..3 { let mut n = i * 10; fs.push(|k: i64| { n += k; n }); }
+    print!("{} {} {} {} ", x, (fs[0])(1), (fs[2])(5), (fs[2])(5));
+    let mut count = 0;
+    let mut add = |by: i64| { if by < 0 { return count; } count += by; count };
+    print!("{} {} {} ", add(2), add(-1), add(5));
+    println!("{}", count);
+    let result = match 2 { 1 | 2 => |k: i64| k * 2, _ => |k: i64| k };
+    let g = match Some(4) { Some(n) => |k: i64| k * n, None => |k: i64| k + 1 };
+    println!("{} {} {}", result(21), g(5), max(1, 2));
+    let max = |a: i64, b: i64| a - b;
+    println!("{} {} {}", max(1, 2), len("abc"), "abc".len());
+    let c = Circle { r: 3 };
+    println!("{} {} {}", c.area(), c.len(), c.abs());
+}
+
+fn borrowed() {
+    let mut n = 1;
+    let mut p = P::new(4);
+    let mut v = vec![1, 2, 3];
+    println!("{} {}", bump(&mut n, 2), n);
+    println!("{} {} {:?}", bump(&mut p.a, 1) + bump(&mut p.v[2], 10), p.a, p.v);
+    for i in 0..3 { bump(&mut v[i], i * i); }
+    println!("{:?} {} {}", v, p.add(n) + p.add(1), p.a);
+}
+
+fn numbers() {
+    println!("{} {} {} {}", THIRD, BIG, P::K, Box::new(SMALL));
+    let near = vec![3.99, -3.99, 300.7, -1.5, 1e300];
+    for x in near { print!("{} {} {} {} {} | ", x as i64, x as u8, x as i8, x as u32, x as usize); }
+    let z = 0.0;
+    println!("{} {} {}", (z / z) as i64, (1.0 / z) as i32, (-1.0 / z) as u8);
+    println!("{} {} {} {}", -1 as i64 as usize, -1 as i64 as u8, 300 as i64 as u8, 200 as i64 as i8);
+    println!("{} {} {} {}", 'a' as u8, 97 as u8 as char, true as i64, '😀' as i64);
+    let big = 9007199254740991;
+    println!("{} {} {}", big.wrapping_add(3), (-big).wrapping_sub(5), big.wrapping_mul(3));
+    println!("{} {} {}", big.saturating_add(9), (-big).saturating_sub(9), big.saturating_mul(-2));
+    let none: usize = 0;
+    let b: u8 = 250;
+    println!("{} {} {} {}", none.saturating_sub(1), none.wrapping_sub(1), b.wrapping_add(10), b.saturating_add(10));
+    println!("{} {} {}", (-7).rem_euclid(5), 7.rem_euclid(-5), (-7).div_euclid(-5));
+}
+
+fn main() {
+    order();
+    for n in 1..=6 { print!("{} ", leave(n)); }
+    println!("{} {}", leave(95), leave(60));
+    println!("{:?} {:?} {:?} {:?}", tries(8), tries(7), tries(6), tries(24));
+    println!("{:?} {:?} {:?}", fails(3), fails(9), fails(6));
+    loops();
+    let all = vec![Shape::Line(20), Shape::Line(1), Shape::Line(4), Shape::Pair(3, true), Shape::Pair(30, false), Shape::Dot, Shape::Box2 { h: 3, w: 2 }, Shape::Box2 { w: 11, h: 1 }, Shape::Box2 { h: 4, w: 5 }];
+    for s in all { print!("{}, ", shapes(s)); }
+    println!("");
+    println!("{} {} {} {} {} {}", sides(Left::Move(6), Right::Move { dx: 7 }), sides(Left::Stop, Right::Go(Some(3))), sides(Left::Stop, Right::Go(Some(8))), sides(Left::Move(1), Right::Go(None)), sides(Left::Stop, Right::Move { dx: 1 }), sides(Left::Move(12), Right::Go(Some(1))));
+    names();
+    borrowed();
+    numbers();
+}

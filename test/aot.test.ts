@@ -3,7 +3,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { runSource } from "./helpers.ts";
+import { compileSource } from "../src/cli.ts";
+import { fuzzProgram } from "./fuzz_program.ts";
+import { outcome, plain, runSource } from "./helpers.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const exeName = process.platform === "win32" ? "prog.exe" : "prog";
@@ -25,7 +27,7 @@ function buildAot(dir: string, file: string): { exe: string; status: number; std
 }
 
 describe("AOT native backend (rustc)", () => {
-  for (const name of ["native_scalars", "native_maps", "native_arrays", "native_types", "native_names", "native_order"]) {
+  for (const name of ["native_scalars", "native_maps", "native_arrays", "native_types", "native_names", "native_order", "native_flow"]) {
     test(`${name}: unboxed native code prints what the VM and JS backend print`, () => {
       const file = join(import.meta.dir, "fixtures", `${name}.ht`);
       const expected = runSource(readFileSync(file, "utf8"), { release: true }).stdout.trim();
@@ -40,6 +42,31 @@ describe("AOT native backend (rustc)", () => {
         expect(lf(spawnSync(exe, [], { encoding: "utf8" }).stdout)).toBe(expected);
       } finally { rmSync(dir, { recursive: true, force: true }); }
     }, 180000);
+  }
+
+  // One executable for each program, run once with every number it takes: a failure ends the program.
+  for (const [name, source, count] of [
+    ["native_traps", readFileSync(join(import.meta.dir, "fixtures", "native_traps.ht"), "utf8"), 44],
+    ["random programs", fuzzProgram(11, { functions: 16 }), 1],
+    ["random programs that fail", fuzzProgram(13, { functions: 12, traps: true }), 12],
+  ] as const) {
+    test(`${name}: native code prints and fails like the VM`, () => {
+      if (!HAS_RUSTC) return;
+      const dir = join(tmpdir(), `hattele-aot-${name.replace(/ /g, "-")}-${process.pid}`), file = join(dir, "prog.ht");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(file, source);
+      try {
+        const { exe, status, stderr } = buildAot(dir, file);
+        expect(status === 0 ? "" : stderr).toBe("");
+        const res = compileSource(source);
+        for (let i = 0; i < count; i++) {
+          const args = count > 1 ? [String(i)] : [], r = spawnSync(exe, args, { encoding: "utf8" });
+          const failed = /error: .*\r?\n$/.test(r.stderr);
+          const native = plain(`${r.stdout}${r.stderr}`.replace(/\r\n/g, "\n")) + (r.status && !failed ? `exit ${r.status}` : "");
+          expect(`${i} ${native}`).toBe(`${i} ${plain(outcome(res, args))}`);
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }, 300000);
   }
 
   test("combined features program: output parity + file write + native size", () => {

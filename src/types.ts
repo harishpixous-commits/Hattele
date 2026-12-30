@@ -47,6 +47,14 @@ const CLASS_NAME: [number, string][] = [
 const isInt = (n: string) => n in INT_RANGES;
 const isFloat = (n: string) => n === "f64" || n === "f32";
 const isNum = (n: string) => isInt(n) || isFloat(n);
+/** What a cast has to do: nothing (`same`), convert an `int`, `float`, `bool` or `char` to a number, or make text (`other`). */
+export function castForm(from: string, to: string): string {
+  const F = INT_RANGES[from], T = INT_RANGES[to];
+  if (F && T ? T.lo <= F.lo && F.hi <= T.hi : from === to || (isFloat(from) && isFloat(to))) return "same";
+  return to === "str" ? "other" : F ? "int" : isFloat(from) ? "float" : from === "bool" || from === "char" ? from : "other";
+}
+/** `!` turns a `bool` around and flips the bits of an integer: `-1 - x`, or `max - x` where there is no sign. */
+const notForm = (t: string): string => (!isInt(t) ? "bool" : INT_RANGES[t].lo < 0 ? "bits" : String(INT_RANGES[t].hi));
 
 export function prune(t: Ty): Ty {
   while (t.v && t.ref) {
@@ -74,6 +82,16 @@ export function show(t0: Ty): string {
 function ground(t0: Ty): boolean {
   const t = prune(t0);
   return t.v ? t.lit : t.a.every(ground);
+}
+/** The type of code that never gives a value, such as `return x`. */
+function isNever(t0: Ty): boolean {
+  const t = prune(t0);
+  return !t.v && t.n === "!";
+}
+/** Every part of it is a real type. */
+function complete(t0: Ty): boolean {
+  const t = prune(t0);
+  return t.v ? t.lit : t.n !== "?" && t.a.every(complete);
 }
 function occurs(v: TVar, t0: Ty): boolean {
   const t = prune(t0);
@@ -149,6 +167,8 @@ function copyTy(t0: Ty, map: Map<TVar, Ty>): Ty {
 
 interface Decl { node: any; generics: string[] }
 interface FnDecl {
+  /** the module it is in, or "" */
+  ns: string;
   node: any; owner: string; ownerTy: any | null; implGenerics: string[]; trait: string | null;
   /** Its types can differ from call to call. */
   open: boolean;
@@ -157,11 +177,15 @@ interface FnDecl {
   insts: Map<string, Inst>;
 }
 interface Inst { decl: FnDecl; gens: Map<string, Ty>; self: Ty | null; params: Ty[]; ret: Ty; busy: boolean; done: boolean; label: string }
-interface Env { name: string; ty: Ty; /** false: certainly not a reference */ ref: boolean | null; up: Env | null }
+interface Env { name: string; /** the verifier's name: no two variables of a function share it */ id: string; ty: Ty; /** false: certainly not a reference */ ref: boolean | null; up: Env | null }
 interface Pending { run: (final: boolean) => boolean }
 /** One function body being checked. Closures inside it share it. */
-interface Body { pend: Pending[]; late: (() => void)[]; note: string; quiet: boolean; live: Inst[] }
-interface Cx { b: Body; gens: Map<string, Ty>; self: Ty | null; owner: string; ret: Ty; declared: boolean; rets: { at: any; ty: Ty; early?: boolean }[]; loops: { ty: Ty | null; broke: boolean; k: string }[]; contract: boolean }
+interface Body {
+  pend: Pending[]; late: (() => void)[]; note: string; quiet: boolean; live: Inst[];
+  /** The code that is being checked has left already: what comes next in it never runs. */
+  gone: boolean;
+}
+interface Cx { /** the module of the function */ ns: string; b: Body; gens: Map<string, Ty>; self: Ty | null; owner: string; ret: Ty; declared: boolean; rets: { at: any; ty: Ty; early?: boolean }[]; loops: { ty: Ty | null; broke: boolean; k: string }[]; contract: boolean; /** how many variables have this name so far */ names: Map<string, number> }
 
 const BUILTIN_VARIANTS: Record<string, string> = { Some: "Option", None: "Option", Ok: "Result", Err: "Result" };
 const KNOWN_TRAITS = new Set(["Clone", "Copy", "Debug", "Display", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default", "Send", "Sync", "Sized", "Fn", "FnMut", "FnOnce", "Iterator", "IntoIterator", "ToString", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "From", "Into", "Drop", "Error"]);
@@ -178,6 +202,8 @@ export class TypeEngine {
   aliases = new Map<string, Decl>();
   traits = new Map<string, Decl & { fns: Map<string, FnDecl>; supers: string[] }>();
   fns = new Map<string, FnDecl>();
+  /** Functions of modules by their bare name. */
+  private inModules = new Map<string, FnDecl[]>();
   methods = new Map<string, Map<string, FnDecl>>();
   impls = new Map<string, Set<string>>();
   consts = new Map<string, { node: any; ty: Ty | null }>();
@@ -192,6 +218,9 @@ export class TypeEngine {
   private localCalls = new Map<any, string>();
   /** Branches whose type was already compared with the expected one. */
   private joined = new Set<any>();
+  /** The first alternative of `A(x) | B(x)` while the others are checked: they name the same variables. */
+  private sameAs: Env | null = null;
+  private forms = new Map<any, { form: string; type: string }>();
   private all: FnDecl[] = [];
   private queue: Inst[] = [];
   private reported = new Set<string>();
@@ -406,7 +435,7 @@ export class TypeEngine {
     const flat: any[] = [];
     const walk = (list: any[], ns: string) => { for (const it of list ?? []) if (it.k === "mod") { if (it.inline) walk(it.inline, it.name); } else flat.push([it, it._ns ?? ns]); };
     walk(items, "");
-    for (const [it] of flat) {
+    for (const [it, ns] of flat) {
       const unique = (names: { name: string; sp?: any }[], what: string) => {
         const seen = new Set<string>();
         for (const x of names) { if (seen.has(x.name)) this.error(`${what} \`${x.name}\` is declared more than once in \`${it.name}\``, x.sp ?? it.sp, "duplicate-definition"); seen.add(x.name); }
@@ -422,7 +451,7 @@ export class TypeEngine {
         if (dup(this.traits, it, "trait")) continue;
         const fns = new Map<string, FnDecl>();
         this.traits.set(it.name, { node: it, generics: it.generics ?? [], fns, supers: (it.supers ?? []).map((s: any) => last(s.name ?? "")) });
-        for (const sub of it.items) if (sub.k === "fn") fns.set(sub.name, this.decl(sub, "", null, it.generics ?? [], it.name));
+        for (const sub of it.items) if (sub.k === "fn") fns.set(sub.name, this.decl(sub, "", null, it.generics ?? [], it.name, ns));
       }
     }
     if (!this.enums.has("Json") && !this.structs.has("Json")) {
@@ -435,21 +464,43 @@ export class TypeEngine {
     for (const [name, e] of this.enums) for (const v of e.variants.keys()) this.variantOwner.set(v, [...(this.variantOwner.get(v) ?? []), name]);
     for (const [it, ns] of flat) {
       if (it.k === "fn") {
-        const d = this.decl(it, "", null, [], null);
-        const key = ns ? `${ns}::${it.name}` : it.name;
-        if (dup(ns ? new Map([...this.fns].filter(([k]) => k === key).map(([, x]) => [it.name, x])) : this.fns, it, "function")) continue;
+        const d = this.decl(it, "", null, [], null, ns), key = ns ? `${ns}::${it.name}` : it.name;
+        if (this.fns.has(key)) { this.error(`function \`${key}\` is defined more than once`, it.sp, "duplicate-definition"); continue; }
         this.fns.set(key, d);
-        if (ns && !this.fns.has(it.name)) this.fns.set(it.name, d);
+        if (ns) this.inModules.set(it.name, [...(this.inModules.get(it.name) ?? []), d]);
         this.all.push(d);
       } else if (it.k === "const") { if (!dup(this.consts, it, "constant")) this.consts.set(it.name, { node: it, ty: null }); }
       else if (it.k === "trait") for (const sub of it.items) if (sub.k === "const") this.consts.set(`${it.name}::${sub.name}`, { node: sub, ty: null });
     }
-    for (const [it] of flat) if (it.k === "impl") this.collectImpl(it);
+    for (const [it, ns] of flat) if (it.k === "impl") this.collectImpl(it, ns);
+    this.oneMethodEach();
   }
-  private decl(node: any, owner: string, ownerTy: any, implGenerics: string[], trait: string | null): FnDecl {
-    return { node, owner, ownerTy, implGenerics, trait, open: false, insts: new Map() };
+  /** A type has one method for each name, also counting the ones that its traits give it. */
+  private oneMethodEach() {
+    for (const [type, traits] of this.impls) {
+      const own = this.methods.get(type), given = new Map<string, string>();
+      for (const t of new Set([...traits].flatMap((t) => [t, ...this.supers(t)]))) for (const [name, d] of this.traits.get(t)?.fns ?? []) {
+        const mine = own?.get(name), other = mine ? (mine.trait ? `trait \`${mine.trait}\`` : "its own `impl`") : given.has(name) ? `trait \`${given.get(name)}\`` : "";
+        if (mine ? mine.trait !== t : other) this.error(`\`${type}\` has a method \`${name}\` from ${other} and one from trait \`${t}\`: a type can have only one method of a name so far; rename one of them`, (mine ?? d).node.sp, "duplicate-definition");
+        else if (!mine && d.node.body) given.set(name, t);
+      }
+    }
   }
-  private collectImpl(it: any) {
+  private decl(node: any, owner: string, ownerTy: any, implGenerics: string[], trait: string | null, ns: string): FnDecl {
+    return { ns, node, owner, ownerTy, implGenerics, trait, open: false, insts: new Map() };
+  }
+  /**
+   * The function that a bare name means: one of the same module, one outside of modules, one that a `use` names.
+   * Last, when it is no built-in function, one that a single other module has.
+   */
+  private fnNamed(name: string, cx: Cx): FnDecl | undefined {
+    const near = (cx.ns ? this.fns.get(`${cx.ns}::${name}`) : undefined) ?? this.fns.get(name), others = this.inModules.get(name) ?? [];
+    if (near || !others.length) return near;
+    const uses = new Set((this.checker.program.imports ?? []).filter((u: any) => u.path.length > 1 && u.path[u.path.length - 1] === name).map((u: any) => u.path[u.path.length - 2]));
+    const meant = others.filter((d) => uses.has(d.ns));
+    return meant.length === 1 ? meant[0] : others.length === 1 && !FN_SIGS.has(name) ? others[0] : undefined;
+  }
+  private collectImpl(it: any, ns: string) {
     const ft = it.forType, base = this.headName(ft);
     if (!base) { this.type(ft, new Map((it.generics ?? []).map((g: string) => [g, ANY])), null, it.sp); return; }
     const generics = (it.generics?.length ? it.generics : (this.structs.get(base) ?? this.enums.get(base))?.generics ?? []) as string[];
@@ -463,7 +514,7 @@ export class TypeEngine {
     }
     for (const sub of it.items) {
       if (sub.k === "fn") {
-        const d = this.decl(sub, base, ft, generics, trait);
+        const d = this.decl(sub, base, ft, generics, trait, ns);
         if (table.has(sub.name)) { this.error(`method \`${sub.name}\` is defined more than once for \`${base}\``, sub.sp, "duplicate-definition"); continue; }
         table.set(sub.name, d);
         this.all.push(d);
@@ -493,6 +544,7 @@ export class TypeEngine {
     for (const [name, t] of this.traits) for (const d of t.fns.values()) { d.open = true; this.signatureTypes(d, new Map(t.generics.map((g) => [g, ANY])), con("dyn " + name)); }
     for (const d of this.all) if (d.trait) this.checkImplSig(d);
     for (const [name, c] of this.consts) this.constType(name, c);
+    this.constValues();
     for (const [name, d] of this.structs) this.checkGhosts(name, d);
     for (const d of this.all) if (!d.open) this.closed(d);
     this.drain();
@@ -509,8 +561,11 @@ export class TypeEngine {
       // Several functions, chosen by the value at run time: only a struct carries its name.
       const loose = [...c.heads].filter((h) => !this.structs.has(h) && !h.startsWith("dyn "));
       if (loose.length) this.error(`which \`${e.name}\` runs here depends on the type of the value (${[...c.heads].map((h) => `\`${h}\``).join(", ")}); choosing at run time works for structs only so far`, e.sp, "unsupported");
+      const d = [...c.fns][0];
+      if (e.k === "call") { Object.assign(e, { k: "method", obj: e.args[0], name: d.node.name, args: e.args.slice(1) }); delete e.f; } // `Trait::name(x)`
+      e._dyn = this.checker.sigFor(d.node, d.owner);
     }
-    for (const [e, name] of this.localCalls) if (this.fns.has(name) || FN_SIGS.has(name)) e.f = { k: "block", stmts: [], tail: e.f, sp: e.f.sp };
+    for (const [e, name] of this.localCalls) if (this.fns.has(name) || this.inModules.has(name) || FN_SIGS.has(name)) e.f = { k: "block", stmts: [], tail: e.f, sp: e.f.sp };
   }
   private drain() {
     for (let i; (i = this.queue.pop()); ) if (!i.done && !i.busy) this.body(i);
@@ -530,7 +585,7 @@ export class TypeEngine {
     if (!ghosts.length) return;
     const gens = new Map<string, Ty>(d.generics.map((g) => [g, ANY]));
     let env: Env | null = null;
-    for (const f of d.node.fields) if (f.ty) env = { name: f.name, ty: this.type(f.ty, gens, null, f.sp), ref: null, up: env };
+    for (const f of d.node.fields) if (f.ty) env = { name: f.name, id: f.name, ty: this.type(f.ty, gens, null, f.sp), ref: null, up: env };
     const cx = this.context(this.newBody(""), gens, con(name, d.generics.map(() => ANY)), name, UNIT, true);
     cx.contract = true;
     for (const g of ghosts) this.want(g.ghost, env, cx, BOOL, `ghost invariant \`${g.name}\``, "ghost-type");
@@ -547,6 +602,31 @@ export class TypeEngine {
       this.finish(cx.b);
     }
     return c.ty;
+  }
+
+  /** Every use of a constant stands for its value, so that has to be the same everywhere, and finite. */
+  private constValues() {
+    const seen = new Map<any, "busy" | "done">();
+    const visit = (c: any) => {
+      seen.set(c, "busy");
+      const walk = (e: any): void => {
+        if (!e || typeof e !== "object") return;
+        if (Array.isArray(e)) { for (const x of e) walk(x); return; }
+        if (e._const) {
+          if (seen.get(e._const) === "busy") this.error(`constant \`${c.name}\` is defined by itself`, e.sp, "const-expr");
+          else if (!seen.has(e._const)) visit(e._const);
+          return;
+        }
+        if (e.k === "closure") return;
+        const makes = e._variant || e._struct || (e.f?.k === "path" && !e.args.length && CONSTRUCTORS[e.f.parts.slice(-2).join("::")]);
+        const bad = (e.k === "call" && !makes) || e.k === "method" || e.k === "asyncblock" || e.k === "loop" || e.k === "while" || e.k === "for" || e.k === "assign" || e.k === "return" || e.k === "try" || e.k === "await" || (e.k === "macro" && e.name !== "vec");
+        if (bad) { this.error(`constant \`${c.name}\` has to be a fixed value, and this is computed while the program runs; write a function: \`fn ${c.name.toLowerCase()}() { .. }\``, e.sp, "const-expr"); return; }
+        for (const k in e) if (k !== "sp" && k.charCodeAt(0) !== 95) walk(e[k]);
+      };
+      walk(c.value);
+      seen.set(c, "done");
+    };
+    for (const c of this.consts.values()) if (!seen.has(c.node)) visit(c.node);
   }
 
   /** Do the types of this function depend on the call? */
@@ -593,9 +673,9 @@ export class TypeEngine {
     return this.unify(a, b);
   }
 
-  private newBody(note: string, quiet = false): Body { return { pend: [], late: [], note, quiet, live: [] }; }
+  private newBody(note: string, quiet = false): Body { return { pend: [], late: [], note, quiet, live: [], gone: false }; }
   private context(b: Body, gens: Map<string, Ty>, self: Ty | null, owner: string, ret: Ty, declared: boolean): Cx {
-    return { b, gens, self, owner, ret, declared, rets: [], loops: [], contract: false };
+    return { ns: "", b, gens, self, owner, ret, declared, rets: [], loops: [], contract: false, names: new Map([["result", 1]]) };
   }
 
   /** The one signature of a function whose types never depend on the call. */
@@ -632,20 +712,23 @@ export class TypeEngine {
     const b = shared ?? this.newBody(i.label);
     const inferred = !n.ret || this.hasHole(n.ret);
     const cx = this.context(b, i.gens, i.self, d.owner, i.ret, !inferred);
+    cx.ns = d.ns;
     let env: Env | null = null;
     const seen = new Set<string>();
     n.params.forEach((p: any, k: number) => {
       if (p.name !== "_" && seen.has(p.name)) this.error(`parameter \`${p.name}\` is declared more than once`, p.sp, "duplicate-definition");
       seen.add(p.name);
-      env = { name: p.name, ty: i.params[k], ref: p.selfKind ? null : !p.ty ? null : p.ty.k === "tref" || !ground(i.params[k]) || p.ty.k !== "tname" ? null : false, up: env };
+      cx.names.set(p.name, 1);
+      if (!p.ty && !p.selfKind) this.noteType(p, i.params[k], b);
+      env = { name: p.name, id: p.name, ty: i.params[k], ref: p.selfKind ? null : !p.ty ? null : p.ty.k === "tref" || !ground(i.params[k]) || p.ty.k !== "tname" ? null : false, up: env };
     });
-    this.contracts(n, env, cx, i.ret);
-    if (n.ret && !inferred) this.want(n.body, env, cx, i.ret, `\`${n.name}\` returns`, "return-type");
-    else {
-      const t = this.infer(n.body, env, cx, undefined);
-      const r = this.joinReturns(t, cx);
+    this.aside(cx, () => {
+      this.contracts(n, env, cx, i.ret);
+      if (n.ret && !inferred) { this.want(n.body, env, cx, i.ret, `\`${n.name}\` returns`, "return-type"); return; }
+      const r = this.joinReturns(this.infer(n.body, env, cx, undefined), cx);
       if (!this.unify(i.ret, r)) this.mismatch(n.body, i.ret, r, `\`${n.name}\` returns`, cx, "return-type");
-    }
+    });
+    if (!n.ret) this.noteType(n, i.ret, b);
     if (!shared || b.quiet) this.finish(b);
     i.busy = false;
     i.done = true;
@@ -655,7 +738,7 @@ export class TypeEngine {
     if (!c) return;
     const inner: Cx = { ...cx, contract: true, loops: [] };
     for (const e of c.requires ?? []) this.want(e, env, inner, BOOL, "a `requires` clause", "contract-type");
-    const post: Env = { name: "result", ty: ret, ref: null, up: env };
+    const post: Env = { name: "result", id: "result", ty: ret, ref: null, up: env };
     for (const e of c.ensures ?? []) this.want(e, post, inner, BOOL, "an `ensures` clause", "contract-type");
     if (c.invariant) this.want(c.invariant, env, inner, BOOL, "an `invariant` clause", "contract-type");
     if (c.decreases) this.class(c.decreases, env, inner, C.INT, "a `decreases` measure");
@@ -727,9 +810,18 @@ export class TypeEngine {
   infer(e: any, env: Env | null, cx: Cx, exp?: Ty): Ty {
     if (!e) return UNIT;
     const t = this.node(e, env, cx, exp);
+    if (isNever(t)) cx.b.gone = true;
     this.types.set(e, t);
     if (cx.b.pend.length) this.solve(cx.b);
     return t;
+  }
+  /** Check code that may be left out or that runs later: `gone` says if its end is never reached, what follows is reached anyway. */
+  private aside<T>(cx: Cx, check: () => T): { t: T; gone: boolean } {
+    const b = cx.b, was = b.gone;
+    b.gone = false;
+    const t = check(), gone = b.gone;
+    b.gone = was;
+    return { t, gone };
   }
 
   private node(e: any, env: Env | null, cx: Cx, exp?: Ty): Ty {
@@ -782,26 +874,33 @@ export class TypeEngine {
       }
       case "asyncblock": {
         const inner: Cx = { ...cx, ret: fresh(), declared: false, rets: [], loops: [] };
-        return con("Future", [this.joinReturns(this.block(e.body, env, inner, headArgs(exp, "Future")?.[0]), inner)]);
+        return con("Future", [this.joinReturns(this.aside(cx, () => this.block(e.body, env, inner, headArgs(exp, "Future")?.[0])).t, inner)]);
       }
       case "try": return this.tryExpr(e, env, cx);
       case "return": this.returns(e, env, cx); return NEVER;
       case "break": {
         const l = cx.loops[cx.loops.length - 1];
         if (l) l.broke = true;
+        this.insideLoop(e, cx);
         if (e.value) {
           const t = this.infer(e.value, env, cx, l?.ty ?? undefined);
           if (l?.k === "loop") l.ty = l.ty ? this.join(l.ty, t, e.value, cx, "this `break`") : t;
-          else if (l) this.error(`\`break\` with a value is only possible in \`loop\`, not in \`${l.k}\``, e.sp, "break-value", cx.b);
+          else if (l && l.k !== "condition") this.error(`\`break\` with a value is only possible in \`loop\`, not in \`${l.k}\``, e.sp, "break-value", cx.b);
         } else if (l?.k === "loop") l.ty = l.ty ? this.join(l.ty, UNIT, e, cx, "this `break`") : UNIT;
         return NEVER;
       }
-      case "continue": return NEVER;
+      case "continue": this.insideLoop(e, cx); return NEVER;
       case "let": this.statement(e, env, cx); return UNIT;
       default: return this.miss(e, cx);
     }
   }
 
+  /** `break` and `continue` belong to a loop of the same function or closure. */
+  private insideLoop(e: any, cx: Cx) {
+    const l = cx.loops[cx.loops.length - 1];
+    if (!l) this.error(`\`${e.k}\` outside of a loop`, e.sp, `${e.k}-outside`, cx.b);
+    else if (l.k === "condition") this.error(`\`${e.k}\` in the condition of a \`while\` loop: use \`loop { .. }\` and put the condition in the body`, e.sp, `${e.k}-outside`, cx.b);
+  }
   private literal(e: any, cx: Cx, exp?: Ty): Ty {
     switch (e.litKind) {
       case "int": {
@@ -828,15 +927,51 @@ export class TypeEngine {
     for (let x = env; x; x = x.up) if (x.name === name) return x;
     return null;
   }
+  /*
+   * What a name means is decided here once. The backends read it off the node:
+   *   _vn       the variable (see `declare`)      _const    declaration of a constant
+   *   _variant  name of an enum variant           _enum     name of its enum
+   *   _struct   name of a struct                  _fields   all fields of a literal, as declared
+   *   _fn       declaration of the function used as a value
+   *   _to _from the type that a cast converts to and how (`castForm`)
+   *   _not      what `!` and `~` do (`notForm`)
+   *   _vt       on the pattern or parameter that makes a variable: its type, if it is the same in every use of the function;
+   *             on a function: the type it returns
+   */
+  /** A new variable. `at` (a pattern or parameter) and every use of it carry the same `_vn`. */
+  private declare(at: any, name: string, ty: Ty, ref: boolean | null, up: Env | null, cx: Cx): Env {
+    const k = cx.names.get(name) ?? 0, id = (this.sameAs && this.lookup(this.sameAs, name)?.id) ?? (k ? `${name}'${k}` : name);
+    if (!this.sameAs) cx.names.set(name, k + 1);
+    at._vn = id;
+    this.noteType(at, ty, cx.b);
+    return { name, id, ty, ref, up };
+  }
+  /** Once everything about this body is known, `_vt` of `at` says the type of the variable it makes. */
+  private noteType(at: any, ty: Ty, b: Body) {
+    b.late.push(() => {
+      const t = complete(ty) ? show(ty) : "unknown";
+      at._vt = at._vt === undefined || at._vt === t ? t : "unknown";
+    });
+  }
+  /**
+   * The code for `e` is made once, also when its function is used with several types: they have to need the same code.
+   * `form` says which code `type` needs; `join` finds the code that serves two of them.
+   */
+  private sameCode(e: any, what: string, form: string, type: string, cx: Cx, join: (a: string, b: string) => string | null = () => null): string {
+    const old = this.forms.get(e), both = !old || old.form === form ? form : join(old.form, form);
+    if (both === null) this.error(`${what} works on \`${old!.type}\` in one use of this function and on \`${type}\` in another, which is not supported yet; write a function for each type`, e.sp, "unsupported", cx.b);
+    this.forms.set(e, { form: both ?? form, type });
+    return both ?? form;
+  }
   private name(e: any, env: Env | null, cx: Cx, exp?: Ty): Ty {
     const v = this.lookup(env, e.name);
-    if (v) return v.ty;
+    if (v) { e._vn = v.id; return v.ty; }
     const c = this.consts.get(e.name);
-    if (c) return this.constType(e.name, c);
+    if (c) { e._const = c.node; return this.constType(e.name, c); }
     if (BUILTIN_VARIANTS[e.name] || this.variantOwner.has(e.name)) return this.variantValue(e, e.name, null, cx, exp);
     const s = this.structs.get(e.name);
     if (s) return this.structValue(e, e.name, s, cx);
-    const f = this.fns.get(e.name);
+    const f = this.fnNamed(e.name, cx);
     if (f) return this.fnValue(f, e, cx, exp);
     if (FN_SIGS.has(e.name)) { this.error(`\`${e.name}\` is a built-in function and cannot be used as a value; write a closure: \`|x| ${e.name}(x)\``, e.sp, "builtin-value", cx.b); return ANY; }
     if (e.name === "self") this.error("`self` is only available in methods with a `self` parameter", e.sp, "unknown-name", cx.b);
@@ -853,6 +988,7 @@ export class TypeEngine {
   private variantValue(e: any, name: string, owner: string | null, cx: Cx, exp?: Ty): Ty {
     const v = this.variantInst(name, owner, e, cx, exp);
     if (!v) return ANY;
+    e._variant = name; e._enum = v.owner;
     if (v.structFields) { this.error(`variant \`${name}\` has named fields: write \`${v.owner}::${name} { ${v.structFields.map((f) => f.name + ": ..").join(", ")} }\``, e.sp, "arity", cx.b); return v.ty; }
     if (v.fields.length) { this.error(`variant \`${name}\` holds ${plural(v.fields.length, "value")}: write \`${name}(${v.fields.map(() => "..").join(", ")})\``, e.sp, "arity", cx.b); return v.ty; }
     return v.ty;
@@ -887,14 +1023,15 @@ export class TypeEngine {
   }
   private structValue(e: any, name: string, d: Decl, cx: Cx): Ty {
     const t = con(name, d.generics.map(() => fresh()));
+    e._struct = name;
     if (d.node.tupleFields) this.error(`struct \`${name}\` holds ${plural(d.node.tupleFields.length, "value")}: write \`${name}(${d.node.tupleFields.map(() => "..").join(", ")})\``, e.sp, "arity", cx.b);
     else if (d.node.fields?.length) this.error(`\`${name}\` is a struct: write \`${name} { ${d.node.fields.filter((f: any) => !f.ghost).map((f: any) => f.name + ": ..").join(", ")} }\``, e.sp, "missing-field", cx.b);
     return t;
   }
   private path(e: any, cx: Cx, exp?: Ty): Ty {
     const parts: string[] = e.parts, name = parts[parts.length - 1], owner = this.ownerName(parts[parts.length - 2], cx);
-    const c = this.consts.get(`${owner}::${name}`) ?? (this.isModule(owner) ? this.consts.get(name) : undefined);
-    if (c) return this.constType(`${owner}::${name}`, c);
+    const key = this.consts.has(`${owner}::${name}`) ? `${owner}::${name}` : this.isModule(owner) ? name : "", c = this.consts.get(key);
+    if (c) { e._const = c.node; return this.constType(key, c); }
     if (this.enums.get(owner)?.variants.has(name) || owner === "Option" || owner === "Result") return this.variantValue(e, name, owner, cx, exp);
     const m = this.methods.get(owner)?.get(name);
     if (m) return this.fnValue(m, e, cx, exp);
@@ -931,7 +1068,9 @@ export class TypeEngine {
       if (this.notRef(e.expr, env, t)) this.error(`type \`${show(t)}\` cannot be dereferenced: remove the \`*\``, e.sp, "deref", cx.b);
       return t;
     }
+    const bits = () => cx.b.late.push(() => { const p = settled(t); if (p && (isInt(p.n) || p.n === "bool")) e._not = this.sameCode(e, `\`${e.op}\``, notForm(p.n), p.n, cx); });
     if (e.op === "!") {
+      bits();
       this.later(cx, (final) => {
         const p = prune(t);
         if (p.v && !p.lit) { if (!final) return false; this.unify(p, BOOL); return true; }
@@ -940,6 +1079,7 @@ export class TypeEngine {
       });
       return t;
     }
+    if (e.op === "~") bits();
     if (!this.need(t, e.op === "~" ? C.INT : C.NUM)) this.error(`cannot apply \`${e.op}\` to \`${show(t)}\``, e.sp, "operand-type", cx.b);
     return t;
   }
@@ -954,7 +1094,17 @@ export class TypeEngine {
     const t = this.infer(e.expr, env, cx), to = prune(this.type(e.ty, cx.gens, cx.self, e.sp));
     this.later(cx, (final) => {
       const p = settled(t);
-      if (!p) { if (!final) return false; this.unify(t, to); return true; }
+      if (!p && !final) return false;
+      if (!to.v) {
+        // a value that is an integer in one use and a float in another becomes a float the same way
+        const number = (a: string, b: string) => (/^(same int|int same)$/.test(`${a} ${b}`) ? "int" : /^(same other|other same)$/.test(`${a} ${b}`) ? "other" : null);
+        const [target, form] = this.sameCode(e, "this cast", `${to.n} ${castForm(p?.n ?? to.n, to.n)}`, `${p ? show(p) : to.n} as ${to.n}`, cx, (a, b) => {
+          const [x, f] = a.split(" "), [y, g] = b.split(" "), both = x === y ? number(f, g) : null;
+          return both && `${x} ${both}`;
+        }).split(" ");
+        e._to = target; e._from = form;
+      }
+      if (!p) { this.unify(t, to); return true; }
       if (to.v || to.n === "?" || p.n === "?" || p.n === "!" || p.n === to.n) return true;
       const ok = isInt(to.n) ? isNum(p.n) || p.n === "bool" || p.n === "char"
         : isFloat(to.n) ? isNum(p.n)
@@ -991,10 +1141,8 @@ export class TypeEngine {
   private arith(op: string, a0: Ty, b0: Ty, e: any, cx: Cx, l = e.l, r = e.r): Ty | null {
     const a = prune(a0), b = prune(b0);
     if (!this.known(a) || !this.known(b)) return null;
-    if ((!a.v && (a.n === "?" || a.n === "!")) || (!b.v && (b.n === "?" || b.n === "!"))) {
-      const o = !a.v && (a.n === "?" || a.n === "!") ? b : a;
-      return !o.v && (o.n === "?" || o.n === "!") ? ANY : this.numeric(o) ? ANY : o;
-    }
+    if (isNever(a) || isNever(b)) return NEVER;
+    for (const [x, o] of [[a, b], [b, a]]) if (!x.v && x.n === "?") return this.numeric(o) ? ANY : o;
     const isF = (t: Ty) => !t.v && isFloat(t.n);
     const bits = op === "&" || op === "|" || op === "^" || op === "<<" || op === ">>";
     if (this.numeric(a) && this.numeric(b)) {
@@ -1017,7 +1165,7 @@ export class TypeEngine {
     const op: string = e.op;
     if (op === "&&" || op === "||") {
       for (const [x, side] of [[e.l, "left"], [e.r, "right"]] as const) {
-        const t = this.infer(x, env, cx);
+        const t = side === "left" ? this.infer(x, env, cx) : this.aside(cx, () => this.infer(x, env, cx)).t;
         if (!this.unify(t, BOOL)) this.error(`expected bool for \`${op}\` operands, found ${show(t)} on the ${side}`, x.sp ?? e.sp, "operand-type", cx.b);
       }
       return BOOL;
@@ -1048,6 +1196,7 @@ export class TypeEngine {
   private compare(op: string, a: Ty, b: Ty, e: any, cx: Cx, what = "compare") {
     this.later(cx, (final) => {
       const x = prune(a), y = prune(b);
+      if ([x, y].some((t) => !t.v && (t.n === "!" || t.n === "?"))) return true; // one side leaves or is an error already
       if (!final && !(this.known(x) && this.known(y))) {
         // Two sides of one structure can be matched at once; a bare variable waits, since it may be a float.
         return false;
@@ -1061,7 +1210,7 @@ export class TypeEngine {
         return true;
       }
       this.why = "";
-      const scalar = both || x.v || y.v || ["str", "char", "?", "!"].includes(x.n);
+      const scalar = both || x.v || y.v || x.n === "str" || x.n === "char";
       if (op !== "==" && op !== "!=" && !scalar) this.error(`cannot apply \`${op}\` to \`${show(x)}\`: it works on numbers, \`str\` and \`char\``, e.sp, "operand-type", cx.b);
       else if (!this.need(x, op === "==" || op === "!=" ? C.EQ : C.ORD)) this.error(`cannot apply \`${op}\` to \`${show(x)}\`: ${this.why}`, e.sp, "operand-type", cx.b);
       this.why = "";
@@ -1089,7 +1238,10 @@ export class TypeEngine {
 
   private field(e: any, obj: Ty, cx: Cx): Ty {
     const name: string = e.name;
-    if (cx.contract && (name === "old" || name === "new" || name === "now")) return obj;
+    if (cx.contract && (name === "old" || name === "new" || name === "now")) {
+      const t = prune(obj), own = !t.v && this.structs.get(t.n)?.node.fields?.some((f: any) => f.name === name);
+      if (!own) { e._whole = true; return obj; }
+    }
     const out = fresh();
     const now = settled(obj);
     if (now) return this.fieldOf(now, name, e, cx);
@@ -1104,7 +1256,7 @@ export class TypeEngine {
     return out;
   }
   private fieldOf(t: TCon, name: string, e: any, cx: Cx): Ty {
-    if (t.n === "?" || t.n === "!") return ANY;
+    if (t.n === "?" || t.n === "!") return t;
     const bad = (msg: string) => { this.error(msg, e.sp, "unknown-field", cx.b); return ANY; };
     if (t.n === "(") return /^\d+$/.test(name) && t.a[+name] ? t.a[+name] : bad(`no field \`${name}\` on type \`${show(t)}\``);
     const d = this.structs.get(t.n);
@@ -1138,7 +1290,7 @@ export class TypeEngine {
     return out;
   }
   private indexOf(t: TCon, idx: Ty, e: any, cx: Cx): Ty {
-    if (t.n === "?" || t.n === "!") return ANY;
+    if (t.n === "?" || t.n === "!") return t;
     this.why = "";
     if (t.n === "Map") { if (!this.fits(idx, t.a[0])) this.mismatch(e.idx, t.a[0], idx, "this key", cx); return t.a[1]; }
     const i = prune(idx);
@@ -1169,8 +1321,8 @@ export class TypeEngine {
   /** The common type of two values that end up in the same place. */
   private join(a0: Ty, b0: Ty, at: any, cx: Cx, what: string, code = "type-mismatch"): Ty {
     const a = prune(a0), b = prune(b0);
-    if (!a.v && a.n === "!") return b;
-    if (!b.v && b.n === "!") return a;
+    if (isNever(a)) return b;
+    if (isNever(b)) return a;
     if (this.numeric(a) && this.numeric(b)) {
       if (!a.v && isFloat(a.n)) return a;
       if (!b.v && isFloat(b.n)) return b;
@@ -1188,15 +1340,18 @@ export class TypeEngine {
       const v = this.variantInst(name, owner, e, cx, exp);
       if (!v) { for (const f of e.fields) this.infer(f.value, env, cx); return ANY; }
       if (!v.structFields) this.error(`variant \`${owner}::${name}\` has no named fields`, e.sp, "unknown-field", cx.b);
+      e._variant = name; e._enum = owner;
       ty = v.ty; label = `${owner}::${name}`; fields = new Map((v.structFields ?? []).map((f) => [f.name, f.ty]));
     } else {
       const sname = name === "Self" ? this.ownerName("Self", cx) : this.aliases.has(name) ? this.ownerName(name, cx) : name;
       const d = this.structs.get(sname);
       if (!d) { this.error(`unknown struct \`${name}\`${this.near(name, this.structs.keys())}`, e.sp, "unknown-struct", cx.b); for (const f of e.fields) this.infer(f.value, env, cx); return ANY; }
       const h = headArgs(exp, sname), args = d.generics.map((_, i) => h?.[i] ?? fresh()), gens = new Map(d.generics.map((g, i) => [g, args[i]]));
+      e._struct = sname;
       ty = con(sname, args); label = sname;
       fields = new Map(d.node.tupleFields ? d.node.tupleFields.map((t: any, i: number) => [String(i), this.type(t, gens, ty, d.node.sp)]) : (d.node.fields ?? []).filter((f: any) => !f.ghost).map((f: any) => [f.name, this.type(f.ty, gens, ty, f.sp)]));
     }
+    e._fields = [...fields.keys()];
     const seen = new Set<string>();
     for (const f of e.fields) {
       const want = fields.get(f.name);
@@ -1212,38 +1367,39 @@ export class TypeEngine {
 
   // ------------------------------------------------------------ control flow
 
+  /** The type of the last expression; without one `()`, or `!` if the end is never reached. */
   private block(e: any, env: Env | null, cx: Cx, exp?: Ty, discard = false): Ty {
-    let dead = false;
-    for (const st of e.stmts) {
-      const r = this.statement(st, env, cx);
-      env = r.env;
-      dead ||= r.dead;
-      if (cx.b.pend.length) this.solve(cx.b);
-    }
-    if (!e.tail) return dead ? NEVER : UNIT;
-    if (e.tail.k === "let") { this.statement(e.tail, env, cx); return UNIT; }
-    if (discard) { const t = prune(this.discard(e.tail, env, cx)); return dead || (!t.v && t.n === "!") ? NEVER : UNIT; }
-    const t = this.infer(e.tail, env, cx, exp);
-    if (this.joined.delete(e.tail)) this.joined.add(e);
-    return dead ? NEVER : t;
+    let value: Ty | null = null;
+    const { gone } = this.aside(cx, () => {
+      for (const st of e.stmts) {
+        env = this.statement(st, env, cx);
+        if (cx.b.pend.length) this.solve(cx.b);
+      }
+      if (!e.tail) return;
+      if (e.tail.k === "let") this.statement(e.tail, env, cx);
+      else if (discard) this.discard(e.tail, env, cx);
+      else {
+        value = this.infer(e.tail, env, cx, exp);
+        if (this.joined.delete(e.tail)) this.joined.add(e);
+      }
+    });
+    cx.b.gone ||= gone;
+    return value ?? (gone ? NEVER : UNIT);
   }
-  private statement(st: any, env: Env | null, cx: Cx): { env: Env | null; dead: boolean } {
+  private statement(st: any, env: Env | null, cx: Cx): Env | null {
     if (st.k === "let") {
       const annot = st.ty ? this.type(st.ty, cx.gens, cx.self, st.sp) : null;
       let t: Ty;
       if (!st.init) { this.error("this `let` has no value: write `let name = value;`", st.sp, "uninitialised", cx.b); t = annot ?? fresh(); }
       else t = annot ? this.want(st.init, env, cx, annot, "this binding") : this.infer(st.init, env, cx);
-      const p = prune(t), dead = !p.v && p.n === "!";
-      if (dead) t = annot ?? ANY;
       const ref = st.ty ? (st.ty.k === "tref" ? true : null) : isRefExpr(st.init);
       const before = this.errors, next = this.pattern(st.pat, t, env, cx, new Set(), st.pat.k === "pname" || st.pat.k === "pname_or_variant" ? ref : null);
-      if (st.els) { const r = prune(this.block(st.els, env, cx)); if (r.v || r.n !== "!") this.error("the `else` block of `let ... else` must leave the function or loop", st.els.sp ?? st.sp, "let-else", cx.b); }
+      if (st.els) { if (!isNever(this.aside(cx, () => this.block(st.els, env, cx)).t)) this.error("the `else` block of `let ... else` must leave the function or loop", st.els.sp ?? st.sp, "let-else", cx.b); }
       else if (this.errors === before) this.covers(st.pat, t, st.sp, cx, ": use `match` or `if let`");
-      return { env: next, dead };
+      return next;
     }
-    const t = st.k === "exprstmt" ? this.discard(st.expr, env, cx) : this.infer(st, env, cx);
-    const p = prune(t);
-    return { env, dead: !p.v && p.n === "!" };
+    if (st.k === "exprstmt") this.discard(st.expr, env, cx); else this.infer(st, env, cx);
+    return env;
   }
   /** A pattern without another arm has to match every value. */
   private covers(p: any, t: Ty, sp: any, cx: Cx, hint: string) {
@@ -1275,31 +1431,36 @@ export class TypeEngine {
       const t = this.infer(e.cond, env, cx);
       inner = this.pattern(e.pat, t, env, cx, new Set(), null);
     } else this.condition(e.cond, env, cx, "the `if` condition");
-    if (discard) {
-      const a = prune(this.block(e.then, inner, cx, undefined, true)), b = e.els ? prune(this.discard(e.els, env, cx)) : UNIT;
-      return !a.v && a.n === "!" && !b.v && b.n === "!" ? NEVER : UNIT;
-    }
+    if (discard) return this.unread([[e.then, inner], ...(e.els ? [[e.els, env] as [any, Env | null]] : [])], cx, !!e.els);
     if (!e.els) {
-      const t = this.block(e.then, inner, cx), p = prune(t);
+      const { t } = this.aside(cx, () => this.block(e.then, inner, cx));
       this.why = "";
-      if (!(!p.v && p.n === "!") && !this.unify(t, UNIT)) this.error(`this \`if\` gives \`${show(t)}\` but has no \`else\`: without one there is no value when the condition is false`, e.sp, "if-without-else", cx.b);
+      if (!isNever(t) && !this.unify(t, UNIT)) this.error(`this \`if\` gives \`${show(t)}\` but has no \`else\`: without one there is no value when the condition is false`, e.sp, "if-without-else", cx.b);
       return UNIT;
     }
     return this.branches([[e.then, inner], [e.els, env]], e, cx, exp, "this branch");
   }
+  /** Branches whose values nobody reads. `all`: one of them runs. */
+  private unread(list: [any, Env | null][], cx: Cx, all: boolean): Ty {
+    let gone = all;
+    for (const [body, env] of list) gone = this.aside(cx, () => this.discard(body, env, cx)).gone && gone;
+    cx.b.gone ||= gone;
+    return gone ? NEVER : UNIT;
+  }
   /** Branches of one `if` or `match`: each fits the expected type, or all agree. */
   private branches(list: [any, Env | null][], e: any, cx: Cx, exp: Ty | undefined, what: string): Ty {
     const x = exp && prune(exp), fixed = x && !x.v && x.n !== "?" ? x : undefined;
-    let out: Ty = NEVER;
+    let out: Ty = NEVER, all = list.length > 0;
     for (const [body, env] of list) {
-      const t = this.infer(body, env, cx, fixed);
+      const { t, gone } = this.aside(cx, () => this.infer(body, env, cx, fixed));
+      all &&= gone;
       if (fixed) {
         this.why = "";
         if (!this.joined.delete(body) && !this.fits(t, fixed)) this.mismatch(body, fixed, t, what, cx, "branch-type");
-        const p = prune(t);
-        if (p.v || p.n !== "!") out = fixed;
+        if (!isNever(t)) out = fixed;
       } else out = this.join(out, t, body, cx, what, "branch-type");
     }
+    cx.b.gone ||= all;
     if (fixed) this.joined.add(e);
     return out;
   }
@@ -1313,29 +1474,29 @@ export class TypeEngine {
       let first: Set<string> | null = null, firstEnv: Env | null = null;
       for (const pat of arm.pats) {
         const names = new Set<string>();
+        this.sameAs = firstEnv;
         const next = this.pattern(pat, scrut, env, cx, names, null);
+        this.sameAs = null;
         if (!first) { first = names; firstEnv = next; inner = next; continue; }
         const same = names.size === first.size && [...names].every((n) => first!.has(n));
         if (!same) this.error("every alternative of `|` must bind the same names", pat.sp, "pattern-type", cx.b);
         else for (const n of names) if (!this.unify(this.lookup(next, n)!.ty, this.lookup(firstEnv, n)!.ty)) this.error(`\`${n}\` has a different type in this alternative`, pat.sp, "pattern-type", cx.b);
       }
       if (this.errors > before) sound = false;
-      if (arm.guard) this.condition(arm.guard, inner, cx, "a match guard");
+      if (arm.guard) this.aside(cx, () => this.condition(arm.guard, inner, cx, "a match guard"));
       list.push([arm.body, inner]);
     }
     if (sound && (!cx.b.quiet || ground(scrut))) cx.b.late.push(() => checkMatch(this, e, scrut, (msg, sp, code) => this.error(msg, sp, code, cx.b), (msg, sp, code) => this.warn(msg, sp, code)));
-    if (discard) {
-      let never = list.length > 0;
-      for (const [body, inner] of list) { const t = prune(this.discard(body, inner, cx)); if (t.v || t.n !== "!") never = false; }
-      return never ? NEVER : UNIT;
-    }
+    if (discard) return this.unread(list, cx, list.length > 0);
     return this.branches(list, e, cx, exp, "this arm");
   }
   private loop(e: any, env: Env | null, cx: Cx): Ty {
     let inner = env;
     if (e.k === "while") {
+      cx.loops.push({ ty: null, broke: false, k: "condition" });
       if (e.pat) inner = this.pattern(e.pat, this.infer(e.cond, env, cx), env, cx, new Set(), null);
       else this.condition(e.cond, env, cx, "the loop condition");
+      cx.loops.pop();
     }
     if (e.k === "for") {
       const it = this.infer(e.iter, env, cx), elem = this.iterates(it, e.iter, cx), before = this.errors;
@@ -1346,7 +1507,7 @@ export class TypeEngine {
     if (e.decreases) this.class(e.decreases, inner, { ...cx, contract: true }, C.INT, "a `decreases` measure");
     const l = { ty: null as Ty | null, broke: false, k: e.k };
     cx.loops.push(l);
-    this.block(e.body, inner, cx, undefined, true);
+    this.aside(cx, () => this.block(e.body, inner, cx, undefined, true));
     cx.loops.pop();
     if (e.k !== "loop") return UNIT;
     return l.broke ? l.ty ?? UNIT : NEVER;
@@ -1357,7 +1518,7 @@ export class TypeEngine {
       const t = settled(it);
       if (!t) { if (!final) return false; this.miss(e, cx); this.unify(out, ANY); return true; }
       const n = t.n;
-      const el: Ty | null = n === "Vec" || n === "Range" || n === "HashSet" ? t.a[0] : n === "str" ? CHAR : n === "Map" ? con("(", [t.a[0], t.a[1]]) : n === "?" || n === "!" ? ANY : null;
+      const el: Ty | null = n === "Vec" || n === "Range" || n === "HashSet" ? t.a[0] : n === "str" ? CHAR : n === "Map" ? con("(", [t.a[0], t.a[1]]) : n === "?" || n === "!" ? t : null;
       this.why = "";
       if (!el) this.error(`cannot loop over \`${show(t)}\`${isInt(n) ? "; use a range: `0..n`" : n === "Option" ? "; use `if x.is_some()` or `match`" : n === "Json" ? "; take the `Vec` out with `match` first: `Json::Arr(items) => ..`" : ""}`, e.sp, "not-iterable", cx.b);
       if (!this.unify(out, el ?? ANY)) this.mismatch(e, out, el!, "the loop variable", cx);
@@ -1379,7 +1540,7 @@ export class TypeEngine {
       if (!r.early) { t = this.join(t, r.ty, r.at, cx, "this `return`"); continue; }
       const p = prune(t);
       this.why = "";
-      if (!p.v && p.n === "!") t = r.ty;
+      if (isNever(p)) t = r.ty;
       else if (!this.unify(p, r.ty)) this.error(`\`?\` returns \`${show(r.ty)}\` early, but this function ${show(p) === "()" ? `ends without a value: end it with \`${show(r.ty).startsWith("Option") ? "Some(..)" : "Ok(..)"}\` or handle the failure with \`match\`` : `gives \`${show(p)}\``}`, r.at.sp, "try-type", cx.b);
     }
     return t;
@@ -1409,7 +1570,7 @@ export class TypeEngine {
       if (name === "_") return env;
       if (names.has(name)) this.error(`\`${name}\` is bound more than once in this pattern`, p.sp, "duplicate-definition", cx.b);
       names.add(name);
-      return { name, ty, ref, up: env };
+      return this.declare(p, name, ty, ref, env, cx);
     };
     const bad = (msg: string, code = "pattern-type") => this.error(msg, p.sp, code, cx.b);
     const against = (ty: Ty, what: string) => { this.why = ""; if (!this.unify(t0, ty)) bad(`this pattern matches \`${what}\`, but the value is \`${show(t0)}\``); };
@@ -1434,7 +1595,7 @@ export class TypeEngine {
       case "ptuple": {
         const t = prune(t0);
         if (!t.v && t.n === "(" && t.a.length !== p.elems.length) { bad(`this pattern has ${plural(p.elems.length, "element")}, the tuple ${t.a.length}`); return this.wildcard(p.elems, env, cx, names); }
-        const parts = !t.v && t.n === "(" ? t.a : p.elems.map(() => fresh());
+        const parts = !t.v && t.n === "(" ? t.a : p.elems.map(() => isNever(t) ? NEVER : fresh());
         if (t.v || t.n !== "(") against(p.elems.length ? con("(", parts) : UNIT, "a tuple");
         p.elems.forEach((x: any, i: number) => { env = this.pattern(x, parts[i], env, cx, names, null); });
         return env;
@@ -1443,7 +1604,7 @@ export class TypeEngine {
         const name: string = p.name, h = prune(t0);
         const isVariant = /^[A-Z]/.test(name) && (BUILTIN_VARIANTS[name] || this.variantOwner.has(name));
         if (!isVariant) {
-          if (/^[A-Z]/.test(name) && this.structs.has(name) && !this.structs.get(name)!.node.fields?.length && !this.structs.get(name)!.node.tupleFields) { against(con(name), name); return env; }
+          if (/^[A-Z]/.test(name) && this.structs.has(name) && !this.structs.get(name)!.node.fields?.length && !this.structs.get(name)!.node.tupleFields) { p._struct = name; against(con(name), name); return env; }
           if (/^[A-Z]/.test(name) && this.consts.has(name)) { bad(`\`${name}\` is a constant; in a pattern this name would match everything. Compare it in a guard: \`x if x == ${name}\``, "constant-pattern"); return env; }
           if (/^[A-Z]/.test(name) && !h.v && this.enums.has(h.n)) { bad(`no variant \`${name}\` on type \`${h.n}\`${this.near(name, this.enums.get(h.n)!.variants.keys())}`, "unknown-variant"); return env; }
           return put(name, t0);
@@ -1455,6 +1616,7 @@ export class TypeEngine {
         const sname = name === "Self" ? this.ownerName(name, cx) : name, s = !owner ? this.structs.get(sname) : null;
         if (s?.node.tupleFields) {
           const args = s.generics.map(() => fresh()), ty = con(sname, args), gens = new Map(s.generics.map((g, i) => [g, args[i]]));
+          p._struct = sname;
           against(ty, sname);
           const fs = s.node.tupleFields.map((t: any) => this.type(t, gens, ty, p.sp));
           if (fs.length !== p.args.length) { bad(`\`${sname}\` holds ${plural(fs.length, "value")}, this pattern has ${p.args.length}`, "arity"); return this.wildcard(p.args, env, cx, names); }
@@ -1469,6 +1631,7 @@ export class TypeEngine {
         if (owner && this.enums.has(owner)) {
           const v = this.variantInst(name, owner, p, cx, t0);
           if (!v) return this.wildcard(p.fields.map((f: any) => f.pat), env, cx, names);
+          p._variant = name; p._enum = owner;
           against(v.ty, show(v.ty));
           if (!v.structFields) { bad(`variant \`${owner}::${name}\` has no named fields`, "unknown-field"); return this.wildcard(p.fields.map((f: any) => f.pat), env, cx, names); }
           fields = v.structFields; label = `${owner}::${name}`;
@@ -1476,6 +1639,7 @@ export class TypeEngine {
           const sname = name === "Self" ? this.ownerName(name, cx) : name, d = this.structs.get(sname);
           if (!d) { bad(`unknown struct \`${name}\`${this.near(name, this.structs.keys())}`, "unknown-struct"); return this.wildcard(p.fields.map((f: any) => f.pat), env, cx, names); }
           const args = d.generics.map(() => fresh()), ty = con(sname, args), gens = new Map(d.generics.map((g, i) => [g, args[i]]));
+          p._struct = sname;
           against(ty, sname);
           fields = d.node.tupleFields ? d.node.tupleFields.map((t: any, i: number) => ({ name: String(i), ty: this.type(t, gens, ty, p.sp) })) : (d.node.fields ?? []).filter((f: any) => !f.ghost).map((f: any) => ({ name: f.name, ty: this.type(f.ty, gens, ty, f.sp) }));
         }
@@ -1520,6 +1684,7 @@ export class TypeEngine {
     this.why = "";
     if (!this.unify(t0, v.ty)) { this.error(`this pattern matches \`${v.owner}::${name}\`, but the value is \`${show(t0)}\``, p.sp, "pattern-type", cx.b); return this.wildcard(args, env, cx, names); }
     this.variants.add(p);
+    p._variant = name; p._enum = v.owner;
     if (v.structFields) { this.error(`variant \`${name}\` has named fields: write \`${v.owner}::${name} { ${v.structFields.map((f) => f.name).join(", ")} }\``, p.sp, "arity", cx.b); return this.wildcard(args, env, cx, names); }
     if (v.fields.length !== args.length) { this.error(`variant \`${name}\` holds ${plural(v.fields.length, "value")}, this pattern has ${args.length}`, p.sp, "arity", cx.b); return this.wildcard(args, env, cx, names); }
     args.forEach((x: any, i: number) => { env = this.pattern(x, v.fields[i], env, cx, names, null); });
@@ -1538,16 +1703,13 @@ export class TypeEngine {
       return t;
     });
     let inner = env;
-    e.params.forEach((p: any, i: number) => { if (p.name !== "_") inner = { name: p.name, ty: params[i], ref: null, up: inner }; });
+    e.params.forEach((p: any, i: number) => { if (p.name !== "_") inner = this.declare(p, p.name, params[i], null, inner, cx); });
     const want = hint ? prune(hint[params.length]) : null;
     const unit = !!want && !want.v && want.n === "(" && !want.a.length;
     const sub: Cx = { ...cx, ret: fresh(), declared: false, rets: [], loops: [] };
-    let t: Ty;
-    if (unit) { t = this.discard(e.body, inner, sub); if (!prune(t).v && (prune(t) as TCon).n !== "!") t = UNIT; }
-    else {
-      t = this.infer(e.body, inner, sub, want && !want.v ? want : undefined);
-      this.joined.delete(e.body);
-    }
+    let t = this.aside(cx, () => unit ? this.discard(e.body, inner, sub) : this.infer(e.body, inner, sub, want && !want.v ? want : undefined)).t;
+    if (!unit) this.joined.delete(e.body);
+    else if (!prune(t).v && !isNever(t)) t = UNIT;
     // `?` inside may add an early return once its operand is known
     t = this.joinReturns(t, sub);
     sub.declared = true;
@@ -1581,16 +1743,17 @@ export class TypeEngine {
     const f = e.f;
     if (f.k === "name") {
       const v = this.lookup(env, f.name);
-      if (v) { this.localCalls.set(e, f.name); return this.callValue(e, v.ty, env, cx, f.name); }
+      if (v) { f._vn = v.id; this.localCalls.set(e, f.name); return this.callValue(e, v.ty, env, cx, f.name); }
       if (BUILTIN_VARIANTS[f.name]) return this.construct(e, f.name, null, env, cx, exp);
-      const d = this.fns.get(f.name);
+      const d = this.fnNamed(f.name, cx);
       if (d) return this.callFn(d, e, null, e.args, env, cx, f.name);
       const s = this.structs.get(f.name === "Self" ? this.ownerName("Self", cx) : f.name);
       if (s) return this.tupleStruct(e, s, env, cx, exp);
       if (this.variantOwner.has(f.name) && /^[A-Z]/.test(f.name)) return this.construct(e, f.name, null, env, cx, exp);
       const b = this.builtin(f.name, e, env, cx, exp);
       if (b) return b;
-      this.error(`cannot find function \`${f.name}\`${this.near(f.name, this.visible(env))}`, f.sp, "unknown-function", cx.b);
+      const mods = (this.inModules.get(f.name) ?? []).map((x) => `\`${x.ns}::${f.name}\``);
+      this.error(mods.length ? `\`${f.name}\` can be ${mods.join(" or ")}: write which one` : `cannot find function \`${f.name}\`${this.near(f.name, this.visible(env))}`, f.sp, "unknown-function", cx.b);
       for (const a of e.args) this.infer(a, env, cx);
       return ANY;
     }
@@ -1605,7 +1768,7 @@ export class TypeEngine {
       if (!this.unify(t, con("fn", [...as, out]))) { this.error(`${label} cannot be called here: its type would contain itself`, e.sp, "not-callable", cx.b); return ANY; }
       return out;
     }
-    if (t.n === "?" || t.n === "!") { for (const a of e.args) this.infer(a, env, cx); return ANY; }
+    if (t.n === "?" || t.n === "!") { for (const a of e.args) this.infer(a, env, cx); return t; }
     if (t.n !== "fn") {
       this.error(`${label} is not a function, its type is \`${show(t)}\``, e.sp, "not-callable", cx.b);
       for (const a of e.args) this.infer(a, env, cx);
@@ -1619,6 +1782,7 @@ export class TypeEngine {
   private construct(e: any, name: string, owner: string | null, env: Env | null, cx: Cx, exp?: Ty): Ty {
     const v = this.variantInst(name, owner, e, cx, exp);
     if (!v) { for (const a of e.args) this.infer(a, env, cx); return ANY; }
+    e._variant = name; e._enum = v.owner;
     if (v.structFields) this.error(`variant \`${name}\` has named fields: write \`${v.owner}::${name} { ${v.structFields.map((f) => f.name + ": ..").join(", ")} }\``, e.sp, "arity", cx.b);
     else if (v.fields.length !== e.args.length) this.error(`variant \`${name}\` holds ${plural(v.fields.length, "value")} but ${e.args.length} supplied`, e.sp, "arity", cx.b);
     this.args(e.args, v.fields, env, cx, () => `\`${name}\``);
@@ -1627,6 +1791,7 @@ export class TypeEngine {
   private tupleStruct(e: any, d: Decl, env: Env | null, cx: Cx, exp?: Ty): Ty {
     const name = d.node.name, h = headArgs(exp, name), args = d.generics.map((_, i) => h?.[i] ?? fresh()), ty = con(name, args), gens = new Map(d.generics.map((g, i) => [g, args[i]]));
     if (!d.node.tupleFields) { this.structValue(e, name, d, cx); for (const a of e.args) this.infer(a, env, cx); return ty; }
+    e._struct = name;
     const fs = d.node.tupleFields.map((t: any) => this.type(t, gens, ty, e.sp));
     if (fs.length !== e.args.length) this.error(`struct \`${name}\` holds ${plural(fs.length, "value")} but ${e.args.length} supplied`, e.sp, "arity", cx.b);
     this.args(e.args, fs, env, cx, () => `\`${name}\``);
@@ -1647,7 +1812,7 @@ export class TypeEngine {
       const letters: Record<string, Ty> = !h ? {} : owner === "Map" ? { K: h[0], V: h[1] } : { T: h[0], Q: h[0] };
       return this.bySig(s, e, e.args, env, cx, full, letters);
     }
-    const fn = this.fns.get(`${raw}::${name}`) ?? (this.structs.has(owner) || this.enums.has(owner) || owner in BUILTIN_ARGS || PRIMITIVE[owner] ? undefined : this.isModule(raw) ? undefined : this.fns.get(name));
+    const fn = this.fns.get(`${raw}::${name}`) ?? (raw === "self" ? this.fnNamed(name, cx) : raw === "super" || raw === "crate" ? this.fns.get(name) : undefined);
     if (fn) return this.callFn(fn, e, null, e.args, env, cx, full);
     const trait = this.traits.get(raw)?.fns.get(name);
     if (trait) return this.traitCall(e, raw, trait, env, cx, full);
@@ -1767,6 +1932,7 @@ export class TypeEngine {
   }
   private fnValue(d: FnDecl, e: any, cx: Cx, exp?: Ty): Ty {
     d.used = true;
+    e._fn = d.node;
     const gens = this.instGens([...d.implGenerics, ...(d.node.generics ?? [])]);
     const self = d.ownerTy ? this.type(d.ownerTy, gens, null, d.node.sp) : null;
     if (!d.open) {
@@ -1827,7 +1993,7 @@ export class TypeEngine {
   }
   private methodOn(e: any, t: Ty, env: Env | null, cx: Cx, exp?: Ty): Ty {
     const name: string = e.name, args: any[] = e.args ?? [];
-    if (!t.v && (t.n === "?" || t.n === "!")) { for (const a of args) this.infer(a, env, cx); return ANY; }
+    if (!t.v && (t.n === "?" || t.n === "!")) { for (const a of args) this.infer(a, env, cx); return t; }
     const head = t.v ? "i64" : t.n;
     let d = this.methods.get(head)?.get(name) ?? this.traitDefault(head, name);
     if (!d && t.v) for (const n of Object.keys(INT_RANGES)) if ((d = this.methods.get(n)?.get(name))) break;
@@ -1973,13 +2139,13 @@ export class TypeEngine {
       case "assert": case "debug_assert":
         if (!args.length) this.error("`assert!` needs a condition", e.sp, "arity", cx.b);
         else { const t = this.infer(args[0], env, cx); if (!this.unify(t, BOOL)) this.error(`\`assert!\` condition must be bool, found \`${show(t)}\`${this.condHint(t)}`, args[0].sp, "assert-type", cx.b); }
-        text(1);
+        this.aside(cx, () => text(1));
         return UNIT;
       case "assert_eq": case "assert_ne": case "debug_assert_eq": case "debug_assert_ne": {
         if (args.length < 2) { this.error(`\`${name}!\` compares two values, ${args.length} given`, e.sp, "arity", cx.b); for (const a of args) this.infer(a, env, cx); return UNIT; }
         const a = this.infer(args[0], env, cx), b = this.infer(args[1], env, cx);
         this.compare("==", a, b, { ...e, l: args[0], r: args[1] }, cx);
-        text(2);
+        this.aside(cx, () => text(2));
         return UNIT;
       }
       case "vec": return vec(this.elements(args, env, cx, headArgs(exp, "Vec")?.[0]));

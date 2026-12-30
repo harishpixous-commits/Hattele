@@ -163,11 +163,12 @@ with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
   ├─ types.ts      type engine: one type for every expression, or an error
   └─ checker.ts    moves, borrows, effects, taint; runs the verifier
   └─ flow.ts       verifier: flow-sensitive interval/relational analysis of obligations
-  └─ lower.ts      `&mut` scalar lowering + integer-width rules shared by all backends
-  └─ compiler.ts   one-pass AST → flat bytecode (constant folding, tail calls, closures)
+  └─ lower.ts      checked AST → small core language; what every backend below compiles
+  └─ compiler.ts   core → flat bytecode (constant folding, tail calls, closures)
   └─ vm.ts         stack VM: frames as arrays, cells for mutable captures,
                    native-method dispatch, checked arithmetic, runtime contracts
-  └─ transpiler.ts Hattele → optimized JS (native backend: --native / --target js / --exe)
+  └─ transpiler.ts core → optimized JS (native backend: --native / --target js / --exe)
+  └─ rust-transpiler.ts core → Rust, built by rustc (--aot / --target wasm)
   └─ formatter.ts  idempotent AST printer
   └─ cli.ts        run/check/verify/build/fmt/repl/disasm/serve/new/bench
 ```

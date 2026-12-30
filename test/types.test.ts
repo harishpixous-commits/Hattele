@@ -242,6 +242,25 @@ const WRONG_ITEMS: [string, string][] = [
   ["contract-type", `fn f(x: i64) -> i64 requires { x + 1 } { x }`],
   ["operand-type", `fn f(x: i64) -> str ensures { result > 0 } { "a" }`],
   ["await-non-future", `async fn f() -> i64 { let x = 5.await; x }`],
+  // code that never runs has types as well
+  ["return-type", `fn f() -> i64 { return 1; "a" }`],
+  ["type-mismatch", `fn f() -> i64 { let b: bool = { return 1; 5 }; 2 }`],
+  ["cond-type", `fn f() -> i64 { let c = { return 1; 0 }; if c { 1 } else { 2 } }`],
+  ["pattern-type", `fn f() -> i64 { match { return 1; 5 } { "a" => 1, _ => 2 } }`],
+  ["return-type", `fn f(b: bool) -> i64 { let c = b && { return 1; true }; }`],
+  ["return-type", `fn f(b: bool) -> i64 { if b { return 1; } }`],
+  ["return-type", `fn f(b: bool) -> i64 { let g = || { return 1; 2 }; }`],
+  ["return-type", `fn f(b: bool) -> i64 { while b { return 1; } }`],
+  // two things of one name: nothing is picked silently
+  ["duplicate-definition", `trait Tell { fn show(&self) -> str { "tell" } }\nimpl Tell for P { }`],
+  ["duplicate-definition", `trait Name { fn len2(&self) -> i64 { 1 } }\nimpl P { fn len2(&self) -> i64 { 2 } }\nimpl Name for P { }`],
+  ["unknown-function", `mod a { fn f() -> i64 { 1 } }\nmod b { fn f() -> i64 { 2 } }\nfn g() -> i64 { f() }`],
+  ["unknown-function", `mod a { fn f() -> i64 { 1 } }\nfn g() -> i64 { c::f() }`],
+  // one code for a function, but the types need two
+  ["unsupported", `fn conv<T>(x: T) -> i64 { x as i64 }\nfn g() -> i64 { conv(2.5) + conv('a') }`],
+  ["unsupported", `fn cut<T>(x: T) -> u8 { x as u8 }\nfn g() -> i64 { let a = cut(300); let b = cut(300.5); 1 }`],
+  ["unsupported", `fn flip<T>(x: T) -> T { !x }\nfn g() -> i64 { if flip(true) { 1 } else { flip(1) } }`],
+  ["unsupported", `fn flip<T>(x: T, y: T) -> T { !x }\nfn g(a: u8) -> i64 { let b = flip(a, a); flip(1, 2) }`],
 ];
 
 const errorsOf = (src: string) => {
@@ -272,7 +291,7 @@ describe("programs that make sense run", () => {
     ]);
   });
   test("a name means the innermost thing it is bound to", () => {
-    expect(out("native_names")).toEqual(["-500 2", "15", "1 6", "0 1 2 ", "7 5 3", "P3P3P3 Q4Q4Q4", "P5Q6", "3 5050", "inner", "3"]);
+    expect(out("native_names")).toEqual(["-500 2", "15", "1 6", "0 1 2 ", "7 5 3", "P3P3P3 Q4Q4Q4", "P5Q6", "2", "3 5050", "inner", "3", "1 2 3 10 20 6 301", "5 [3, 4]", "1 2 3 2 3", "ab cd"]);
   });
   test("one order for numbers, text, tuples and options", () => {
     expect(out("native_order")).toEqual([

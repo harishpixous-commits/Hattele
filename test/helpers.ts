@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { compileSource } from "../src/cli.ts";
+import { transpile } from "../src/transpiler.ts";
 import { VM } from "../src/vm.ts";
 
 export function runSource(source: string, opts: { release?: boolean; args?: string[]; input?: string; denyNet?: boolean; denyFs?: boolean; denyFsWrite?: boolean; denyExec?: boolean; sandbox?: boolean; maxSteps?: number; timeoutMs?: number; maxMemoryBytes?: number } = {}) {
@@ -27,6 +28,30 @@ export function runSource(source: string, opts: { release?: boolean; args?: stri
   } catch (e: any) {
     throw new Error("runtime failed: " + e.message + "\nstdout so far: " + vm.stdout);
   }
+}
+
+/** Everything a program prints, then its error or exit code, without places in the source: `(in f, line 3)`. */
+export const plain = (text: string) => text.replace(/ \((in [^()]*, )?line \d+\)$/gm, "");
+
+/** `res` run by the VM until it ends or fails. */
+export function outcome(res: ReturnType<typeof compileSource>, args: string[] = [], release = false): string {
+  const vm = new VM(res.bundle!, { args, release, maxSteps: 3e6 });
+  let end = "";
+  try { const r = vm.run(); if (r.exitCode) end = `exit ${r.exitCode}`; } catch (e: any) { end = `error: ${e.message}\n`; }
+  return vm.stdout + vm.stderr + end;
+}
+
+const AsyncFunction = (async () => {}).constructor as new (...args: string[]) => (process: unknown) => Promise<void>;
+let lastJs: { res: unknown; run: (process: unknown) => Promise<void> } | undefined;
+/** The same program run by the JS backend, inside this process. */
+export async function jsOutcome(res: ReturnType<typeof compileSource>, args: string[] = []): Promise<string> {
+  if (lastJs?.res !== res) lastJs = { res, run: new AsyncFunction("process", transpile(res.program!, res.checker!)) };
+  const quit = {};
+  let out = "", code: number | null = null;
+  const file = { write(s: string) { if (code === null) out += s; } };
+  const process = { argv: ["bun", "p.mjs", ...args], stdout: file, stderr: file, env: {}, versions: {}, on() {}, exit(c: number) { code ??= c; throw quit; } };
+  try { await lastJs.run(process); } catch (e) { if (e !== quit) throw e; }
+  return out + (code && !(code === 1 && /error: .*\n$/.test(out)) ? `exit ${code}` : "");
 }
 
 export function checkSource(source: string) {

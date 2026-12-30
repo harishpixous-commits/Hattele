@@ -37,6 +37,7 @@ export class LexError extends Error {
 
 export class Lexer {
   symbols: string[] = [];
+  src = "";
   private symMap = new Map<string, number>();
   docComments: { text: string; line: number; s: number; e: number }[] = [];
 
@@ -52,6 +53,7 @@ export class Lexer {
   sym(id: number): string { return this.symbols[id]; }
 
   tokenize(src: string): Tok[] {
+    this.src = src;
     const out: Tok[] = [];
     const n = src.length;
     let i = src.charCodeAt(0) === 0xfeff ? 1 : 0, line = 1, col = 1;

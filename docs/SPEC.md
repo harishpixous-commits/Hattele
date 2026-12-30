@@ -21,7 +21,9 @@ crateAttr := '#![' ... ']'                          // #![total] at file head
 - `enum Name { Variant, Variant(Type, ...), Variant { field: Type } }`
 - `impl<...> [Trait for] Type { fn/const/type items }`
 - `trait Name<...> { fn sig; fn sig { default body } const ...; }`
-- `mod name;` loads `name.ht` / `name/mod.ht`; `mod name { items }` inline; `use a::b;` recorded, names are global in v1.
+- `mod name;` loads `name.ht` / `name/mod.ht`; `mod name { items }` inline; `use a::f;` (see Namespaces in section 6).
+- A type has one method of a name: its own `fn name` next to a trait's default `name`, or two traits
+  that both have one, is `duplicate-definition`.
 
 ### Functions and contracts
 
@@ -34,9 +36,10 @@ crateAttr := '#![' ... ']'                          // #![total] at file head
 ```
 
 Contract clauses: `requires { boolExpr }` (assumed on entry, enforced at runtime in
-debug), `ensures { boolExpr }` (`result` names the return value; `x.old`/`x.new`/`x.now`
-name a reference's before/after/current value — in v1 all three evaluate the current
-value), `invariant { boolExpr }`, `decreases { intExpr }`.
+debug), `ensures { boolExpr }` (`result` names the return value), `invariant { boolExpr }`,
+`decreases { intExpr }`. In `ensures`, `x.old` is the value of a reference on entry, `x.new` and
+`x.now` the current one. The verifier keeps them apart; the check that a debug build makes while
+it runs has no copy of the old value yet and reads the current one for all three.
 Attributes: `#[total]` (no panics + terminates — verified as far as obligations allow),
 `#[never_panics]`, `#[unconfined]` (I/O allowed; documentation-level in v1),
 `#![total]` / `#![never_panics]` crate defaults; trait default method bodies are used
@@ -77,7 +80,8 @@ and so is a type nothing in the program decides (`type-unknown`: write an annota
   an `if` without `else` has no value.
 - A trait value (`x: Show`, `Vec<Show>`) holds a struct that implements the trait. When a generic
   function calls a trait method on several types, only structs can be mixed so far
-  (`unsupported` otherwise).
+  (`unsupported` otherwise). The same holds for `as` and `!` in a function that is called with
+  types that need different code, such as `x as i64` for an `f64` and for a `char`.
 - A name means its innermost binding: a local, then the program's own functions and constants,
   then the built-in functions. Two items of the same kind cannot share a name.
 
@@ -87,6 +91,10 @@ assignment `= += -= *= /= %= <<= >>=` · range `.. ..=` · `||` · `&&` ·
 `== !=` · `< <= > >=` · `|` · `^` · `&` · `<< >>` · `+ -` · `* / %` ·
 `as` cast · unary `- ! ~ * & &mut` · postfix calls/index/field/method/`?`
 
+So `a + b as i64 * 2` is `a + ((b as i64) * 2)`, and `-x.abs()` is `-(x.abs())`. `!` turns a `bool`
+around and flips the bits of an integer, as `~` does: `-1 - x`, or the largest value minus `x` for an
+unsigned type.
+
 Forms: literals (int decimal/hex/oct/bin with `_`, floats, both with an optional
 type suffix as in `200u8` or `1.5f32`, strings with `\n \t \r \\ \" \' \0 \x41 \u{...}` and
 line continuations (any other escape is an error), raw strings `r"..."`/`r#"..."#`, chars), names (letters and digits of any script, `_`)/paths, tuple `(a, b)`,
@@ -95,8 +103,29 @@ array `[a, b]`, repeat `[v; n]` / `vec![v; n]`, struct literals `Name { f: v, g 
 calls `f(x)`, associated `Type::method(x)`, methods `x.m(y)`, turbofish `x.m::<T>(y)`,
 fields `x.f`, tuple index `x.0`, indexing `v[i]`, slicing via ranges in `for`,
 casts `e as T`, `return e`, `break e`, `continue`,
-macros `println!(...) print! eprintln! format! assert!(c, msg) assert_eq!(a, b) assert_ne!(a, b) panic!(msg) vec![...] dbg!(e) prove! { e }`.
+macros `println!(...) print! eprintln! eprint! format! assert!(c, msg) assert_eq!(a, b) assert_ne!(a, b) panic!(msg) todo!() unimplemented!() unreachable!() vec![...] dbg!(e) prove! { e }`
+(also `debug_assert!`, `debug_assert_eq!`, `debug_assert_ne!`; the message of an assertion is only made when it fails).
 `Map<K, V>` methods: `new insert get remove contains_key keys values clear len is_empty clone`; `m[k]` indexing panics on missing keys.
+
+### Control flow and order
+
+`return`, `break`, `continue` and `?` are expressions of type `!` and may stand wherever an
+expression may: `let n = match x { Some(v) => v, None => return 0 };`, `f(1, if c { break } else { 2 })`.
+What was to run after them does not run. `break e` gives a `loop` its value. The condition of a
+`while` is not part of the loop, so it can hold no `break` or `continue` (`break-outside`).
+
+As in Rust, operands, arguments, elements and fields run from left to right, fields in the order
+in which the program writes them. `&&`, `||`, `if` and `match` run only what they need. An assignment
+computes its value first and then the place, so `v[i] = { i = 0; 5 }` writes `v[0]`, and `x += e`
+reads `x` after `e` has run. All backends keep this order, also when an operand leaves the function.
+
+### Constants
+
+A constant is a fixed value that is known when the program is checked: literals, other constants,
+operators, casts, `if`, `match`, tuples, arrays, `vec![..]`, structs and enum values. A call, a loop or
+a constant that needs itself is an error (`const-expr`), and so is a value that cannot be computed, like
+`1 / 0`, even if nothing uses it. Every use stands for the value, so a `Vec` constant is a new `Vec`
+each time.
 
 ### Patterns
 
@@ -127,9 +156,12 @@ variant that is known to stay non-negative; without a lower bound the result is 
   a variable, field or element; writes are visible to the caller when the call returns.
   Binding, storing or returning one, or replacing a whole `Vec`/struct through `&mut`, is
   rejected (`mut-ref-unsupported`), as are borrowing an immutable variable
-  (`borrow-immutable`), borrowing one variable twice in a call (`double-mut-borrow`) and
-  writing through `&T` (`assign-shared-ref`).
-- Float division by zero yields ±∞ (IEEE), as in Rust.
+  (`borrow-immutable`), borrowing one variable twice in a call (`double-mut-borrow`), using it in
+  a later argument of the same call, as in `f(&mut n, n)` (`use-while-borrowed`), and writing
+  through `&T` (`assign-shared-ref`).
+- Float division by zero yields ±∞ (IEEE), as in Rust, and creates no obligation.
+- Calls nest until the stack is full, which ends the program with `stack overflow`: after 200,000
+  calls on the VM and at the limit of the JS engine or the operating system elsewhere.
 - Strings are immutable; `+` concatenates; indexing yields `char` (codepoint);
   `s[i]` bounds are codepoint indices.
 - `Vec<T>` is a growable array. Methods include (non-exhaustive): `len is_empty push pop
@@ -261,7 +293,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
 - Ownership: non-Copy values (structs, enums, `Vec`, `Map`, `String`/`str` variables,
   closures) *move* when passed by value to a function, bound by `let`, assigned, or
   placed in a tuple/array/struct literal. Use after a definite move is a compile error
-  (`use-after-move`); a move in any branch of `if`/`match` makes later use an error.
+  (`use-after-move`); a move in any branch of `if`/`match` makes later use an error, unless that
+  branch leaves by `return`, `break` or `continue`. A variable that is assigned again can be used again.
   `Copy` types: integers, floats, `bool`, `char`, unit, shared references `&T`,
   tuples/arrays of Copy elements, ranges. Borrowing never moves: `&`-typed parameters,
   method receivers, `clone()`, indexing/field reads, and macro arguments.
@@ -274,10 +307,12 @@ variant that is known to stay non-negative; without a lower bound the result is 
   or a tuple it is a type error. `&mut` arguments need exactly the parameter's integer type. Mixed
   arithmetic, `min` and `max` have the wider type. Closures, and functions used as values, check
   the declared types of their own parameters. Use `as` to truncate on purpose.
-- Integer `as` casts truncate/wrap to the target width (i64/usize wrap in the ±2⁵³ envelope);
-  float→int truncates; char↔int uses codepoints; anything→`str` uses display formatting.
-- Closures capture by value, except variables declared `mut` or assigned, which are
-  captured by cell (shared, mutable) when a nested closure captures them.
+- `as` between integers keeps the low bits: `300 as u8` is 44, `-1 as u32` is 4294967295. (`i64`
+  has 54 bits here and `u64`/`usize` 53, so `-1 as usize` is 2⁵³−1.) A float goes toward zero and
+  stops at the ends of the integer type: `-1.5 as u8` is 0, `1e300 as i32` is `i32::MAX`, NaN is 0.
+  `bool` gives 0 or 1. `char` and integers convert by code point; a number that is none stops the
+  program (`55555 is not a char`). Anything as `str` is its display text.
+- A closure shares the variables it uses with the code around it: each sees what the other changes.
 - Tail-recursive self calls are optimized to loops.
 
 ## 5. Verification (normative-ish)
@@ -307,6 +342,7 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 - `check`: errors on type errors and failed obligations; `--strict` also on unknowns.
   `--json` emits `{ok, diagnostics[{file,line,column,severity,message,code}], obligations, summary, hash, functions, compileMs}`.
 - `run`: like check, then executes; program exit code propagates (`exit(n)`, trap → 1).
+  Output appears as the program makes it, so a prompt is there before `input()` waits.
   `--release` strips contracts/`prove!` and wraps overflow. `--no-verify` skips the gate.
 - `verify --cert-out cert.json` writes a proof certificate (format `hattele-proof-certificate/1`):
   source SHA-256, verifier version, every obligation with status and message, summary and
@@ -549,8 +585,11 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 - Daemon/MCP incremental verification: `serve`/`mcp` keep a per-function obligation
   cache keyed by function content + layout + a hash of all signatures, contracts and types — unchanged functions skip
   re-verification across edits in a long-lived session.
-- Namespaces: `mod foo;` file items are also reachable as `foo::name(...)` (bare names
-  still resolve; collisions prefer the qualified form). Types resolve by short name.
+- Namespaces: functions of different modules may have one name. A bare `f()` is the `f` of the same
+  module, else the one outside all modules, else the one that `use a::f;` names, else the only other
+  one there is (unless a built-in is called `f`); if several are left the call has to say `a::f()`.
+  `self::f`, `super::f` and `crate::f` work. Structs, enums, traits, constants and type aliases
+  share one namespace for the whole program: two of a name are `duplicate-definition`.
 - Projects: with no file argument, `run`/`check` read `hattele.toml` in the current
   directory (`entry = "main.ht"`, optional `deps = ["lib.ht", ...]` — deps are compiled
   as additional roots and resolved with `mod` relative to each file).
@@ -565,6 +604,6 @@ never run or built. The codes are stable; `hattele schema` lists them too:
 - types: `type-mismatch return-type branch-type cond-type operand-type arity index-type invalid-cast deref not-callable not-iterable try-type await-non-future break-value builtin-value if-without-else uninitialised format assert-type prove-type contract-type ghost-type`
 - declarations: `type-unknown type-arguments trait-bound trait-signature missing-field missing-trait-method literal-range integer-width unsupported`
 - patterns: `non-exhaustive unreachable-arm empty-match pattern-type constant-pattern refutable-pattern let-else`
-- variables, references, loops: `assign-immutable assign-const assign-ref-self assign-shared-ref assign-target use-after-move borrow-immutable double-mut-borrow mut-ref-unsupported break-outside continue-outside`
+- variables, references, loops: `assign-immutable assign-const const-expr assign-ref-self assign-shared-ref assign-target use-after-move borrow-immutable double-mut-borrow use-while-borrowed mut-ref-unsupported break-outside continue-outside`
 - effects and data flow: `missing-effect tainted-sink secret-print unused-variable`
 - `parse-error` (editors): the text is not Hattele; the commands print it without a code.

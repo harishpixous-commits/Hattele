@@ -84,7 +84,7 @@ export function analyzeMemory(program: any): MemReport {
     }
     const childLoop = (k === "while" || k === "for" || k === "loop") ? loopDepth + 1 : loopDepth;
     for (const key in x) {
-      if (key === "_sig" || key === "sp" || key === "_owner") continue;
+      if (key === "sp" || key.charCodeAt(0) === 95) continue;
       const v = x[key];
       if (Array.isArray(v)) v.forEach((c) => walk(c, fnName, childLoop));
       else if (v && typeof v === "object") walk(v, fnName, childLoop);

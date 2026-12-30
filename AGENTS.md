@@ -136,15 +136,18 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/types.ts` | type engine: infers and checks every type, binds each call to its function |
 | `src/signatures.ts`, `src/patterns.ts` | types of all built-ins; exhaustiveness of `match` |
 | `src/codes.ts` | the stable diagnostic codes |
-| `src/checker.ts` | ownership moves, borrows, effects, taint, integer ranges + the verifier |
-| `src/compiler.ts` | AST → bytecode (VM backend) |
+| `src/checker.ts` | ownership moves, borrows, effects, taint, integer ranges |
+| `src/flow.ts` | verifier: proves obligations with intervals and relations along every path |
+| `src/lower.ts` | checked AST → the small core language that every backend compiles |
+| `src/compiler.ts` | core → bytecode (VM backend) |
 | `src/vm.ts` | stack VM, checked arithmetic, runtime contracts |
-| `src/transpiler.ts` | AST → JS (native/JIT backend, `--exe`) |
+| `src/transpiler.ts` | core → JS (native/JIT backend, `--exe`, browser) |
+| `src/rust-transpiler.ts` | core → Rust (`--aot`, `--target wasm`) |
 | `src/formatter.ts` | idempotent AST printer |
 | `src/cli.ts` | CLI + `serve` daemon + MCP tools, resources and prompts |
 | `src/mcp.ts` | MCP protocol: versions, stdio and HTTP transports |
 | `examples/*.ht` | runnable examples (keep VM/native parity for all examples; ui_framework runs headless on VM/native/AOT, ui_app needs `--target web`) |
-| `test/*.test.ts` | suites incl. native parity + MCP protocol |
+| `test/*.test.ts` | suites incl. native parity + MCP protocol; `rust.test.ts` runs random programs against `rustc` |
 | `docs/SPEC.md`, `docs/AGENT.md` | language spec, daemon protocol |
 | `llms.txt` | llms.txt index for LLM consumption |
 | `skills/hattele/SKILL.md` | Agent Skill (Claude & compatible agents) |
@@ -156,6 +159,7 @@ Agent programmatic access (prefer these over scraping stderr):
   docs/benchmarks is a feature.
 - Performance claims must come from `benchmarks/bench.ts` runs on the
   current machine (see `BENCHMARKS.md` for methodology and caveats).
-- Keep both backends in parity; a change to checker annotations (`_ty`,
-  `_sig`) can affect both VM (`DivF`) and transpiler (fast paths) codegen.
+- Keep all backends in parity. What the language means belongs into `src/types.ts` or
+  `src/lower.ts`, once; a backend only writes down the core it is given. A new form of
+  expression needs a case in `test/fuzz_expr.ts` or `test/fuzz_program.ts`.
 - `dist/*.exe` (~110 MB Bun binaries) must never be committed — see `.gitignore`.

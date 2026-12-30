@@ -1,0 +1,63 @@
+// Every way a program can fail at run time, one for each number. The texts are in control_flow.test.ts.
+struct P { n: i64 }
+fn some(n: i64) -> Option<i64> { if n > 0 { Some(n) } else { None } }
+fn res(n: i64) -> Result<i64, str> { if n > 0 { Ok(n) } else { Err("too \"small\"") } }
+fn small(n: i64) -> bool { n < 3 }
+macro_rules! below { ($a:expr, $b:expr) => { assert!($a < $b); }; }
+fn main() {
+    let z = int("0");
+    let v = vec![1, 2, 3];
+    let none: Vec<i64> = vec![];
+    let mut m = Map::new();
+    let mut w = vec![1];
+    let p = P { n: 4 };
+    m.insert("a", 1);
+    match int(args()[0]) {
+        0 => println!("{}", some(z).unwrap()),
+        1 => println!("{}", res(z).unwrap()),
+        2 => println!("{}", some(z).expect("no value")),
+        3 => println!("{}", res(z).expect("no result")),
+        4 => println!("{}", 5 / z),
+        5 => println!("{}", 5 % z),
+        6 => println!("{}", v[z + 3]),
+        7 => println!("{}", v[z - 1]),
+        8 => println!("{}", m["b"]),
+        9 => { w[z + 5] = 1; },
+        10 => { w[z + 5] += 1; },
+        11 => println!("{}", "abc".chars()[z + 9]),
+        12 => println!("{}", int("x1")),
+        13 => println!("{}", float("x1")),
+        14 => assert!(z > 0),
+        15 => assert!(z > 0, "z is {}", z),
+        16 => assert_eq!(z, 1),
+        17 => assert_eq!(z, 1, "with {}", 5),
+        18 => assert_ne!(z, 0),
+        19 => assert!(small(p.n) || p.n
+            == 5),
+        20 => below!(p.n + 1, 2),
+        21 => panic!("boom {}", z),
+        22 => panic!(),
+        23 => todo!(),
+        24 => unreachable!(),
+        25 => unimplemented!(),
+        26 => println!("{}", 1 << (z + 64)),
+        27 => println!("{}", 1 >> (z - 1)),
+        28 => { w.insert(z + 7, 1); },
+        29 => { w.insert(z - 1, 1); },
+        30 => println!("{}", "ab".repeat(z - 1)),
+        31 => println!("{:?}", vec![0; z - 1]),
+        32 => println!("{}", (z + 55555) as char),
+        33 => println!("{}", 5.rem_euclid(z)),
+        34 => println!("{}", 5.div_euclid(z)),
+        35 => { let n: u8 = z + 300; println!("{}", n); },
+        36 => println!("{:?}", none.iter().max().unwrap()),
+        37 => println!("{}", int("99999999999999999999")),
+        38 => println!("{}", mod_pow(2, z - 1, 7)),
+        39 => println!("{}", mod_pow(2, 3, z)),
+        40 => println!("{}", random_i64(z)),
+        41 => { let q: Vec<i64> = Vec::with_capacity(z - 1); println!("{:?}", q); },
+        42 => { w.reserve(z - 1); },
+        43 => { eprintln!("bye"); exit(z + 3); },
+        _ => println!("fine"),
+    }
+}

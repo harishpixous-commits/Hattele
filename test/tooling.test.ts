@@ -185,6 +185,21 @@ describe("http client (native backend)", () => {
   }, 30000);
 });
 
+test("`hattele run` prints as the program runs: a prompt is there before `input()` waits", async () => {
+  const dir = mkdtempSyncLocal(), file = join(dir, "ask.ht");
+  writeFileSync(file, `fn main() { print!("name? "); let name = input(); println!("hello {}", name); eprintln!("done"); exit(4); }\n`);
+  try {
+    const p = Bun.spawn([process.execPath, "run", CLI, "run", file], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const out = p.stdout.getReader(), text = new TextDecoder();
+    expect(text.decode((await out.read()).value)).toBe("name? ");
+    p.stdin.write("Ram\n");
+    await p.stdin.end();
+    let rest = "";
+    for (let r = await out.read(); !r.done; r = await out.read()) rest += text.decode(r.value);
+    expect([rest, await new Response(p.stderr).text(), await p.exited]).toEqual(["hello Ram\n", "done\n", 4]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 30000);
+
 describe("namespaces (mod files)", () => {
   test("mod lib; callable as lib::answer()", () => {
     const dir = mkdtempSyncLocal();

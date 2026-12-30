@@ -106,7 +106,7 @@ function hoverFor(text: string, offset: number): { contents: { kind: string; val
       if (interesting && size < bestSize) { best = x; bestSize = size; }
     }
     for (const k in x) {
-      if (k === "_sig" || k === "sp") continue;
+      if (k === "sp" || k.charCodeAt(0) === 95) continue;
       const v = x[k];
       if (Array.isArray(v)) v.forEach(visit);
       else if (v && typeof v === "object") visit(v);

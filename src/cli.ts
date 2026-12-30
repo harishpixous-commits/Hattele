@@ -20,7 +20,7 @@ import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type
 import { analyzeMemory } from "./smartmem.ts";
 import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
 import { cpus, homedir } from "node:os";
-import { Compiler, NATIVES, setCheckerUtils, type Bundle } from "./compiler.ts";
+import { Compiler, NATIVES, type Bundle } from "./compiler.ts";
 import { VM, VmTrap, serializeBundle, deserializeBundle, toDisplay } from "./vm.ts";
 // Transpiler is loaded lazily (dynamic import) so cold `check`/`run` (VM) paths
 // don't pay its parse cost at process startup.
@@ -38,7 +38,6 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
-setCheckerUtils({ typeStr, baseType });
 
 export const VERSION = "1.0.0";
 
@@ -537,11 +536,10 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     return runJsFile(file2, flags.args);
   }
   const inputText = flags.input ? readFileSync(flags.input, "utf8") : undefined;
-  const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, ...vmOptsFromFlags(flags) });
+  const onOut = (s: string) => { process.stdout.write(s); }, onErr = (s: string) => { process.stderr.write(s); };
+  const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, onOut, onErr, ...vmOptsFromFlags(flags) });
   try {
     const r = vm.run();
-    process.stdout.write(r.stdout);
-    process.stderr.write(r.stderr);
     if (flags.showMemStats) {
       const s = vm.memStats();
       process.stderr.write(`mem-stats: live=${s.liveBytes}B total=${s.totalAllocBytes}B peak=${s.peakLiveBytes}B allocs=${s.allocCount} arena_freed=${s.arenaFreedBytes}B pool_reuse=${s.poolReuse} pool_put=${s.poolPut}\n`);
@@ -552,8 +550,6 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
       const s = vm.memStats();
       process.stderr.write(`mem-stats: live=${s.liveBytes}B total=${s.totalAllocBytes}B peak=${s.peakLiveBytes}B allocs=${s.allocCount} arena_freed=${s.arenaFreedBytes}B pool_reuse=${s.poolReuse} pool_put=${s.poolPut}\n`);
     }
-    process.stdout.write(vm.stdout);
-    process.stderr.write(vm.stderr);
     if (e instanceof VmTrap) { process.stderr.write(`error: ${e.message}\n`); return 1; }
     process.stderr.write(`error: ${e?.stack ?? e}\n`);
     return 1;
@@ -680,7 +676,7 @@ function cmdFmt(flags: Flags, files: string[]): number {
   return 0;
 }
 
-function findRustc(): { cmd: string; toolchainArg: string } | null {
+export function findRustc(): { cmd: string; toolchainArg: string } | null {
   const tryVersion = (cmd: string, extra: string[]): boolean => {
     try {
       const r = spawnSync(cmd, [...extra, "--version"], { encoding: "utf8" });
@@ -2031,7 +2027,7 @@ function cmdFuzz(flags: Flags, files: string[]): number {
       if (seeds.length < 24) seeds.push(x.v);
     }
     for (const k in x) {
-      if (k === "_sig" || k === "sp") continue;
+      if (k === "sp" || k.charCodeAt(0) === 95) continue;
       const v = x[k];
       if (v && typeof v === "object") walk(v);
     }
@@ -2132,7 +2128,7 @@ export function detectServePort(program: any): number {
     if (Array.isArray(x)) { x.forEach(collectLets); return; }
     if (x.k === "let" && (x.pat?.k === "pname" || x.pat?.k === "pname_or_variant") && x.init) letInits.set(x.pat.name, x.init);
     for (const k in x) {
-      if (k === "_sig" || k === "sp") continue;
+      if (k === "sp" || k.charCodeAt(0) === 95) continue;
       const v = x[k];
       if (v && typeof v === "object") collectLets(v);
     }
@@ -2168,7 +2164,7 @@ export function detectServePort(program: any): number {
       return;
     }
     for (const k in x) {
-      if (k === "_sig" || k === "sp") continue;
+      if (k === "sp" || k.charCodeAt(0) === 95) continue;
       const v = x[k];
       if (v && typeof v === "object") walk(v);
     }

@@ -9,10 +9,15 @@
 //   - a mutation drops every fact that mentions the mutated path;
 //   - branches are joined, loops run to a widened fixpoint;
 //   - variables mutated through a closure or an escaping `&mut` are never tracked;
+//   - a variable that shadows another one has its own name (`varId`), so a jump out of
+//     its scope cannot carry its value over to the outer one;
+//   - operands run from left to right, an assignment runs its value before the place it writes to:
+//     what a later part changes is not what an earlier one read;
+//   - a float may be NaN, so `!(x < y)` says nothing about `x >= y`;
 //   - when in doubt the answer is `unknown`, never `proved`.
 import {
-  INT_RANGES, baseType, collectNames, exprDeterministic, exprLenKey, exprSig, family,
-  patternNames, substituteResult, type Checker, type Interval, type Obligation, type RelAssumption,
+  INT_RANGES, baseType, builtinOf, collectNames, exprDeterministic, exprLenKey, exprSig, family, fixedLen,
+  isInt, isOrdered, plainFamily, substituteResult, varId, type Checker, type Interval, type Obligation, type RelAssumption,
 } from "./checker.ts";
 
 type Env = Map<string, Interval>;
@@ -41,15 +46,15 @@ const PURE_METHODS = new Set([
   "cmp", "partial_cmp", "peek", "to_owned", "position", "skip", "take", "rev", "flatten",
 ]);
 
-function isScalar(ty: string | undefined): boolean {
-  const f = family((ty ?? "unknown").replace(/^&mut\s+|^&/, ""));
+function isScalar(e: any): boolean {
+  const f = plainFamily(e);
   return f === "int" || f === "float" || f === "bool" || f === "char" || f === "str";
 }
 
 /** Access path of a place, cut at the first index: `self.data[i].x` -> `self.data` (inner = true). */
 function placeOf(e: any): { root: string; path: string; inner: boolean } | null {
   if (!e) return null;
-  if (e.k === "name") return { root: e.name, path: e.name, inner: false };
+  if (e.k === "name") return { root: varId(e), path: varId(e), inner: false };
   if (e.k === "unary" && e.op === "*") return placeOf(e.expr);
   if (e.k === "ref") return placeOf(e.expr);
   if (e.k === "field") {
@@ -63,6 +68,14 @@ function placeOf(e: any): { root: string; path: string; inner: boolean } | null 
   }
   return null;
 }
+
+/** The variables a pattern declares. */
+function boundIds(p: any): string[] {
+  if (!p) return [];
+  if (p.k === "pname" || p.k === "pname_or_variant") return p.name === "_" ? [] : [varId(p)];
+  return p.k === "pref" ? boundIds(p.inner) : [...(p.elems ?? []), ...(p.args ?? []), ...(p.fields ?? []).map((f: any) => f.pat)].flatMap(boundIds);
+}
+const nameNode = (id: string, ty: unknown) => ({ k: "name", name: id, _vn: id, _ty: ty });
 
 function eachChild(e: any, f: (x: any) => void) {
   for (const key in e) {
@@ -85,16 +98,22 @@ function hasEffects(e: any): boolean {
   const hit = _impure.get(e);
   if (hit !== undefined) return hit;
   let bad = false;
-  visit(e, (x) => {
-    if (bad) return false;
-    if (x.k === "assign" || x.k === "while" || x.k === "loop" || x.k === "for" || x.k === "match" || x.k === "closure" ||
-      x.k === "asyncblock" || x.k === "return" || x.k === "break" || x.k === "continue") bad = true;
-    else if (x.k === "block" && x.stmts?.length) bad = true;
-    else if (x.k === "ref" && x.mut) bad = true;
-    else if (x.k === "method" && !PURE_METHODS.has(x.name)) bad = true;
-    else if (x.k === "call" && x._sig) bad = true;
-    return !bad;
-  });
+  switch (e.k) {
+    case "lit": case "name": return false;
+    case "assign": case "while": case "loop": case "for": case "match": case "closure": case "asyncblock": case "return": case "break": case "continue": bad = true; break;
+    case "block": bad = !!e.stmts?.length; break;
+    case "ref": bad = !!e.mut; break;
+    case "call": case "method": {
+      if (e._variant || e._struct) break;
+      // a function of the program may have a built-in's name, and do anything
+      const own = builtinOf(e);
+      bad = own === null || (e.k === "method" && !PURE_METHODS.has(own));
+    }
+  }
+  for (const key in e) {
+    if (bad) break;
+    if (key !== "sp" && key.charCodeAt(0) !== 95) bad = hasEffects(e[key]);
+  }
   _impure.set(e, bad);
   return bad;
 }
@@ -110,7 +129,7 @@ function canon(e: any): any {
   return c;
 }
 function canonOf(e: any): any {
-  if (e.k === "method" && e.name === "len" && !(e.args ?? []).length) {
+  if (e.k === "method" && builtinOf(e) === "len") {
     return { k: "call", f: { k: "name", name: "len", sp: e.sp }, args: [canon(e.obj)], sp: e.sp, _ty: e._ty };
   }
   const o: any = {};
@@ -120,18 +139,21 @@ function canonOf(e: any): any {
 
 /** Paths a relational fact depends on, split into values and lengths. */
 const _deps = new WeakMap<any, { names: string[]; lens: string[] }>();
+const NO_DEPS = { names: [], lens: [] };
 function factDeps(e: any): { names: string[]; lens: string[] } {
+  if (e.k === "lit") return NO_DEPS;
+  if (e.k === "name") return { names: [varId(e)], lens: [] };
   const hit = _deps.get(e);
   if (hit) return hit;
   const names = new Set<string>(), lens = new Set<string>();
   const walk = (x: any) => {
     if (!x || typeof x !== "object") return;
     if (Array.isArray(x)) { x.forEach(walk); return; }
-    if (x.k === "call" && x.f?.k === "name" && x.f.name === "len") {
+    if (x.k === "call" && builtinOf(x) === "len") {
       const key = exprLenKey(x.args[0]);
       if (key) { lens.add(key); return; }
     }
-    if (x.k === "name") { names.add(x.name); return; }
+    if (x.k === "name") { names.add(varId(x)); return; }
     eachChild(x, walk);
   };
   walk(e);
@@ -154,8 +176,9 @@ function substNames(e: any, map: Map<string, any>): any {
 export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean; add: Add }): void {
   const { isTotal, add } = opts;
   const params: any[] = node.params ?? [];
-  const byValue = new Set<string>(params.filter((p) => !p.selfKind && p.ty?.k !== "tref").map((p) => p.name));
-  const paramNames = new Set<string>(params.map((p) => p.name).filter(Boolean));
+  const idOf = (p: any): string => (p.selfKind ? "self" : varId(p));
+  const paramIds = new Set<string>(params.map(idOf));
+  const byValue = new Set<string>(params.filter((p) => !p.selfKind && p.ty?.k !== "tref").map(idOf));
   const returns: ReturnPoint[] = [];
   let emit = true;
   let inClosure = 0;
@@ -170,12 +193,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     const callArgRefs = new Set<any>();
     const scan = (body: any, closure: boolean) => visit(body, (x) => {
       if ((x.k === "call" || x.k === "method") && !closure) for (const a of x.args ?? []) if (a?.k === "ref" && a.mut) callArgRefs.add(a);
-      const touched: any[] = [];
-      if (x.k === "assign") touched.push(x.target);
-      if (x.k === "ref" && x.mut) touched.push(x.expr);
-      if (x.k === "method" && mutatesReceiver(x)) touched.push(x.obj);
-      if (x.k === "call") for (const a of mutatedArgs(x)) touched.push(a);
-      for (const t of touched) {
+      for (const t of written(x)) {
         const p = placeOf(t);
         if (!p) continue;
         mutatedAnywhere.add(p.root);
@@ -192,28 +210,44 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         if (x.k !== "let" || !x.init) return;
         const src = x.init.k === "ref" || String(x.init._ty ?? "").startsWith("&") ? placeOf(x.init) : null;
         if (!src || !mutatedAnywhere.has(src.root)) return;
-        for (const n of patternNames(x.pat)) if (!unstable.has(n)) { unstable.add(n); again = true; }
+        for (const n of boundIds(x.pat)) if (!unstable.has(n)) { unstable.add(n); again = true; }
       });
     }
   }
 
+  /** The places this node itself writes. */
+  function written(x: any): any[] {
+    if (x.k === "assign") return [x.target];
+    if (x.k === "ref" && x.mut) return [x.expr];
+    if (x.k === "method" && mutatesReceiver(x)) return [x.obj];
+    return x.k === "call" ? mutatedArgs(x) : [];
+  }
+  function allWritten(e: any): any[] {
+    const out: any[] = [];
+    visit(e, (x) => { out.push(...written(x)); });
+    return out;
+  }
+  /** `earlier` was computed before `later`: does `later` change a variable it read? */
+  function stale(earlier: any, later: any[]): boolean {
+    const ws = later.flatMap(allWritten).map((t) => placeOf(t)?.root);
+    return ws.length > 0 && collectNames(earlier).some((n) => ws.includes(n));
+  }
   function mutatesReceiver(e: any): boolean {
-    const sig = e._sig;
+    const sig = e._sig ?? e._dyn;
     if (sig) return sig.params.some((p: any) => p.selfKind === "mutref");
-    if (isScalar(e.obj?._ty)) return false;
+    if (isScalar(e.obj)) return false;
     return !PURE_METHODS.has(e.name);
   }
   /** Arguments a call may write through without an explicit `&mut` at the call site. */
   function mutatedArgs(e: any): any[] {
     const out: any[] = [];
-    const sig = e._sig;
+    const sig = e._sig ?? e._dyn;
     (e.args ?? []).forEach((a: any, i: number) => {
       if (!a || !placeOf(a) || a.k === "ref") return;
-      const p = sig?.params?.[i];
+      const p = (e.k === "method" ? sig?.params?.filter((p: any) => !p.selfKind) : sig?.params)?.[i];
       if (sig) { if (p?.selfKind === "mutref" || (p?.ty?.k === "tref" && p.ty.mut)) out.push(a); return; }
       // Unknown callee (closure variable): it may hold a mutable borrow.
-      const isBuiltin = e.f?.k === "name" && e.f._ty === undefined;
-      if (!isBuiltin && !isScalar(a._ty)) out.push(a);
+      if (builtinOf(e) === null && !e._variant && !e._struct && !isScalar(a)) out.push(a);
     });
     return out;
   }
@@ -257,7 +291,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   const kill = (s: State, path: string, inner = false) => {
     const root = rootOf(path);
     if (path === root && !inner) s.env.set(root, wide());
-    if (byValue.has(root)) s.mutated.add(root);
+    if (paramIds.has(root)) s.mutated.add(root);
     if (!inner) for (const k of [...s.lens.keys()]) if (pathsOverlap(k, path)) s.lens.delete(k);
     s.rels = s.rels.filter((r) => !r.names.includes(root) && (inner || !r.lens.some((l) => pathsOverlap(l, path))));
   };
@@ -282,18 +316,14 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     push(exprSig(cl), op, exprSig(cr));
     // `i <= len(v) - 1` also means `i < len(v)`.
     for (const [a, b, o] of [[cl, cr, op], [cr, cl, FLIP[op]]] as const) {
-      if (b.k !== "binary" || b.op !== "-" || !isIntTy(a) || !isIntTy(b.l)) continue;
+      if (b.k !== "binary" || b.op !== "-" || !isInt(a) || !isInt(b.l)) continue;
       const c = checker.constEval(b.r);
       if (c !== null && ((o === "<=" && c >= 1) || (o === "<" && c >= 0))) push(exprSig(a), "<", exprSig(b.l));
     }
   };
-  const isIntTy = (e: any) => {
-    if (e?.k === "lit") return e.litKind === "int";
-    return family(String(e?._ty ?? "unknown").replace(/^&mut\s+|^&/, "")) === "int";
-  };
   const lenKeyOf = (e: any): string | null => {
     const c = canon(e);
-    return c?.k === "call" && c.f?.k === "name" && c.f.name === "len" ? exprLenKey(c.args[0]) : null;
+    return builtinOf(c) === "len" ? exprLenKey(c.args[0]) : null;
   };
 
   /** Narrow `s` by assuming `cond` is `pol`. Conditions with effects teach us nothing. */
@@ -305,28 +335,30 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
       return;
     }
     if (cond.k !== "binary" || !CMP.has(cond.op)) return;
+    const eq = cond.op === "==" || cond.op === "!=";
+    if (!pol && !eq && !(isOrdered(cond.l) && isOrdered(cond.r))) return; // one side may be NaN
     const op = pol ? cond.op : NEG[cond.op];
-    const isInt = isIntTy(cond.l) && isIntTy(cond.r);
+    const ints = isInt(cond.l) && isInt(cond.r);
     const a = evalIv(cond.l, s), b = evalIv(cond.r, s);
     const narrow = (e: any, o: string, other: Interval) => {
       const key = lenKeyOf(e);
-      const target = e.k === "name" ? e.name : key;
+      const target = e.k === "name" ? varId(e) : key;
       if (!target || unstable.has(rootOf(target))) return;
       const map = key ? s.lens : s.env;
       const iv = { ...(map.get(target) ?? (key ? { lo: 0, hi: Infinity } : wide())) };
-      const d = isInt ? 1 : 0;
+      const d = ints ? 1 : 0;
       if (o === "<") iv.hi = Math.min(iv.hi, other.hi - d);
       else if (o === "<=") iv.hi = Math.min(iv.hi, other.hi);
       else if (o === ">") iv.lo = Math.max(iv.lo, other.lo + d);
       else if (o === ">=") iv.lo = Math.max(iv.lo, other.lo);
       else if (o === "==") { iv.lo = Math.max(iv.lo, other.lo); iv.hi = Math.min(iv.hi, other.hi); }
-      else if (o === "!=" && isInt && other.lo === other.hi) {
+      else if (o === "!=" && ints && other.lo === other.hi) {
         if (iv.lo === other.lo) iv.lo += 1;
         if (iv.hi === other.lo) iv.hi -= 1;
       }
       if (iv.lo <= iv.hi) map.set(target, iv); // empty = unreachable: keep the wider bound
     };
-    const numeric = (e: any) => { const f = family(String(e._ty ?? "unknown").replace(/^&mut\s+|^&/, "")); return f === "int" || f === "float" || f === "unknown"; };
+    const numeric = (e: any) => { const f = plainFamily(e); return f === "int" || f === "float" || f === "unknown"; };
     if (numeric(cond.l) && numeric(cond.r)) { narrow(cond.l, op, b); narrow(cond.r, FLIP[op], a); }
     addFact(s, cond.l, op, cond.r);
   };
@@ -334,11 +366,11 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   /** Known length of a freshly built collection. */
   const freshLen = (e: any, s: State): Interval | null => {
     if (!e) return null;
-    if (e.k === "array") return { lo: e.elems.length, hi: e.elems.length };
-    if (e.k === "macro" && e.name === "vec") return { lo: e.args.length, hi: e.args.length };
+    const n = fixedLen(e);
+    if (n !== null) return { lo: n, hi: n };
     if (e.k === "arrayrepeat") { const n = evalIv(e.count, s); return { lo: Math.max(0, n.lo), hi: Math.max(0, n.hi) }; }
     if (e.k === "call" && e.f?.k === "path" && ["new", "with_capacity"].includes(e.f.parts[e.f.parts.length - 1]) && e.f.parts[0] === "Vec") return { lo: 0, hi: 0 };
-    if (e.k === "name" && s.lens.has(e.name)) return { ...s.lens.get(e.name)! };
+    if (e.k === "name" && s.lens.has(varId(e))) return { ...s.lens.get(varId(e))! };
     return null;
   };
 
@@ -349,6 +381,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   const operator = (op: string, l: any, r: any, ty: string, sp: any, s: State) => {
     if (!emit) return;
     if (op === "/" || op === "%") {
+      if (family(ty) === "float") return; // x / 0.0 is infinite or NaN
       const d = evalIv(r, s);
       let st: Obligation["status"] = d.lo > 0 || d.hi < 0 ? "proved" : d.lo === 0 && d.hi === 0 ? "failed" : "unknown";
       if (st === "unknown" && evalB({ k: "binary", op: "!=", l: r, r: { k: "lit", v: 0, litKind: "int" } }, s) === true) st = "proved";
@@ -382,8 +415,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     const idx = evalIv(e.idx, s);
     if (e.idx?.k === "range") return;
     const key = exprLenKey(e.obj);
-    const len = (key !== null ? s.lens.get(key) : null) ?? (key === null ? freshLen(e.obj, s) : null) ??
-      (e.obj?.k === "lit" && e.obj.litKind === "str" ? { lo: [...e.obj.v].length, hi: [...e.obj.v].length } : { lo: 0, hi: Infinity });
+    const len = (key !== null ? s.lens.get(key) : freshLen(e.obj, s)) ?? { lo: 0, hi: Infinity };
     let st: Obligation["status"] = idx.lo >= 0 && idx.hi < len.lo ? "proved" : idx.hi < 0 || idx.lo >= len.hi ? "failed" : "unknown";
     if (st === "unknown" && idx.lo >= 0 && !hasEffects(e.idx) && key !== null) {
       const bound = canon({ k: "call", f: { k: "name", name: "len" }, args: [e.obj] });
@@ -411,7 +443,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     ps.forEach((p, i) => { if (args[i]) map.set(p.selfKind ? "self" : p.name, args[i]); });
     for (const req of callee.contracts.requires ?? []) {
       const names = collectNames(req).filter((n) => ps.some((p) => (p.selfKind ? "self" : p.name) === n));
-      const ok = names.every((n) => map.has(n) && !hasEffects(map.get(n)));
+      const ok = names.every((n) => map.has(n) && !hasEffects(map.get(n)) && !stale(map.get(n), args.slice(args.indexOf(map.get(n)) + 1)));
       const t = ok ? evalB(substNames(req, map), s) : null;
       // A definite violation still traps at run time in debug builds, so it is
       // reported here rather than rejected outright.
@@ -444,16 +476,11 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   };
 
   // ---- expressions ----
-  const bindUnknown = (s: State, names: string[]) => { for (const n of names) { kill(s, n); if (paramNames.has(n)) s.mutated.add(n); } };
+  const bindUnknown = (s: State, names: string[]) => { for (const n of names) kill(s, n); };
+  /** Facts about `names` are of no use after `f`. */
   const withScope = (s: State, names: string[], f: () => void) => {
-    // Names bound inside must not leak their facts to an outer variable with the same name.
-    const saved = names.map((n) => [n, s.env.get(n)] as const);
     f();
-    for (const [n, iv] of saved) {
-      const shadowed = iv !== undefined;
-      kill(s, n);
-      if (!shadowed) s.env.delete(n);
-    }
+    for (const n of names) { kill(s, n); s.env.delete(n); }
   };
 
   const walkAll = (xs: any[] | undefined, s: State) => { for (const x of xs ?? []) walk(x, s); };
@@ -491,7 +518,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
       case "ref": walk(e.expr, s); if (e.mut) killPlace(s, e.expr); return;
       case "try": {
         walk(e.expr, s);
-        if (emit && !inClosure) returns.push({ expr: null, st: clone(s) });
+        if (emit && !inClosure && !s.dead) returns.push({ expr: null, st: clone(s) });
         return;
       }
       case "block": walkBlock(e, s); return;
@@ -507,13 +534,15 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
       case "match": {
         walk(e.scrut, s);
         const outs: State[] = [];
+        // a guard may run and say no: the arms after it see what it changed
+        for (const arm of e.arms ?? []) for (const t of allWritten(arm.guard)) killPlace(s, t);
         for (const arm of e.arms ?? []) {
           const a = clone(s);
-          const names = (arm.pats ?? []).flatMap(patternNames);
+          const names = (arm.pats ?? []).flatMap(boundIds);
           withScope(a, names, () => {
             bindUnknown(a, names);
             const lit = arm.pats?.length === 1 && arm.pats[0].k === "plit" && typeof arm.pats[0].v === "number" ? arm.pats[0].v : null;
-            if (lit !== null && e.scrut?.k === "name" && isIntTy(e.scrut) && !unstable.has(e.scrut.name)) setVar(a, e.scrut.name, { lo: lit, hi: lit });
+            if (lit !== null && e.scrut?.k === "name" && isInt(e.scrut) && !unstable.has(varId(e.scrut))) setVar(a, varId(e.scrut), { lo: lit, hi: lit });
             if (arm.guard) { walk(arm.guard, a); refine(a, arm.guard, true); }
             walk(arm.body, a);
           });
@@ -527,8 +556,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         const c = clone(s);
         // The body runs later: anything that ever changes is unknown by then.
         for (const n of mutatedAnywhere) kill(c, n);
-        const names = (e.params ?? []).map((p: any) => p.name).filter(Boolean);
-        bindUnknown(c, names);
+        bindUnknown(c, (e.params ?? []).map(varId).filter(Boolean));
         const saved = loops.splice(0);
         inClosure++;
         walk(e.body, c);
@@ -541,7 +569,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         const sdef = checker.structs.get(e.path?.[e.path.length - 1]);
         if (sdef?.ghost.length && emit) {
           const fenv: Env = new Map();
-          for (const f of e.fields) fenv.set(f.name, evalIv(f.value, s));
+          e.fields.forEach((f: any, i: number) => fenv.set(f.name, stale(f.value, e.fields.slice(i + 1).map((g: any) => g.value)) ? wide() : evalIv(f.value, s)));
           for (const g of sdef.ghost) {
             const t = checker.evalBoolInterval(g.expr, fenv, new Map(), NO_EXCL);
             report("ghost-invariant", `invariant \`${g.name}\` of \`${e.path[e.path.length - 1]}\` ${t === true ? "holds" : t === false ? "is violated" : "cannot be shown to hold"}`, e.sp, status(t));
@@ -550,9 +578,15 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         return;
       }
       case "macro": {
-        walkAll(e.args, s);
+        const checked = e.name === "assert" ? 1 : e.name === "assert_eq" || e.name === "assert_ne" ? 2 : 0;
+        walkAll(checked ? e.args.slice(0, checked) : e.args, s);
         if (e.name === "panic" || e.name === "todo" || e.name === "unreachable") s.dead = true;
-        else if (e.name === "assert" && e.args?.[0]) refine(s, e.args[0], true);
+        if (!checked) return;
+        // the message is only built when the check fails
+        const [l, r] = e.args, cond = checked === 1 ? l : { k: "binary", op: e.name === "assert_eq" ? "==" : "!=", l, r, _ty: "bool" }, failed = clone(s);
+        refine(failed, cond, false);
+        walkAll(e.args.slice(checked), failed);
+        refine(s, cond, true);
         return;
       }
       case "return": {
@@ -574,13 +608,12 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   };
 
   const walkAssign = (e: any, s: State) => {
-    const t = e.target;
-    if (t.k === "field") walk(t.obj, s);
-    else if (t.k === "index") { walk(t.obj, s); walk(t.idx, s); }
+    const t = e.target, parts = t.k === "field" ? [t.obj] : t.k === "index" ? [t.obj, t.idx] : [];
     walk(e.value, s);
+    walkAll(parts, s);
     if (t.k === "index") indexObligation(t, s);
-    const op = ASSIGN_OPS[e.op];
-    if (op) operator(op, t, e.value, t._ty ?? "unknown", e.sp, s);
+    const op = ASSIGN_OPS[e.op], done = stale(e.value, parts) ? { k: "changed", _ty: e.value._ty } : e.value;
+    if (op) operator(op, t, done, t._ty ?? "unknown", e.sp, s);
     const place = placeOf(t);
     if (!place) return;
     const direct = t.k === "name" || (t.k === "unary" && t.op === "*" && t.expr?.k === "name");
@@ -592,7 +625,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     setVar(s, place.root, iv);
     if (len && !unstable.has(place.root)) s.lens.set(place.root, len);
     // `x = e` where e does not mention x: remember the equality.
-    if (!op && !hasEffects(e.value) && !collectNames(e.value).includes(place.root)) addFact(s, { k: "name", name: place.root, _ty: t._ty }, "==", e.value);
+    if (!op && !hasEffects(e.value) && !collectNames(e.value).includes(place.root)) addFact(s, nameNode(place.root, t._ty), "==", e.value);
   };
 
   const walkCall = (e: any, s: State) => {
@@ -606,11 +639,11 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     for (const a of e.args ?? []) if (a?.k === "ref" && a.mut) killPlace(s, a.expr);
     if (e.k === "call") for (const a of mutatedArgs(e)) killPlace(s, a);
     if (e.k === "method") {
-      for (const a of mutatedArgs({ ...e, args: e.args, _sig: e._sig && { ...e._sig, params: e._sig.params.filter((p: any) => !p.selfKind) } })) killPlace(s, a);
+      for (const a of mutatedArgs(e)) killPlace(s, a);
       if (mutatesReceiver(e)) {
         const p = placeOf(e.obj);
         const key = p && !p.inner ? p.path : null;
-        const len = key && !e._sig && baseType(String(e.obj._ty ?? "").replace(/^&mut\s+|^&/, "")) === "Vec" ? s.lens.get(key) : undefined;
+        const len = key && !e._sig && !stale(e.obj, e.args ?? []) && baseType(String(e.obj._ty ?? "").replace(/^&mut\s+|^&/, "")) === "Vec" ? s.lens.get(key) : undefined;
         killPlace(s, e.obj);
         if (key && len && !unstable.has(rootOf(key))) {
           if (e.name === "push") s.lens.set(key, { lo: len.lo + 1, hi: len.hi + 1 });
@@ -619,11 +652,11 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         if (key && e.name === "clear" && !e._sig && !unstable.has(rootOf(key))) s.lens.set(key, { lo: 0, hi: 0 });
       }
     }
-    if (e.k === "call" && e.f?.k === "name" && !e._sig && (e.f.name === "panic" || e.f.name === "exit")) s.dead = true;
+    if (e.k === "call" && ["panic", "exit"].includes(builtinOf(e)!)) s.dead = true;
   };
 
   const walkBlock = (b: any, s: State, onTail?: (tail: any, s: State) => void) => {
-    const declared = (b.stmts ?? []).filter((st: any) => st?.k === "let").flatMap((st: any) => patternNames(st.pat));
+    const declared = (b.stmts ?? []).filter((st: any) => st?.k === "let").flatMap((st: any) => boundIds(st.pat));
     withScope(s, declared, () => {
       for (const st of b.stmts ?? []) {
         if (!st) continue;
@@ -632,13 +665,12 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         walk(st.init, s);
         const iv = st.init ? evalIv(st.init, s) : wide();
         const len = freshLen(st.init, s);
-        const names = patternNames(st.pat);
-        const eq = st.init && names.length === 1 && !hasEffects(st.init) && !collectNames(st.init).includes(names[0]);
+        const names = boundIds(st.pat), id = names[0];
         bindUnknown(s, names);
-        if (st.pat.k === "pname" || st.pat.k === "pname_or_variant") {
-          setVar(s, st.pat.name, iv);
-          if (len && !unstable.has(st.pat.name)) s.lens.set(st.pat.name, len);
-          if (eq) addFact(s, { k: "name", name: st.pat.name, _ty: st._ty }, "==", st.init);
+        if ((st.pat.k === "pname" || st.pat.k === "pname_or_variant") && id) {
+          setVar(s, id, iv);
+          if (len && !unstable.has(id)) s.lens.set(id, len);
+          if (st.init && !hasEffects(st.init) && !collectNames(st.init).includes(id)) addFact(s, nameNode(id, st._ty), "==", st.init);
         }
       }
       if (b.tail) { if (onTail) onTail(b.tail, s); else walk(b.tail, s); }
@@ -649,24 +681,17 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   // ---- loops ----
   const walkLoop = (e: any, s: State) => {
     if (e.k === "for") walk(e.iter, s);
-    const patNames = e.k === "for" ? patternNames(e.pat) : [];
+    const patNames = e.k === "for" ? boundIds(e.pat) : [];
     withScope(s, patNames, () => loopBody(e, s, patNames));
   };
 
   const loopBody = (e: any, s: State, patNames: string[]) => {
-    const body = [e.cond, e.body];
-    const changed: any[] = [];
-    visit(body, (x) => {
-      if (x.k === "assign") changed.push(x.target);
-      if (x.k === "ref" && x.mut) changed.push(x.expr);
-      if (x.k === "method" && mutatesReceiver(x)) changed.push(x.obj);
-      if (x.k === "call") for (const a of mutatedArgs(x)) changed.push(a);
-    });
+    const changed = allWritten([e.cond, e.body]);
     // Range bounds are evaluated once, before the first iteration.
     let patIv = wide();
     let bound: { op: string; hi: any } | null = null;
     if (e.k === "for" && e.iter?.k === "range") {
-      const lo = e.iter.lo ? evalIv(e.iter.lo, s) : { lo: 0, hi: 0 };
+      const lo = !e.iter.lo ? { lo: 0, hi: 0 } : stale(e.iter.lo, [e.iter.hi]) ? wide() : evalIv(e.iter.lo, s);
       const hi = e.iter.hi ? evalIv(e.iter.hi, s) : wide();
       patIv = { lo: lo.lo, hi: e.iter.incl ? hi.hi : hi.hi - 1 };
       if (e.iter.hi) bound = { op: e.iter.incl ? "<=" : "<", hi: e.iter.hi };
@@ -691,8 +716,8 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         const stable = bound && !changed.some((c) => { const p = placeOf(c); return p && collectNames(bound!.hi).includes(p.root); });
         bindUnknown(it, patNames);
         if (e.pat.k === "pname" || e.pat.k === "pname_or_variant") {
-          setVar(it, e.pat.name, patIv);
-          if (bound && stable) addFact(it, { k: "name", name: e.pat.name, _ty: "i64" }, bound.op, bound.hi);
+          if (patNames.length) setVar(it, patNames[0], patIv);
+          if (bound && stable && patNames.length) addFact(it, nameNode(patNames[0], "i64"), bound.op, bound.hi);
         }
       }
       const entry = clone(it);
@@ -776,33 +801,44 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     let delta = 0;
     for (const st of e.body.stmts ?? []) {
       const a = st?.k === "exprstmt" ? st.expr : st;
-      if (a?.k !== "assign" || a.target.k !== "name" || !names.has(a.target.name)) continue;
+      if (a?.k !== "assign" || a.target.k !== "name" || !names.has(varId(a.target))) continue;
       let op = ASSIGN_OPS[a.op], by = a.value;
-      if (a.op === "=" && a.value.k === "binary" && a.value.l.k === "name" && a.value.l.name === a.target.name) { op = a.value.op; by = a.value.r; }
+      if (a.op === "=" && a.value.k === "binary" && a.value.l.k === "name" && varId(a.value.l) === varId(a.target)) { op = a.value.op; by = a.value.r; }
       const c = op === "+" || op === "-" ? checker.constEval(by) : null;
-      const coef = form.terms.get("v:" + a.target.name);
+      const coef = form.terms.get("v:" + varId(a.target));
       if (c === null || !Number.isInteger(c) || coef === undefined) return false;
       delta += coef * (op === "+" ? c : -c);
       top.add(a);
     }
     let other = false;
-    visit(e.body, (x) => {
-      const hit = (t: any) => { const p = placeOf(t); if (p && names.has(p.root)) other = true; };
-      if (x.k === "assign" && !top.has(x)) hit(x.target);
-      if (x.k === "ref" && x.mut) hit(x.expr);
-      if (x.k === "method" && mutatesReceiver(x)) hit(x.obj);
-      if (x.k === "call") mutatedArgs(x).forEach(hit);
-      if (x.k === "let" && patternNames(x.pat).some((n) => names.has(n))) other = true;
-    });
+    visit(e.body, (x) => { if (!top.has(x)) for (const t of written(x)) if (names.has(placeOf(t)?.root ?? "")) other = true; });
     return !other && delta < 0;
   };
 
   // ---- function ----
   const start: State = { env: new Map(), lens: new Map(), rels: [], mutated: new Set(), dead: false };
-  for (const p of params) if (!p.selfKind && p.name) start.env.set(p.name, wide());
-  for (const n of unstable) if (byValue.has(n)) start.mutated.add(n);
-  for (const r of node.contracts?.requires ?? []) refine(start, r, true);
-  const initial = clone(start);
+  for (const id of paramIds) { start.env.set(id, wide()); start.env.set(`old:${id}`, wide()); }
+  for (const n of unstable) if (paramIds.has(n)) start.mutated.add(n);
+  /**
+   * A contract about the arguments as they were passed in: `old:x` is the first value of a parameter
+   * that `changed` since. Through a reference the caller sees the change, so there `x` is its value now.
+   */
+  const asPassed = (e: any, changed: Set<string>, view = ""): any => {
+    if (!e || typeof e !== "object") return e;
+    if (Array.isArray(e)) return e.map((x) => asPassed(x, changed, view));
+    if (e._whole) return asPassed(e.obj, changed, e.name);
+    if (e.k === "name") {
+      const id = varId(e);
+      return changed.has(id) && (view === "old" || (!view && byValue.has(id))) ? { ...nameNode(`old:${id}`, e._ty), sp: e.sp } : e;
+    }
+    const o: any = {};
+    for (const key of Object.keys(e)) o[key] = key === "sp" || key.charCodeAt(0) === 95 ? e[key] : asPassed(e[key], changed, view);
+    return o;
+  };
+  for (const r of node.contracts?.requires ?? []) {
+    refine(start, asPassed(r, new Set()), true);
+    refine(start, asPassed(r, paramIds, "old"), true);
+  }
 
   // Return points in tail position keep the branch facts that lead to them.
   const tail = (e: any, s: State): void => {
@@ -823,20 +859,10 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
 
   for (const ens of node.contracts?.ensures ?? []) {
     let worst: Obligation["status"] = "proved";
-    const mentioned = collectNames(ens);
     for (const pt of returns) {
-      const s = clone(pt.st);
-      // The contract talks about arguments as passed in; a reassigned parameter reverts to what `requires` says.
-      const reassigned = mentioned.filter((n) => s.mutated.has(n));
-      const result = pt.expr ? evalIv(pt.expr, s) : wide();
-      for (const n of reassigned) {
-        s.rels = s.rels.filter((r) => !r.names.includes(n) && !r.lens.some((l) => rootOf(l) === n));
-        for (const k of [...s.lens.keys()]) if (rootOf(k) === n) s.lens.delete(k);
-        s.env.set(n, { ...(initial.env.get(n) ?? wide()) });
-      }
-      const symbolic = pt.expr && !hasEffects(pt.expr) && !reassigned.length;
-      s.env.set("result", result);
-      const st = status(evalB(symbolic ? substituteResult(ens, pt.expr) : ens, s));
+      const s = clone(pt.st), claim = asPassed(ens, s.mutated);
+      s.env.set("result", pt.expr ? evalIv(pt.expr, s) : wide());
+      const st = status(evalB(pt.expr && !hasEffects(pt.expr) ? substituteResult(claim, pt.expr) : claim, s));
       if (st === "failed") worst = "failed";
       else if (st === "unknown" && worst !== "failed") worst = "unknown";
     }

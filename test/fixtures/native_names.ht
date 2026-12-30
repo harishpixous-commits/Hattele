@@ -11,6 +11,22 @@ fn double(x: i64) -> i64 { x * 2 }
 fn step(n: i64) -> i64 { let step = |x| x + 1; step(n) }
 fn both<T: Show>(x: T) -> str { x.twice() + x.show() }
 fn down(n: i64, acc: i64) -> i64 { if n == 0 { acc } else { down(n - 1, acc + n) } }
+// a module's own function comes first; `len` stays the built-in one outside of `left`
+mod left { fn f() -> i64 { 1 } fn tens() -> i64 { f() * 10 } fn late() -> i64 { let g = |x: i64| x + f(); g(5) } fn len(x: i64) -> i64 { x * 100 } fn own() -> i64 { len(3) + self::f() } }
+mod right { fn f() -> i64 { 2 } fn tens() -> i64 { f() * 10 } fn up() -> i64 { f() + super::f() } fn all(v: Vec<i64>) -> Vec<i64> { v.iter().map(more).collect() } fn more(x: i64) -> i64 { x + f() } }
+fn f() -> i64 { 3 }
+// names that look the same once other letters or `::` are written as `_`
+struct Foo { k: i64 }
+struct Foo_bar { k: i64 }
+impl Foo { fn bar_baz(&self) -> i64 { 1 } }
+impl Foo_bar { fn baz(&self) -> i64 { 2 } }
+fn Foo_bar_baz() -> i64 { 3 }
+trait பேசு { fn கட(&self) -> str; fn நட(&self) -> str; }
+impl பேசு for Foo { fn கட(&self) -> str { "a" } fn நட(&self) -> str { "b" } }
+impl பேசு for Foo_bar { fn கட(&self) -> str { "c" } fn நட(&self) -> str { "d" } }
+fn கட(அ: i64) -> i64 { அ + 1 }
+fn நட(அ: i64) -> i64 { அ + 2 }
+fn talk(v: Vec<பேசு>) { for x in v { print!("{}{} ", x.கட(), x.நட()); } println!(""); }
 
 fn main() {
     println!("{} {}", abs(-5), count(1));
@@ -24,7 +40,12 @@ fn main() {
     println!("{} {} {}", p.len(), p.get(5), p.push(2));
     println!("{} {}", both(P { n: 3 }), both(Q { n: 4 }));
     println!("{}", P::show(P { n: 5 }) + Show::show(Q { n: 6 }));
+    println!("{}", len(vec![1, 2]));
     let len = vec![1, 2, 3].len(); println!("{} {}", len, down(100, 0));
     { let len = "inner"; println!("{}", len); }
     println!("{}", len);
+    println!("{} {} {} {} {} {} {}", left::f(), right::f(), f(), left::tens(), right::tens(), left::late(), left::own());
+    println!("{} {:?}", up(), right::all(vec![1, 2]));
+    println!("{} {} {} {} {}", Foo { k: 1 }.bar_baz(), Foo_bar { k: 1 }.baz(), Foo_bar_baz(), கட(1), நட(1));
+    talk(vec![Foo { k: 1 }, Foo_bar { k: 2 }]);
 }

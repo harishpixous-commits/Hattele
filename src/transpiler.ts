@@ -7,7 +7,7 @@
 // `hattele build --exe` bundles it into a standalone binary via Bun.
 
 import { FOREIGN, foreignCommands } from "./foreign.ts";
-import { fitTarget, lowerMutRefs, narrowInt } from "./lower.ts";
+import { bindings, fitTarget, info, lower, methodTable, narrowInt, tailCalls, unique } from "./lower.ts";
 import { INT_RANGES, typeStr, baseType, family, typeArgsOf } from "./checker.ts";
 
 const PRELUDE = String.raw`
@@ -21,6 +21,12 @@ const __sqliteNode = __sqlite ? null : await import("node:sqlite").catch(() => n
 const __httpm = typeof Bun === "undefined" ? await import("node:http").catch(() => null) : null;
 function __outWrite(s) { if (__proc && __proc.stdout) __proc.stdout.write(s); else if (typeof console !== "undefined") console.log(String(s).replace(/\n$/, "")); }
 function __errWrite(s) { if (__proc && __proc.stderr) __proc.stderr.write(s); else if (typeof console !== "undefined") console.error(String(s).replace(/\n$/, "")); }
+/** The program ends with an error. */
+function __fatal(e) {
+  const deep = e instanceof RangeError && /call stack/i.test(e.message);
+  __errWrite("error: " + (deep ? "stack overflow (call depth exceeded)" : e && e.message ? e.message : String(e)) + "\n");
+  __exit(1);
+}
 function __exit(c) { if (__proc && __proc.exit) __proc.exit(c); throw new Error("exit " + c); }
 const __argv = (__proc && __proc.argv && __proc.argv[1] && /\.(mjs|cjs|js|ts)$/.test(__proc.argv[1])) ? __proc.argv.slice(2) : (__proc && __proc.argv ? __proc.argv.slice(1) : []);
 let __inLines = null, __inPos = 0;
@@ -30,15 +36,6 @@ function __input() {
     catch (__e) { __inLines = []; }
   }
   return __inLines[__inPos++] ?? "";
-}
-class __Ret { constructor(v) { this.v = v; } }
-function __ret(v) { throw new __Ret(v); }
-function __try(v) {
-  if (v && typeof v === "object" && "$v" in v) {
-    if (v.$v === "Err" || v.$v === "None") throw new __Ret(v);
-    if (v.$v === "Some" || v.$v === "Ok") return v.a[0];
-  }
-  throw new Error("? operator used on a value that is not Option/Result");
 }
 function __variant(n, ...a) { return { $v: n, a }; }
 function __eq(a, b) {
@@ -126,6 +123,7 @@ function __fmt(fmt, ...args) {
       }
       out += text; i = close + 1; continue;
     }
+    if (ch === "}" && fmt[i + 1] === "}") i++;
     out += ch; i++;
   }
   return out;
@@ -141,11 +139,12 @@ function __setElem(o, i, v) {
   if (o && typeof o === "object") { o[String(i)] = v; return null; }
   throw new Error("tuple assignment on a non-tuple value");
 }
+function __reTest(p, s) { return new RegExp(p).test(s); }
+function __reFind(p, s) { return (s.match(new RegExp(p)) || [""])[0]; }
+function __reReplace(p, s, by) { return s.replace(new RegExp(p, "g"), by); }
+function __unmatched() { throw new Error("non-exhaustive match"); }
+function __items(o) { return typeof o === "string" || o instanceof Map ? [...o] : o; }
 function __panic(m) { throw new Error(typeof m === "string" ? m : __disp(m)); }
-function __assert(c, m) { if (!c) throw new Error("assertion failed: " + (typeof m === "string" ? m : __disp(m))); return null; }
-function __assertEq(a, b, m) { if (!__eq(a, b)) throw new Error(m || "assertion failed: left != right"); return null; }
-function __assertNe(a, b, m) { if (__eq(a, b)) throw new Error(m || "assertion failed: left == right"); return null; }
-function __dbg(x) { __errWrite(__disp(x) + "\n"); return x; }
 function __denied(kind) { return !!(__proc && __proc.env && __proc.env["HATTELE_DENY_" + kind] === "1"); }
 function __sha256Buf(data) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.createHash("sha256").update(data).digest(); }
 function __secureCompare(a, b) {
@@ -2530,15 +2529,16 @@ function __elem(o, i) {
   throw new Error("tuple index on a non-tuple value");
 }
 function __range(lo, hi, incl) {
-  if (hi === -1) throw new Error("open-ended range cannot be materialized as a collection");
+  if (hi === null) throw new Error("open-ended range cannot be materialized as a collection");
   const end = incl ? hi : hi - 1;
   const out = [];
   if (end - lo > 10000000) throw new Error("range is too large to materialize");
   for (let i = lo; i <= end; i++) out.push(i);
   return out;
 }
+function __count(n) { if (n < 0) throw new Error("repeat count must be non-negative"); return n; }
 function __repeat(e, n) {
-  const out = new Array(n);
+  const out = new Array(__count(n));
   for (let i = 0; i < n; i++) out[i] = (e && typeof e === "object") ? (Array.isArray(e) ? [...e] : { ...e }) : e;
   return out;
 }
@@ -2563,43 +2563,22 @@ function __bxor(a, b) { return Number(BigInt(Math.trunc(a)) ^ BigInt(Math.trunc(
 function __shl(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out of range [0, 64)"); const r = BigInt(Math.trunc(a)) << BigInt(Math.trunc(b)); const m = 1n << 54n; let w = ((r % m) + m) % m; if (w >= (1n << 53n)) w -= m; return Number(w); }
 function __shr(a, b) { if (b < 0 || b >= 64) throw new Error("shift amount out of range [0, 64)"); return Number(BigInt(Math.trunc(a)) >> BigInt(Math.trunc(b))); }
 function __toInt(v) {
-  if (typeof v === "number") return Math.trunc(v);
+  if (typeof v === "number") return __nearest(v, -9007199254740991, 9007199254740991);
   if (typeof v === "boolean") return v ? 1 : 0;
-  if (typeof v === "string") { const n = parseInt(v, 10); if (Number.isNaN(n)) throw new Error("cannot parse int from a string value"); return n; }
+  if (typeof v === "string") { const n = parseInt(v, 10); if (!Number.isSafeInteger(n)) throw new Error("cannot parse int from a string value"); return n + 0; }
   throw new Error("int() expects a number, string, or bool");
 }
 function __toFloat(v) {
   if (typeof v === "number") return v;
-  if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) throw new Error("cannot parse float"); return n; }
+  if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) throw new Error("cannot parse float from a string value"); return n; }
   throw new Error("float() expects a number or string");
 }
-function __cast(v, t) {
-  let base = String(t).replace(/^&mut\s|^&/, "").trim();
-  const lt = base.indexOf("<"); if (lt >= 0) base = base.slice(0, lt);
-  if (base === "f32" || base === "f64" || base === "float") {
-    if (typeof v === "number") return v;
-    if (typeof v === "string") { const n = parseFloat(v); if (Number.isNaN(n)) throw new Error("cannot cast string to float"); return n; }
-    if (typeof v === "boolean") return v ? 1 : 0;
-    throw new Error("cannot cast to float");
-  }
-  const bitsMap = { i8: [8, true], i16: [16, true], i32: [32, true], i64: [54, true], u8: [8, false], u16: [16, false], u32: [32, false], u64: [54, false], usize: [54, false], isize: [54, true], int: [54, true] };
-  if (bitsMap[base]) {
-    let n;
-    if (typeof v === "number") n = Math.trunc(v);
-    else if (typeof v === "boolean") n = v ? 1 : 0;
-    else if (typeof v === "string") { n = v.length === 1 ? v.codePointAt(0) : parseInt(v, 10); if (Number.isNaN(n)) throw new Error("cannot cast string to integer"); }
-    else throw new Error("cannot cast to integer");
-    const bits = bitsMap[base][0], signed = bitsMap[base][1];
-    const mod = 1n << BigInt(bits);
-    let r = ((BigInt(n) % mod) + mod) % mod;
-    if (signed && r >= (1n << BigInt(bits - 1))) r -= mod;
-    return Number(r);
-  }
-  if (base === "str" || base === "String") return __disp(v);
-  if (base === "char") { if (typeof v === "number") return String.fromCodePoint(Math.trunc(v)); if (typeof v === "string" && v.length) return [...v][0]; throw new Error("cannot cast to char"); }
-  if (base === "bool") return !!v;
-  return v;
-}
+// The integer in lo..hi that is nearest to a float, on the way to zero; 0 for NaN.
+function __nearest(v, lo, hi) { return v !== v ? 0 : v <= lo ? lo : v >= hi ? hi : Math.trunc(v) + 0; }
+// The integers that wrap have 54 bits: the most that a number holds exactly.
+function __wrap(n) { return Number(BigInt.asIntN(54, n)); }
+function __unsigned(n) { return n < 0 ? n + 9007199254740992 : n; }
+function __char(n) { if (n >= 0 && n <= 0x10ffff && (n < 0xd800 || n > 0xdfff)) return String.fromCodePoint(n); throw new Error(n + " is not a char"); }
 const __METHODS = {};
 function __reg(k, f) { __METHODS[k] = f; }
 function __cmpStr(a, b) {
@@ -2672,9 +2651,6 @@ function __callm(o, m, ...args) {
   if (o && typeof o === "object" && "$t" in o) {
     const f = __METHODS[o.$t + "::" + m];
     if (f) return f(o, ...args);
-    for (const k of Object.keys(__METHODS)) {
-      if (k.endsWith("::" + m)) return __METHODS[k](o, ...args);
-    }
     throw new Error("no method named " + m + " found for type " + o.$t);
   }
   const vn = (o && typeof o === "object" && "$v" in o) ? o.$v : null;
@@ -2687,7 +2663,7 @@ function __callm(o, m, ...args) {
     case "capacity": return __getCap(o);
     case "shrink_to_fit": return __shrinkToFit(o);
     case "clear": return __clearColl(o);
-    case "insert": { const i = args[0]; if (i > o.length) throw new Error("insert index out of bounds"); o.splice(i, 0, args[1]); return null; }
+    case "insert": { const i = args[0]; if (i < 0 || i > o.length) throw new Error("insert index out of bounds"); o.splice(i, 0, args[1]); return null; }
     case "get": { const i = args[0]; if (Array.isArray(o)) return i >= 0 && i < o.length ? __variant("Some", o[i]) : __variant("None"); if (typeof o === "string") { const cs = [...o]; return i >= 0 && i < cs.length ? __variant("Some", cs[i]) : __variant("None"); } return __variant("None"); }
     case "first": return Array.isArray(o) && o.length ? __variant("Some", o[0]) : __variant("None");
     case "last": return Array.isArray(o) && o.length ? __variant("Some", o[o.length - 1]) : __variant("None");
@@ -2706,7 +2682,7 @@ function __callm(o, m, ...args) {
     case "starts_with": return String(o).startsWith(String(args[0]));
     case "ends_with": return String(o).endsWith(String(args[0]));
     case "replace": return String(o).split(String(args[0] ?? "")).join(String(args[1] ?? ""));
-    case "repeat": { const n = args[0]; if (typeof o === "string") return o.repeat(n); const out = []; for (let i = 0; i < n; i++) out.push(...o); return out; }
+    case "repeat": { const n = __count(args[0]); if (typeof o === "string") return o.repeat(n); const out = []; for (let i = 0; i < n; i++) out.push(...o); return out; }
     case "is_alphabetic": return typeof o === "string" && [...o].length > 0 && [...o].every(function (c) { return /[\p{L}]/u.test(c); });
     case "is_numeric": return typeof o === "string" && [...o].length > 0 && [...o].every(function (c) { return /[0-9]/.test(c); });
     case "is_whitespace": return typeof o === "string" && [...o].length > 0 && [...o].every(function (c) { return /\s/.test(c); });
@@ -2738,7 +2714,7 @@ function __callm(o, m, ...args) {
     case "sqrt": return Math.sqrt(o);
     case "floor": return Math.floor(Number(o));
     case "ceil": return Math.ceil(Number(o));
-    case "round": return Math.round(Number(o));
+    case "round": return o < 0 ? -Math.round(-o) : Math.round(o); // half away from zero
     case "trunc": return Math.trunc(Number(o));
     case "fract": { const x = Number(o); return x - Math.trunc(x); }
     case "sin": return Math.sin(Number(o));
@@ -2750,25 +2726,26 @@ function __callm(o, m, ...args) {
     case "exp": return Math.exp(Number(o));
     case "powi": case "powf": case "pow": return Math.pow(Number(o), Number(args[0]));
     case "signum": return Math.sign(Number(o));
+    case "signum_f": return o > 0 || Object.is(o, 0) ? 1 : o !== o ? o : -1; // a float zero has a sign
     case "clamp": return Math.min(Number(args[1]), Math.max(Number(args[0]), Number(o)));
     case "is_nan": return typeof o === "number" && Number.isNaN(o);
     case "is_infinite": return typeof o === "number" && !Number.isFinite(o);
     case "is_finite": return typeof o === "number" && Number.isFinite(o);
     case "gcd": return __gcd(Number(o), Number(args[0]));
     case "lcm": { const a = Math.abs(Math.trunc(Number(o))), b = Math.abs(Math.trunc(Number(args[0]))); if (!a || !b) return 0; return (a / __gcd(a, b)) * b; }
-    case "rem_euclid": { const a = Math.trunc(Number(o)), b = Math.trunc(Number(args[0])); const mm = ((a % b) + Math.abs(b)) % Math.abs(b); return b < 0 ? mm - Math.abs(b) : mm; }
-    case "div_euclid": return Math.floor(Math.trunc(Number(o)) / Math.trunc(Number(args[0])));
-    case "wrapping_add": return Number(o) + Number(args[0]);
-    case "wrapping_sub": return Number(o) - Number(args[0]);
-    case "wrapping_mul": return Number(o) * Number(args[0]);
+    case "rem_euclid": { const a = Math.trunc(Number(o)), b = Math.trunc(Number(args[0])); if (b === 0) throw new Error("remainder by zero"); return a % b + (a % b < 0 ? Math.abs(b) : 0); }
+    case "div_euclid": { const a = Math.trunc(Number(o)), b = Math.trunc(Number(args[0])); if (b === 0) throw new Error("division by zero"); return Math.trunc(a / b) - (a % b < 0 ? Math.sign(b) : 0) + 0; }
+    case "wrapping_add": { const r = o + args[0]; return Number.isSafeInteger(r) ? r : __wrap(BigInt(o) + BigInt(args[0])); }
+    case "wrapping_sub": { const r = o - args[0]; return Number.isSafeInteger(r) ? r : __wrap(BigInt(o) - BigInt(args[0])); }
+    case "wrapping_mul": { const r = o * args[0]; return Number.isSafeInteger(r) ? r : __wrap(BigInt(o) * BigInt(args[0])); }
     case "wrapping_div": return __div(Number(o), Number(args[0]));
     case "wrapping_rem": return __mod(Number(o), Number(args[0]));
-    case "wrapping_neg": return -Number(o);
-    case "saturating_add": return Number(o) + Number(args[0]);
-    case "saturating_sub": return Number(o) - Number(args[0]);
-    case "saturating_mul": return Number(o) * Number(args[0]);
-    case "saturating_div": return Math.trunc(Number(o) / Number(args[0]));
-    case "saturating_neg": return -Number(o);
+    case "wrapping_neg": return __wrap(-BigInt(o));
+    case "saturating_add": return __nearest(o + args[0], -9007199254740991, 9007199254740991);
+    case "saturating_sub": return __nearest(o - args[0], -9007199254740991, 9007199254740991);
+    case "saturating_mul": return __nearest(o * args[0], -9007199254740991, 9007199254740991);
+    case "saturating_div": return __nearest(__div(o, args[0]), -9007199254740991, 9007199254740991);
+    case "saturating_neg": return __nearest(-o, -9007199254740991, 9007199254740991);
     case "cmp": return __cmpVal(o, args[0]);
     case "partial_cmp": return o !== o || args[0] !== args[0] ? __variant("None") : __variant("Some", __cmpVal(o, args[0]));
     case "to_string": return __disp(o);
@@ -2778,8 +2755,8 @@ function __callm(o, m, ...args) {
     case "is_none": return vn === "None";
     case "is_ok": return vn === "Ok";
     case "is_err": return vn === "Err";
-    case "unwrap": if (vn === "Some" || vn === "Ok") return o.a[0]; if (vn === "None") throw new Error("called Option::unwrap() on a None value"); if (vn === "Err") throw new Error("called Result::unwrap() on an Err value"); return o;
-    case "expect": if (vn === "Some" || vn === "Ok") return o.a[0]; throw new Error(String(args[0] ?? "expect failed"));
+    case "unwrap": if (vn === "Some" || vn === "Ok") return o.a[0]; if (vn === "None") throw new Error("called \`Option::unwrap()\` on a \`None\` value"); if (vn === "Err") throw new Error("called \`Result::unwrap()\` on an \`Err\` value: " + __dbgVal(o.a[0])); return o;
+    case "expect": if (vn === "Some" || vn === "Ok") return o.a[0]; throw new Error(vn === "Err" ? args[0] + ": " + __dbgVal(o.a[0]) : String(args[0]));
     case "unwrap_or": if (vn === "Some" || vn === "Ok") return o.a[0]; if (vn === "None" || vn === "Err") return args[0] ?? null; return o;
     case "unwrap_or_else": if (vn === "Some" || vn === "Ok") return o.a[0]; return args[0](o.a ? o.a[0] : undefined);
     case "ok": if (vn === "Ok") return __variant("Some", o.a[0]); if (vn === "Err") return __variant("None"); return o;
@@ -2792,17 +2769,23 @@ function __callm(o, m, ...args) {
 }
 `;
 
-interface FnCtx {
-  node: any;
-  jsName: string;
-  paramJs: string[];
-  selfTail: boolean;
-  fnLabel: string | null;
-}
-interface LoopCtx { label: string; resVar: string | null; kind: string }
+/** Where the value of an expression goes: out of the function, nowhere, or into a variable. */
+type Dest = { k: "return" } | { k: "drop" } | { k: "set"; js: string };
+const RETURN: Dest = { k: "return" }, DROP: Dest = { k: "drop" };
+/** `params`: what a tail call to the same function assigns before it starts over at `label`. */
+interface FnCtx { node: any; params: string[]; label: string | null }
+interface LoopCtx { label: string; dest: Dest | null }
 
-const sanitize = (s: string) => s.replace(/[^A-Za-z0-9_$]/g, "_");
-const ind = (lines: string[], n: number) => lines.map((l) => (l.length ? "  ".repeat(n) + l : l));
+/** JS text whose value no later statement can change: a literal or a temporary. */
+const STABLE = /^(-?\d[\d.]*(e[+-]?\d+)?|true|false|null|"([^"\\]|\\.)*"|__t\d+)$/;
+/** JS text that is cheap to write more than once. */
+const ATOM = /^(-?\d[\d.]*|[A-Za-z_$][\w$]*)$/;
+const LEAVES = /^(return|break|continue|throw)\b/;
+const raw = (js: string) => ({ k: "js", js });
+const isVec = (ty: string) => baseType(ty) === "Vec" || ty.startsWith("[");
+const sanitize = (s: string) => s.replace(/[^\p{ID_Continue}$]/gu, "_");
+const ind = (lines: string[]) => lines.map((l) => (l.length ? "  " + l : l));
+const has = (x: any, test: (n: any) => boolean): boolean => !!x && typeof x === "object" && (Array.isArray(x) ? x.some((y) => has(y, test)) : (!!x.k && test(x)) || Object.keys(x).some((k) => k !== "sp" && k.charCodeAt(0) !== 95 && has(x[k], test)));
 
 export function transpile(program: any, checker: any, opts?: { sourceName?: string; sourceMap?: boolean; library?: boolean }): string {
   return new Transpiler(program, checker, opts).emit();
@@ -2845,7 +2828,15 @@ export function buildSourceMap(js: string, sourceName: string): string {
   return `//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map), "utf8").toString("base64")}`;
 }
 
+/**
+ * Statements go to `out`; an expression becomes JS text that is used right after the
+ * statements it needed. So `break`, `continue`, `return` and `?` are plain JS jumps
+ * wherever they stand, and operands still run from left to right.
+ */
 class Transpiler {
+  out: string[] = [];
+  /** JS names of variables that never change. */
+  fixed = new Set<string>();
   scopes: Map<string, string>[] = [];
   fnCtxs: FnCtx[] = [];
   loopStack: LoopCtx[] = [];
@@ -2853,10 +2844,10 @@ class Transpiler {
   tmp = 0;
   lbl = 0;
   fnByNode = new Map<any, string>();
-  fnByQualified = new Map<string, string>();
-  fnByBare = new Map<string, string>();
-  bareCounts = new Map<string, number>();
-  fnList: { node: any; jsName: string; qualified: string; owner: string }[] = [];
+  private names = new Set<string>();
+  fnList: { node: any; jsName: string; owner: string }[] = [];
+  /** Methods that are chosen by the value at run time. */
+  chosen = new Set<string>();
   mainJs: string | null = null;
   mainParams = 0;
 
@@ -2867,38 +2858,31 @@ class Transpiler {
   collectFns(items: any[]) {
     const visit = (list: any[]) => {
       for (const item of list) {
-        if (item.k === "fn" && item.body) {
-          const ns = (item as any)._ns as string | undefined;
-          this.regFn(item, ns ?? "", ns ? `${ns}::${item.name}` : item.name);
-        }
-        else if (item.k === "impl") {
-          const owner = baseType(typeStr(item.forType));
-          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner, `${owner}::${sub.name}`);
-        } else if (item.k === "trait") {
-          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, item.name, `${item.name}::${sub.name}`);
+        if (item.k === "fn" && item.body) this.regFn(item, item._ns ?? "");
+        else if (item.k === "impl" || item.k === "trait") {
+          const owner = item.k === "impl" ? baseType(typeStr(item.forType)) : item.name;
+          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner);
         } else if (item.k === "mod" && item.inline) visit(item.inline);
       }
     };
     visit(items);
   }
 
-  regFn(node: any, owner: string, qualified: string) {
-    const jsName = owner ? `h$${sanitize(owner)}$${sanitize(node.name)}` : `h$${sanitize(node.name)}`;
+  regFn(node: any, owner: string) {
+    const jsName = unique(owner ? `h$${sanitize(owner)}$${sanitize(node.name)}` : `h$${sanitize(node.name)}`, this.names);
+    this.names.add(jsName);
     this.fnByNode.set(node, jsName);
-    this.fnByQualified.set(qualified, jsName);
-    this.fnByBare.set(node.name, jsName);
-    this.bareCounts.set(node.name, (this.bareCounts.get(node.name) ?? 0) + 1);
-    this.fnList.push({ node, jsName, qualified, owner });
+    this.fnList.push({ node, jsName, owner });
     if (!owner && node.name === "main") { this.mainJs = jsName; this.mainParams = (node.params ?? []).length; }
   }
 
   emit(): string {
-    lowerMutRefs(this.program, this.checker);
+    lower(this.program, this.checker);
     const parts: string[] = [PRELUDE.trimEnd()];
-    for (const f of this.fnList) parts.push(this.genFn(f.node, f.jsName, f.owner));
-    for (const f of this.fnList) {
-      if (f.owner) parts.push(`__reg(${JSON.stringify(f.qualified)}, ${f.jsName});`);
-    }
+    for (const f of this.fnList) parts.push(this.genFn(f.node, f.jsName));
+    const methods = [...methodTable(this.program.items, this.checker)].map(([key, node]) => [...key.split("::"), this.fnByNode.get(node)!]);
+    for (const [type, name, js] of methods) parts.push(`__reg(${JSON.stringify(`${type}::${name}`)}, ${js});`);
+    for (const name of this.chosen) parts.push(`const __m$${sanitize(name)} = { ${methods.filter((m) => m[1] === name).map(([type, , js]) => `${JSON.stringify(type)}: ${js}`).join(", ")} };`);
     if (this.opts?.library) {
       const reserved = new Set(["new", "class", "function", "return", "delete", "typeof", "instanceof", "void", "yield", "await", "enum", "export", "import", "default", "extends", "super"]);
       for (const f of this.fnList) {
@@ -2909,7 +2893,7 @@ class Transpiler {
       }
     } else if (this.mainJs) {
       const callArgs = this.mainParams > 0 ? "__argv" : "";
-      parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { if (__e instanceof __Ret) {} else { __errWrite("error: " + (__e && __e.message ? __e.message : String(__e)) + "\\n"); __exit(1); } }`);
+      parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { __fatal(__e); }`);
     }
     let out = parts.join("\n\n") + "\n";
     if (this.opts?.sourceMap !== false) {
@@ -2922,49 +2906,19 @@ class Transpiler {
   label(): string { return `__loop${this.lbl++}`; }
   pushScope() { this.scopes.push(new Map()); }
   popScope() { this.scopes.pop(); }
-  declare(name: string): string {
+  declare(name: string, fixed = false): string {
     const js = `v$${sanitize(name)}$${this.uid++}`;
     this.scopes[this.scopes.length - 1].set(name, js);
+    if (fixed) this.fixed.add(js);
     return js;
   }
-  lookup(name: string): string | null {
+  lookup(name: string): string {
     for (let i = this.scopes.length - 1; i >= 0; i--) {
       const v = this.scopes[i].get(name);
       if (v) return v;
     }
-    return null;
+    throw new Error(`internal: \`${name}\` is not a variable here`);
   }
-  get fnCtx(): FnCtx | null { return this.fnCtxs[this.fnCtxs.length - 1] ?? null; }
-
-  isSelfCallNode(e: any): boolean {
-    const ctx = this.fnCtx;
-    if (!ctx || !e) return false;
-    return (e.k === "call" || e.k === "method") && e._sig?.node === ctx.node;
-  }
-
-  scanSelfTail(x: any, tail: boolean, fnNode: any): boolean {
-    if (!x || typeof x !== "object") return false;
-    if (Array.isArray(x)) return x.some((y) => this.scanSelfTail(y, false, fnNode));
-    if (x.k === "closure") return false;
-    const selfCall = (e: any) => (e?.k === "call" || e?.k === "method") && e._sig?.node === fnNode;
-    if (tail && selfCall(x)) return true;
-    if (x.k === "return") return x.value ? selfCall(x.value) : false;
-    if (x.k === "block") {
-      for (const st of x.stmts ?? []) if (this.scanSelfTail(st, false, fnNode)) return true;
-      return x.tail ? this.scanSelfTail(x.tail, true, fnNode) : false;
-    }
-    if (x.k === "if") {
-      return this.scanSelfTail(x.then, true, fnNode) || (x.els ? this.scanSelfTail(x.els, true, fnNode) : false);
-    }
-    if (x.k === "match") return (x.arms ?? []).some((a: any) => this.scanSelfTail(a.body, true, fnNode));
-    for (const k in x) {
-      if (k === "_sig" || k === "sp") continue;
-      const v = x[k];
-      if (v && typeof v === "object" && this.scanSelfTail(v, false, fnNode)) return true;
-    }
-    return false;
-  }
-
   bodyNeedsAsync(body: any): boolean {
     const stack: any[] = [body];
     while (stack.length) {
@@ -2982,214 +2936,230 @@ class Transpiler {
     return false;
   }
 
-  genFn(node: any, jsName: string, owner: string): string {
-    const savedScopes = this.scopes;
-    const savedLoops = this.loopStack;
+  put(...lines: string[]) { for (const l of lines) this.out.push(l); }
+  /** The statements `f` writes. */
+  lines(f: () => void): string[] {
+    const saved = this.out;
+    this.out = [];
+    f();
+    const r = this.out;
+    this.out = saved;
+    return r;
+  }
+  hold(js: string): string {
+    if (STABLE.test(js)) return js;
+    const t = this.temp();
+    this.put(`const ${t} = ${js};`);
+    return t;
+  }
+  /** Values from left to right. When one needs statements, the ones before it are kept first. */
+  operands(list: any[]): string[] {
+    const js: string[] = [];
+    for (const e of list) {
+      const at = this.out.length, v = this.genExpr(e);
+      if (this.out.length > at) {
+        const keep: string[] = [];
+        js.forEach((x, i) => {
+          if (STABLE.test(x) || this.fixed.has(x)) return;
+          js[i] = this.temp();
+          keep.push(`const ${js[i]} = ${x};`);
+        });
+        this.out.splice(at, 0, ...keep);
+      }
+      js.push(v);
+    }
+    return js;
+  }
+
+  genFn(node: any, jsName: string): string {
+    const saved = { scopes: this.scopes, loops: this.loopStack };
     this.scopes = [new Map()];
     this.loopStack = [];
-    const params = node.params ?? [];
-    const paramJs: string[] = params.map((p: any, i: number) => this.declare(p.selfKind ? "self" : p.name === "_" ? `_${i}` : p.name));
-    const selfTail = this.scanSelfTail(node.body, false, node);
-    const fnLabel = selfTail ? this.label() : null;
-    this.fnCtxs.push({ node, jsName, paramJs, selfTail, fnLabel });
-    const bodyLines = this.genBlock(node.body, "return");
+    const names: string[] = (node.params ?? []).map((p: any, i: number) => this.declare(p.selfKind ? "self" : p.name === "_" ? `_${i}` : p.name, !p.mut));
+    const label = tailCalls(node) ? this.label() : null;
+    // A closure keeps the variables of its own round of the tail-call loop.
+    const params = label && has(node.body, (n) => n.k === "closure" || n.k === "asyncblock") ? names.map(() => this.temp()) : names;
+    this.fnCtxs.push({ node, params, label });
+    let body = this.lines(() => this.into(node.body, RETURN));
     this.fnCtxs.pop();
-    this.scopes = savedScopes;
-    this.loopStack = savedLoops;
-    const lines: string[] = [];
-    lines.push(`${node.async || this.bodyNeedsAsync(node.body) ? "async function" : "function"} ${jsName}(${paramJs.join(", ")}) {`);
-    lines.push(`  try {`);
-    if (selfTail) {
-      lines.push(`    ${fnLabel}: while (true) {`);
-      lines.push(...ind(ind(bodyLines, 1), 1).map((l) => "  " + l));
-      lines.push(`      break ${fnLabel};`);
-      lines.push(`    }`);
-    } else {
-      lines.push(...bodyLines.map((l) => "  " + l));
+    this.scopes = saved.scopes;
+    this.loopStack = saved.loops;
+    if (label) {
+      const own = params === names ? [] : names.map((n, i) => `let ${n} = ${params[i]};`);
+      body = [`${label}: while (true) {`, ...ind([...own, ...body, ...(LEAVES.test(body[body.length - 1] ?? "") ? [] : ["return null;"])]), "}"];
     }
-    lines.push(`    return null;`);
-    lines.push(`  } catch (__e) { if (__e instanceof __Ret) return __e.v; throw __e; }`);
-    lines.push(`}`);
-    return lines.join("\n");
+    return [`${node.async || this.bodyNeedsAsync(node.body) ? "async " : ""}function ${jsName}(${params.join(", ")}) {`, ...ind(body), "}"].join("\n");
   }
 
-  genBlock(block: any, mode: "return" | "discard"): string[] {
+  /** Run `e` and send its value to `dest`. */
+  into(e: any, dest: Dest) {
+    switch (e.k) {
+      case "block": return this.block(e, dest);
+      case "if": return this.ifInto(e, dest);
+      case "match": return this.matchInto(e, dest);
+      case "while": case "loop": case "for": return this.loopInto(e, dest);
+      case "return": case "break": case "continue": this.genExpr(e); return;
+    }
+    const ctx = this.fnCtxs[this.fnCtxs.length - 1];
+    if (dest.k === "return" && ctx?.label && (e.k === "call" || e.k === "method") && e._sig?.node === ctx.node) {
+      const args = this.operands(e.k === "method" ? [e.obj, ...e.args] : e.args);
+      const next = args.map((a) => this.hold(a));
+      next.forEach((a, i) => { if (a !== ctx.params[i]) this.put(`${ctx.params[i]} = ${a};`); });
+      this.put(`continue ${ctx.label};`);
+      return;
+    }
+    this.give(this.genExpr(e), dest);
+  }
+  give(js: string, dest: Dest) {
+    if (dest.k === "return") this.put(`return ${js};`);
+    else if (dest.k === "set") this.put(`${dest.js} = ${js};`);
+    else if (!ATOM.test(js) && !STABLE.test(js)) this.put(js.startsWith("{") ? `(${js});` : `${js};`);
+  }
+
+  block(b: any, dest: Dest) {
     this.pushScope();
-    const lines: string[] = [];
-    for (const st of block.stmts ?? []) {
-      if (st?.sp?.line) lines.push(`//hattele:${st.sp.line}`);
-      lines.push(...this.genStmt(st));
-    }
-    if (block.tail) {
-      if (mode === "return") lines.push(...this.genReturnFromExpr(block.tail));
-      else if (block.tail.k === "match") lines.push(...this.genMatchLines(block.tail, "discard"));
-      else if (block.tail.k === "if") lines.push(...this.genIfLines(block.tail, "discard"));
-      else if (block.tail.k === "block") lines.push(...this.genBlock(block.tail, "discard"));
-      else lines.push(`${this.genExpr(block.tail)};`);
-    }
+    for (const st of b.stmts) this.genStmt(st);
+    if (b.tail) this.into(b.tail, dest);
+    else if (dest.k !== "drop" && !info(b).never) this.give("null", dest);
     this.popScope();
-    return lines;
   }
 
-  genReturnFromExpr(e: any): string[] {
-    if (e.k === "if") return this.genIfLines(e, "return");
-    if (e.k === "match") return this.genMatchLines(e, "return");
-    if (e.k === "block") return this.genBlock(e, "return");
-    const ctx = this.fnCtx;
-    if (ctx && ctx.selfTail && ctx.fnLabel && this.isSelfCallNode(e)) {
-      const argExprs = this.callArgExprs(e);
-      const lines: string[] = [];
-      const temps: string[] = [];
-      argExprs.forEach((a, i) => {
-        const t = this.temp();
-        temps.push(t);
-        lines.push(`const ${t} = ${a};`);
-        void i;
-      });
-      argExprs.forEach((_, i) => lines.push(`${ctx.paramJs[i]} = ${temps[i]};`));
-      lines.push(`continue ${ctx.fnLabel};`);
-      return lines;
+  genStmt(st: any) {
+    if (st.sp?.line) this.put(`//hattele:${st.sp.line}`);
+    if (st.k === "let") this.genLet(st);
+    else this.into(st.expr, DROP);
+  }
+  genLet(st: any) {
+    const p = st.pat;
+    // `let (a, b) = (x, y)` needs no tuple
+    if (p.k === "ptuple" && st.init?.k === "tuple") {
+      const vs = this.operands(st.init.elems);
+      const names = p.elems.length > 1 ? vs.map((v: string) => this.hold(v)) : vs;
+      p.elems.forEach((x: any, i: number) => this.bind(x, names[i]));
+      return;
     }
-    return [`return ${this.genExpr(e)};`];
+    const v = st.init ? this.genExpr(st.init) : "null";
+    if (p.k === "pwild") this.give(v, DROP);
+    else this.bind(p, p.k === "pname" ? v : this.hold(v));
   }
 
-  callArgExprs(e: any): string[] {
-    if (e.k === "method") return [this.genExpr(e.obj), ...(e.args ?? []).map((a: any) => this.genExpr(a))];
-    return (e.args ?? []).map((a: any) => this.genExpr(a));
+  ifInto(e: any, dest: Dest) {
+    const c = this.genExpr(e.cond);
+    const a = this.lines(() => this.into(e.then, dest));
+    const b = e.els ? this.lines(() => this.into(e.els, dest)) : dest.k === "drop" ? [] : this.lines(() => this.give("null", dest));
+    this.put(`if (${c}) {`, ...ind(a));
+    if (e.els?.k === "if" && b[0]?.startsWith("if (")) { this.put(`} else ${b[0]}`, ...b.slice(1)); return; }
+    if (b.length) this.put("} else {", ...ind(b));
+    this.put("}");
   }
 
-  genStmt(st: any): string[] {
-    if (!st) return [];
-    switch (st.k) {
-      case "let": {
-        const t = this.temp();
-        const lines = [`const ${t} = ${st.init ? this.genExpr(st.init) : "null"};`];
-        lines.push(...this.bindPattern(st.pat, t));
-        return lines;
-      }
-      case "exprstmt": {
-        const e = st.expr;
-        if (e.k === "while" || e.k === "loop" || e.k === "for") return this.genLoopStmt(e, null);
-        if (e.k === "if") return this.genIfLines(e, "discard");
-        if (e.k === "match") return this.genMatchLines(e, "discard");
-        if (e.k === "block") return ["{", ...ind(this.genBlock(e, "discard"), 1), "}"];
-        return [`${this.genExpr(e)};`];
-      }
-      case "return": return st.value ? this.genReturnFromExpr(st.value) : [`return null;`];
-      case "break": {
-        const ctx = this.loopStack[this.loopStack.length - 1];
-        if (!ctx) return [`throw new Error("break outside loop");`];
-        const lines: string[] = [];
-        if (st.value) {
-          const ve = this.genExpr(st.value);
-          if (ctx.resVar) lines.push(`${ctx.resVar} = ${ve};`);
-          else lines.push(`${ve};`);
-        }
-        lines.push(`break ${ctx.label};`);
-        return lines;
-      }
-      case "continue": {
-        const ctx = this.loopStack[this.loopStack.length - 1];
-        if (!ctx) return [`throw new Error("continue outside loop");`];
-        return [`continue ${ctx.label};`];
-      }
-      case "while": case "loop": case "for": return this.genLoopStmt(st, null);
-      default: return [`${this.genExpr(st)};`];
-    }
-  }
-
-  genLoopStmt(e: any, resVar: string | null): string[] {
+  loopInto(e: any, dest: Dest) {
     const label = this.label();
+    const body = (scope: () => void) => {
+      this.loopStack.push({ label, dest: e.k === "loop" ? dest : null });
+      const r = ind(this.lines(() => { this.pushScope(); scope(); this.into(e.body, DROP); this.popScope(); }));
+      this.loopStack.pop();
+      return r;
+    };
+    if (e.k === "loop") { this.put(`${label}: while (true) {`, ...body(() => {}), "}"); return; }
     if (e.k === "while") {
-      this.loopStack.push({ label, resVar: null, kind: "while" });
-      const body = this.genBlock(e.body, "discard");
-      this.loopStack.pop();
-      return [`${label}: while (${this.genExpr(e.cond)}) {`, ...ind(body, 1), `}`];
-    }
-    if (e.k === "loop") {
-      this.loopStack.push({ label, resVar, kind: "loop" });
-      const body = this.genBlock(e.body, "discard");
-      this.loopStack.pop();
-      return [`${label}: while (true) {`, ...ind(body, 1), `}`];
-    }
-    // for
-    const lines: string[] = [];
-    this.loopStack.push({ label, resVar: null, kind: "for" });
-    this.pushScope();
-    if (e.iter.k === "range") {
-      const loT = this.temp(), hiT = this.temp(), iT = this.temp();
-      lines.push(`const ${loT} = ${e.iter.lo ? this.genExpr(e.iter.lo) : "0"};`);
-      lines.push(`const ${hiT} = ${e.iter.hi ? this.genExpr(e.iter.hi) : "0"};`);
-      lines.push(`${label}: for (let ${iT} = ${loT}; ${iT} ${e.iter.incl ? "<=" : "<"} ${hiT}; ${iT}++) {`);
-      lines.push(...ind(this.bindPattern(e.pat, iT), 1));
-      lines.push(...ind(this.genBlock(e.body, "discard"), 1));
-      lines.push(`}`);
+      let c = "";
+      const before = this.lines(() => { c = this.genExpr(e.cond); });
+      if (before.length) this.put(`${label}: while (true) {`, ...ind([...before, `if (!${c}) break;`]), ...body(() => {}), "}");
+      else this.put(`${label}: while (${c}) {`, ...body(() => {}), "}");
+    } else if (e.iter.k === "range") {
+      const [lo, hi] = this.operands([e.iter.lo, e.iter.hi ?? raw("Infinity")]), start = this.hold(lo), end = this.hold(hi);
+      let head = "";
+      const inner = body(() => {
+        // each round has its own copy of a `let` in the head of a JS loop
+        const plain = e.pat.k === "pname" && !e.pat.mut;
+        const i = plain ? this.declare(e.pat.name, true) : this.temp();
+        if (!plain) this.bind(e.pat, i);
+        head = `${label}: for (let ${i} = ${start}; ${i} ${e.iter.incl ? "<=" : "<"} ${end}; ${i}++) {`;
+      });
+      this.put(head, ...inner, "}");
     } else {
-      const arrT = this.temp(), iT = this.temp(), eT = this.temp();
-      lines.push(`const ${arrT} = ${this.genExpr(e.iter)};`);
-      lines.push(`${label}: for (let ${iT} = 0; ${iT} < __len(${arrT}); ${iT}++) {`);
-      lines.push(`  const ${eT} = __idx(${arrT}, ${iT});`);
-      lines.push(...ind(this.bindPattern(e.pat, eT), 1));
-      lines.push(...ind(this.genBlock(e.body, "discard"), 1));
-      lines.push(`}`);
+      const ty: string = e.iter._ty ?? "unknown", list = this.hold(this.genExpr(e.iter)), i = this.temp(), items = isVec(ty) ? list : this.hold(`__items(${list})`), x = this.temp();
+      if (baseType(ty) === "HashSet") this.put(`${label}: for (const ${x} of ${items}) {`, ...body(() => this.bind(e.pat, x)), "}");
+      else this.put(`${label}: for (let ${i} = 0; ${i} < ${items}.length; ${i}++) {`, `  const ${x} = ${items}[${i}];`, ...body(() => this.bind(e.pat, x)), "}");
     }
-    this.popScope();
-    this.loopStack.pop();
-    return lines;
+    if (dest.k !== "drop") this.give("null", dest);
   }
 
-  isUnitVariantPat(pat: any): boolean {
-    const found = this.checker.findVariant ? this.checker.findVariant(pat.name) : null;
-    if (found && (found.def.fields?.length ?? 0) === 0 && /^[A-Z]/.test(pat.name)) return true;
-    for (const [, vars] of this.checker.enums) {
-      const def = vars.get(pat.name);
-      if (def && def.fields === null && !def.structFields) return true;
+  /** The arms in order; a guard that says no goes on to the next alternative, or to the next arm. */
+  matchInto(e: any, dest: Dest) {
+    const v0 = this.genExpr(e.scrut), v = this.fixed.has(v0) ? v0 : this.hold(v0);
+    const label = e.arms.some((a: any) => a.guard) ? this.label() : null;
+    let done = false;
+    const arms: { test: string; before: string[]; body: string[] }[] = [];
+    for (const arm of e.arms) {
+      if (done) break; // an arm that takes everything stands before it
+      this.pushScope();
+      const { guard, pats } = arm, names: string[] = [], or = pats.length > 1;
+      if (or) bindings(pats[0], (n) => { names.push(n); });
+      const vars = names.map((n) => this.declare(n));
+      // every alternative fills the same variables
+      const found: string[] = pats.map((p: any) => {
+        const set = or ? this.reads(p, v).map(([n, js]) => `(${vars[names.indexOf(n)]} = ${js}, true)`) : [], all = [...this.tests(p, v), ...set];
+        return or && all.length > 1 ? `(${all.join(" && ")})` : all.join(" && ") || "true";
+      });
+      const run = () => { this.into(arm.body, dest); if (label && !info(arm.body).never) this.put(`break ${label};`); };
+      const out = { test: found.join(" || "), before: vars.length ? [`let ${vars.join(", ")};`] : [], body: [] as string[] };
+      if (guard && or && (names.length || info(guard).acts)) {
+        const ok = out.test = this.temp();
+        out.before.push(`let ${ok} = false;`);
+        found.forEach((t, i) => out.before.push(`if (${i ? `!${ok} && ` : ""}${t}) {`, ...ind(this.lines(() => { const g = this.genExpr(guard); this.put(`${ok} = ${g};`); })), "}"));
+        out.body = this.lines(run);
+      } else {
+        out.body = this.lines(() => {
+          if (!or) this.bind(pats[0], v);
+          if (!guard) return run();
+          const g = this.genExpr(guard);
+          this.put(`if (${g}) {`, ...ind(this.lines(run)), "}");
+        });
+      }
+      this.popScope();
+      done = out.test === "true" && !guard;
+      arms.push(out);
     }
-    return false;
+    const open = !done;
+    if (label) {
+      this.put(`${label}: {`);
+      for (const a of arms) this.put(...ind([...a.before, `if (${a.test}) {`, ...ind(a.body), "}"]));
+      this.put(...(open ? ["  __unmatched();"] : []), "}");
+      return;
+    }
+    for (const a of arms) this.put(...a.before);
+    arms.forEach((a: any, i: number) => this.put(i ? (a.test === "true" ? "} else {" : `} else if (${a.test}) {`) : `if (${a.test}) {`, ...ind(a.body)));
+    this.put(open ? "} else __unmatched();" : "}");
   }
 
-  bindPattern(pat: any, subj: string): string[] {
-    if (!pat) return [];
-    switch (pat.k) {
-      case "pname": {
-        const js = this.declare(pat.name);
-        return [`let ${js} = ${subj};`];
-      }
-      case "pname_or_variant": {
-        if (this.isUnitVariantPat(pat)) return [];
-        const js = this.declare(pat.name);
-        return [`let ${js} = ${subj};`];
-      }
-      case "ptuple": {
-        const lines: string[] = [];
-        pat.elems.forEach((el: any, i: number) => {
-          const t = this.temp();
-          lines.push(`const ${t} = __elem(${subj}, ${i});`);
-          lines.push(...this.bindPattern(el, t));
-        });
-        return lines;
-      }
-      case "pstruct": {
-        const lines: string[] = [];
-        for (const f of pat.fields) {
-          const t = this.temp();
-          lines.push(`const ${t} = (${subj})[${JSON.stringify(f.name)}];`);
-          lines.push(...this.bindPattern(f.pat, t));
-        }
-        return lines;
-      }
-      case "pvariant": {
-        const lines: string[] = [];
-        (pat.args ?? []).forEach((a: any, i: number) => {
-          const t = this.temp();
-          lines.push(`const ${t} = __elem(${subj}, ${i});`);
-          lines.push(...this.bindPattern(a, t));
-        });
-        return lines;
-      }
-      case "pref": return this.bindPattern(pat.inner, subj);
+  /** The parts of `v` a pattern looks into. */
+  parts(p: any, v: string): [any, string][] {
+    switch (p.k) {
+      case "ptuple": return p.elems.map((x: any, i: number) => [x, `${v}[${i}]`]);
+      case "pstruct": return p.fields.map((f: any) => [f.pat, v + this.member(f.name)]);
+      case "pvariant": return p.args.map((x: any, i: number) => [x, `${v}.a[${i}]`]);
       default: return [];
     }
+  }
+  /** What has to be true for `v` to match, outside in. */
+  tests(p: any, v: string): string[] {
+    const variant = p.k === "pvariant" ? p.name : p.k === "pstruct" ? p.variant : null;
+    if (p.k === "plit") return [`${v} === ${this.genLit(p.v, p.litKind)}`];
+    if (p.k === "prange") {
+      const at = p.litKind === "char" ? `${v}.codePointAt(0)` : v, end = (x: any) => (p.litKind === "char" ? String(x.codePointAt(0)) : this.genLit(x, p.litKind));
+      return [`${at} >= ${end(p.lo)}`, `${at} ${p.incl ? "<=" : "<"} ${end(p.hi)}`];
+    }
+    return [...(variant ? [`${v}.$v === ${JSON.stringify(variant)}`] : []), ...this.parts(p, v).flatMap(([x, at]) => this.tests(x, at))];
+  }
+  /** The names a pattern gives to parts of `v`. */
+  reads(p: any, v: string): [string, string, boolean][] {
+    if (p.k === "pname") return [[p.name, v, !!p.mut]];
+    return this.parts(p, v).flatMap(([x, at]) => this.reads(x, at));
+  }
+  bind(p: any, v: string) {
+    for (const [name, js, mut] of this.reads(p, v)) this.put(`${mut ? "let" : "const"} ${this.declare(name, !mut)} = ${js};`);
   }
 
   genLit(v: any, kind: string): string {
@@ -3203,65 +3173,6 @@ class Transpiler {
       return String(v);
     }
     return String(v);
-  }
-
-  genPatTest(pat: any, subj: string): string {
-    switch (pat.k) {
-      case "plit": return `__eq(${subj}, ${this.genLit(pat.v, pat.litKind)})`;
-      case "prange": return `(${subj} >= ${this.genLit(pat.lo, pat.litKind)} && ${subj} ${pat.incl ? "<=" : "<"} ${this.genLit(pat.hi, pat.litKind)})`;
-      case "pvariant": {
-        const vname = pat.path[pat.path.length - 1];
-        const parts = [`(${subj} && ${subj}.$v === ${JSON.stringify(vname)})`];
-        (pat.args ?? []).forEach((a: any, i: number) => {
-          const t = this.genPatTest(a, `${subj}.a[${i}]`);
-          if (t !== "true") parts.push(t);
-        });
-        return parts.join(" && ");
-      }
-      case "pstruct": {
-        const vname = pat.path[pat.path.length - 1];
-        const isVar = [...this.checker.enums.values()].some((vars: any) => vars.has(vname));
-        const parts: string[] = [];
-        if (isVar) parts.push(`(${subj} && ${subj}.$v === ${JSON.stringify(vname)})`);
-        for (const f of pat.fields) {
-          const t = this.genPatTest(f.pat, `(${subj})[${JSON.stringify(f.name)}]`);
-          if (t !== "true") parts.push(t);
-        }
-        return parts.length ? parts.join(" && ") : "true";
-      }
-      case "pname_or_variant": {
-        if (this.isUnitVariantPat(pat)) return `(${subj} && ${subj}.$v === ${JSON.stringify(pat.name)})`;
-        return "true";
-      }
-      case "ptuple": {
-        const parts: string[] = [];
-        pat.elems.forEach((el: any, i: number) => {
-          const t = this.genPatTest(el, `__elem(${subj}, ${i})`);
-          if (t !== "true") parts.push(t);
-        });
-        return parts.length ? parts.join(" && ") : "true";
-      }
-      case "pref": return this.genPatTest(pat.inner, subj);
-      default: return "true";
-    }
-  }
-
-  constValueExpr(node: any): string {
-    if (node?.k === "lit") return this.genLit(node.v, node.litKind);
-    const cv = this.checker.constEval ? this.checker.constEval(node) : null;
-    if (cv !== null) return String(cv);
-    return this.genExpr(node);
-  }
-
-  isSimple(e: any): boolean {
-    if (!e) return false;
-    switch (e.k) {
-      case "lit": case "name": return true;
-      case "field": return this.isSimple(e.obj);
-      case "index": return this.isSimple(e.obj) && this.isSimple(e.idx);
-      case "unary": case "ref": case "cast": case "try": return !e._checked && this.isSimple(e.expr);
-      default: return false;
-    }
   }
 
   /** `l op r`, wrapped to the declared width for i8..u32 (the native backend has release semantics). */
@@ -3282,345 +3193,201 @@ class Transpiler {
   }
 
   genExpr(e: any): string {
-    if (!e) return "null";
     switch (e.k) {
+      case "js": return e.js;
       case "lit": return this.genLit(e.v, e.litKind);
-      case "name": return this.genName(e);
-      case "path": return this.genPath(e);
+      case "name": return this.lookup(e.name);
+      case "fnref": return this.fnByNode.get(e.node)!;
       case "unary": {
-        if (e.op === "*") return this.genExpr(e.expr);
-        if (e.op === "~") return `__bxor(${this.genExpr(e.expr)}, -1)`;
-        if (e.op === "-" && e.expr?.k !== "lit" && narrowInt(e._ty)) return this.fitInt(e._ty, "-", "0", this.genExpr(e.expr));
-        return `(${e.op}${this.genExpr(e.expr)})`;
+        const v = this.genExpr(e.expr);
+        if (e.op === "~") return `(-1 - ${v})`;
+        if (e.op === "-" && e.expr?.k !== "lit" && narrowInt(e._ty)) return this.fitInt(e._ty, "-", "0", v);
+        return `(${e.op}${v})`;
       }
-      case "ref": return this.genExpr(e.expr);
       case "cast": {
-        if (e._checked) { const t = fitTarget(typeStr(e.ty)), r = INT_RANGES[t]; return `__fit(${this.genExpr(e.expr)}, ${r.lo}, ${r.hi}, ${JSON.stringify(t)})`; }
+        const v = this.genExpr(e.expr), ty = typeStr(e.ty), t = fitTarget(ty), r = INT_RANGES[t];
+        if (e._checked) return `__fit(${v}, ${r.lo}, ${r.hi}, ${JSON.stringify(t)})`;
+        if (e.from === "same") return v;
+        if (e.from === "other") return `__disp(${v})`;
+        if (ty === "char") return `__char(${v})`;
+        if (e.from === "float") return `__nearest(${v}, ${r.lo}, ${r.hi})`;
+        if (e.from === "bool") return `(${v} ? 1 : 0)`;
+        // `+ 0`: an integer zero has no sign, a JS one may (`-4 % 2`)
+        if (!r) return `(${v} + 0)`;
         // Bit operators are exact on the whole ±2^53 range and stay in the JIT's integer path.
-        const to = family(e.expr?._ty ?? "unknown") === "int" ? narrowInt(typeStr(e.ty)) : null;
-        const suffix = ({ i32: " | 0", u32: " >>> 0", i16: " << 16 >> 16", u16: " & 65535", i8: " << 24 >> 24", u8: " & 255" } as Record<string, string>)[to ?? ""];
-        if (suffix) return `(${this.genExpr(e.expr)}${suffix})`;
-        return `__cast(${this.genExpr(e.expr)}, ${JSON.stringify(typeStr(e.ty))})`;
+        const n = e.from === "char" ? `${this.place(v)}.codePointAt(0)` : v;
+        const suffix = ({ i32: " | 0", u32: " >>> 0", i16: " << 16 >> 16", u16: " & 65535", i8: " << 24 >> 24", u8: " & 255" } as Record<string, string>)[ty];
+        return suffix ? `(${n}${suffix})` : e.from === "int" ? `__unsigned(${n})` : n;
       }
-      case "binary": {
-        const l = this.genExpr(e.l), r = this.genExpr(e.r);
-        const fl = family(e.l?._ty ?? "unknown"), fr = family(e.r?._ty ?? "unknown");
-        const prim = (f: string) => f === "int" || f === "float" || f === "bool" || f === "str" || f === "char";
-        const bothInt = fl === "int" && fr === "int";
-        const anyFloat = fl === "float" || fr === "float";
-        const simple = this.isSimple(e.l) && this.isSimple(e.r);
-        switch (e.op) {
-          case "&&": return `(!!(${l}) && !!(${r}))`;
-          case "||": return `(!!(${l}) || !!(${r}))`;
-          case "==": return prim(fl) && prim(fr) ? `(${l} === ${r})` : `__eq(${l}, ${r})`;
-          case "!=": return prim(fl) && prim(fr) ? `(${l} !== ${r})` : `!__eq(${l}, ${r})`;
-          case "/":
-            if (anyFloat && prim(fl) && prim(fr)) return `(${l} / ${r})`;
-            if (bothInt && simple) return `(${r} === 0 ? __div(${l}, ${r}) : Math.trunc(${l} / ${r}))`;
-            return `__div(${l}, ${r})`;
-          case "%":
-            if (anyFloat && prim(fl) && prim(fr)) return `(${l} % ${r})`;
-            if (bothInt && simple) return `(${r} === 0 ? __mod(${l}, ${r}) : ${l} % ${r})`;
-            return `__mod(${l}, ${r})`;
-          case "&": return `__band(${l}, ${r})`;
-          case "|": return `__bor(${l}, ${r})`;
-          case "^": return `__bxor(${l}, ${r})`;
-          case "<<": return narrowInt(e._ty) ? this.fitInt(e._ty, "<<", l, r) : `__shl(${l}, ${r})`;
-          case ">>": return narrowInt(e._ty) ? this.fitInt(e._ty, ">>", l, r) : `__shr(${l}, ${r})`;
-          default: return bothInt ? this.fitInt(e._ty, e.op, l, r) : `(${l} ${e.op} ${r})`;
-        }
-      }
-      case "assign": return this.genAssign(e);
+      case "binary": return this.genBinary(e);
+      case "assign": this.genAssign(e); return "null";
       case "call": return this.genCall(e);
       case "method": return this.genMethod(e);
-      case "field": {
-        const o = this.genExpr(e.obj);
-        if (/^\d+$/.test(e.name)) return `__elem(${o}, ${parseInt(e.name, 10)})`;
-        return `(${o})[${JSON.stringify(e.name)}]`;
-      }
+      case "field": return `${this.place(this.genExpr(e.obj))}${this.member(e.name)}`;
       case "index": {
-        const ot: string = e.obj?._ty ?? "unknown";
-        const o = this.genExpr(e.obj), ix = this.genExpr(e.idx);
-        if ((baseType(ot) === "Vec" || ot.startsWith("[")) && this.isSimple(e.obj) && this.isSimple(e.idx)) {
-          return `(${ix} >= 0 && ${ix} < ${o}.length ? ${o}[${ix}] : __idx(${o}, ${ix}))`;
-        }
-        return `__idx(${o}, ${ix})`;
+        const [o, i] = this.operands([e.obj, e.idx]);
+        return this.at(e.obj?._ty ?? "unknown", o, i);
       }
-      case "tuple": return `[${e.elems.map((x: any) => this.genExpr(x)).join(", ")}]`;
-      case "array": return `[${e.elems.map((x: any) => this.genExpr(x)).join(", ")}]`;
-      case "arrayrepeat": return `__repeat(${this.genExpr(e.elem)}, ${this.genExpr(e.count)})`;
-      case "range": return `__range(${e.lo ? this.genExpr(e.lo) : "0"}, ${e.hi ? this.genExpr(e.hi) : "-1"}, ${e.incl ? 1 : 0})`;
-      case "structlit": return this.genStructLit(e);
+      case "tuple": case "array": return `[${this.operands(e.elems).join(", ")}]`;
+      case "arrayrepeat": return `__repeat(${this.operands([e.elem, e.count]).join(", ")})`;
+      case "range": return `__range(${this.operands([e.lo, e.hi ?? raw("null")]).join(", ")}, ${e.incl ? 1 : 0})`;
+      case "struct": return `{$t: ${JSON.stringify(e.name)}${this.fields(e.fields)}}`;
+      case "variant": return e.fields ? `{$v: ${JSON.stringify(e.name)}, a: []${this.fields(e.fields)}}` : `{$v: ${JSON.stringify(e.name)}, a: [${this.operands(e.args).join(", ")}]}`;
       case "block": {
-        const savedLoops = this.loopStack;
-        void savedLoops;
-        const lines = this.genBlock(e, "return");
-        return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
-      }
-      case "if": return this.genIfExpr(e);
-      case "match": return this.genMatchExpr(e);
-      case "while": case "loop": case "for": {
-        const lines: string[] = [];
-        let resVar: string | null = null;
-        if (e.k === "loop") { resVar = this.temp(); lines.push(`let ${resVar} = null;`); }
-        lines.push(...this.genLoopStmt(e, resVar));
-        lines.push(`return ${resVar ?? "null"};`);
-        return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
-      }
-      case "closure": {
-        const savedCtx = this.fnCtxs;
-        this.fnCtxs = [];
-        const savedLoops = this.loopStack;
-        this.loopStack = [];
         this.pushScope();
-        const paramJs = (e.params ?? []).map((p: any, i: number) => this.declare(p.name === "_" ? `_${i}` : p.name));
-        let bodyStr: string;
-        if (e.body.k === "block") {
-          const lines = this.genBlock(e.body, "return");
-          lines.push(`return null;`);
-          bodyStr = `{\n${ind(lines, 1).join("\n")}\n}`;
-        } else {
-          bodyStr = `(${this.genExpr(e.body)})`;
-        }
+        for (const st of e.stmts) this.genStmt(st);
+        const v = e.tail ? this.genExpr(e.tail) : "null";
         this.popScope();
-        this.fnCtxs = savedCtx;
-        this.loopStack = savedLoops;
-        const closureAsync = this.bodyNeedsAsync(e.body);
-        return `((${closureAsync ? "async " : ""}${paramJs.join(", ")}) => ${bodyStr})`;
+        return v;
+      }
+      case "if": {
+        const c = this.genExpr(e.cond);
+        let a = "null", b = "null";
+        const before = this.lines(() => { a = this.genExpr(e.then); }), other = this.lines(() => { if (e.els) b = this.genExpr(e.els); });
+        if (!before.length && !other.length) return `(${c} ? ${a} : ${b})`;
+        const t = this.temp(), set = (x: any, js: string) => (x && info(x).never ? [] : [`${t} = ${js};`]);
+        this.put(`let ${t};`, `if (${c}) {`, ...ind([...before, ...set(e.then, a)]), "} else {", ...ind([...other, ...set(e.els, b)]), "}");
+        return t;
+      }
+      case "match": case "while": case "loop": case "for": {
+        const t = this.temp();
+        this.put(`let ${t};`);
+        this.into(e, { k: "set", js: t });
+        return t;
+      }
+      case "asyncblock": return `${this.genExpr({ ...e.fn, async: true })}()`;
+      case "closure": {
+        const saved = { loops: this.loopStack, fns: this.fnCtxs };
+        this.loopStack = [];
+        this.fnCtxs = [];
+        this.pushScope();
+        const params = e.params.map((p: any, i: number) => this.declare(p.name === "_" ? `_${i}` : p.name));
+        const body = this.lines(() => this.into(e.body, RETURN));
+        this.popScope();
+        this.loopStack = saved.loops;
+        this.fnCtxs = saved.fns;
+        const head = `${e.async || this.bodyNeedsAsync(e.body) ? "async " : ""}(${params.join(", ")}) => `;
+        return body.length === 1 && body[0].startsWith("return ") ? `(${head}(${body[0].slice(7, -1)}))` : `(${head}{\n${ind(body).join("\n")}\n})`;
       }
       case "macro": return this.genMacro(e);
-      case "prove": return "null";
-      case "try": return `__try(${this.genExpr(e.expr)})`;
+      case "debug": return "null";
+      case "try": {
+        const v = this.hold(this.genExpr(e.expr)), b = baseType(e.expr?._ty ?? "unknown");
+        this.put(`if (${b === "Result" ? `${v}.$v === "Err"` : b === "Option" ? `${v}.$v === "None"` : `${v}.$v === "Err" || ${v}.$v === "None"`}) return ${v};`);
+        return `${v}.a[0]`;
+      }
       case "await": return `(await ${this.genExpr(e.expr)})`;
-      case "asyncblock": {
-        const lines = this.genBlock(e.body, "return");
-        return `((async () => {\n${ind(lines, 1).join("\n")}\n})())`;
+      case "return": this.into(e.value ?? raw("null"), RETURN); return "null";
+      case "break": case "continue": {
+        const l = this.loopStack[this.loopStack.length - 1];
+        if (!l) throw new Error(`internal: ${e.k} outside a loop`);
+        if (e.k === "break" && l.dest) this.into(e.value ?? raw("null"), l.dest);
+        else if (e.value) this.into(e.value, DROP);
+        this.put(`${e.k} ${l.label};`);
+        return "null";
       }
-      case "return": return `__ret(${e.value ? this.genExpr(e.value) : "null"})`;
-      case "break": return `__ret(null)`;
-      case "continue": return `null`;
-      default: return "null";
+      default: throw new Error(`internal: the JS backend does not know \`${e.k}\``);
     }
   }
 
-  genIfLines(e: any, mode: "return" | "discard"): string[] {
-    const lines: string[] = [`if (${this.genExpr(e.cond)}) {`];
-    lines.push(...ind(this.genBlock(e.then, mode), 1));
-    if (!e.els) {
-      if (mode === "return") lines.push(`  return null;`);
-    } else if (e.els.k === "if") {
-      lines.push(`} else {`);
-      lines.push(...ind(this.genIfLines(e.els, mode), 1));
-    } else {
-      lines.push(`} else {`);
-      lines.push(...ind(this.genBlock(e.els, mode), 1));
+  /** Text that can stand before `.` or `[`. */
+  place(js: string): string { return /^[A-Za-z_$(\["]/.test(js) && !/^(async |await |function )/.test(js) ? js : `(${js})`; }
+  member(name: string): string { return /^\d+$/.test(name) ? `[${name}]` : /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? `.${name}` : `[${JSON.stringify(name)}]`; }
+  /** One element of a collection, with its bounds check in line for a `Vec`. */
+  at(ty: string, o: string, i: string): string {
+    if (!isVec(ty)) return `__idx(${o}, ${i})`;
+    if (!ATOM.test(o) || !ATOM.test(i)) {
+      if (!ATOM.test(o)) o = this.hold(o); else if (!ATOM.test(i) && !this.fixed.has(o) && !STABLE.test(o)) o = this.hold(o);
+      if (!ATOM.test(i)) i = this.hold(i);
     }
-    lines.push(`}`);
-    return lines;
+    return `(${i} >= 0 && ${i} < ${o}.length ? ${o}[${i}] : __idx(${o}, ${i}))`;
   }
 
-  genMatchLines(e: any, mode: "return" | "discard"): string[] {
-    const scrut = this.temp();
-    const matched = mode === "discard" ? this.temp() : null;
-    const lines: string[] = [`const ${scrut} = ${this.genExpr(e.scrut)};`];
-    if (matched) lines.push(`let ${matched} = false;`);
-    for (const arm of e.arms) {
-      for (const pat of arm.pats) {
-        this.pushScope();
-        const cond = this.genPatTest(pat, scrut);
-        const bindLines = this.bindPattern(pat, scrut);
-        const guardStr = arm.guard ? this.genExpr(arm.guard) : null;
-        const bodyLines: string[] = [];
-        if (mode === "return") {
-          if (arm.body.k === "block") bodyLines.push(...this.genBlock(arm.body, "return"));
-          else bodyLines.push(...this.genReturnFromExpr(arm.body));
-        } else {
-          if (arm.body.k === "block") bodyLines.push(...this.genBlock(arm.body, "discard"));
-          else bodyLines.push(`${this.genExpr(arm.body)};`);
-        }
-        this.popScope();
-        lines.push(matched ? `if (!${matched} && ${cond}) {` : `if (${cond}) {`);
-        lines.push(...ind(bindLines, 1));
-        if (guardStr) {
-          lines.push(`  if (${guardStr}) {`);
-          lines.push(...ind(bodyLines, 2));
-          if (matched) lines.push(`    ${matched} = true;`);
-          lines.push(`  }`);
-        } else {
-          lines.push(...ind(bodyLines, 1));
-          if (matched) lines.push(`  ${matched} = true;`);
-        }
-        lines.push(`}`);
-      }
+  genBinary(e: any): string {
+    if (e.op === "&&" || e.op === "||") {
+      const l = this.genExpr(e.l);
+      let r = "";
+      const before = this.lines(() => { r = this.genExpr(e.r); });
+      if (!before.length) return `(${l} ${e.op} ${r})`;
+      const t = this.temp();
+      this.put(`let ${t} = ${l};`, `if (${e.op === "&&" ? "" : "!"}${t}) {`, ...ind([...before, `${t} = ${r};`]), "}");
+      return t;
     }
-    if (matched) lines.push(`if (!${matched}) throw new Error("non-exhaustive match");`);
-    else lines.push(`throw new Error("non-exhaustive match");`);
-    return lines;
-  }
-
-  genIfExpr(e: any): string {
-    const thenSimple = !e.then.stmts?.length;
-    const elsSimple = !e.els || e.els.k === "if" || (e.els.k === "block" && !e.els.stmts?.length);
-    const cond = this.genExpr(e.cond);
-    if (thenSimple && elsSimple) {
-      const t = e.then.tail ? this.genExpr(e.then.tail) : "null";
-      const f = !e.els ? "null" : e.els.k === "if" ? this.genIfExpr(e.els) : e.els.tail ? this.genExpr(e.els.tail) : "null";
-      return `(${cond} ? ${t} : ${f})`;
+    const [l, r] = this.operands([e.l, e.r]);
+    const fl = family(e.l?._ty ?? "unknown"), fr = family(e.r?._ty ?? "unknown");
+    const prim = (f: string) => f === "int" || f === "float" || f === "bool" || f === "str" || f === "char";
+    const text = (f: string) => f === "str" || f === "char", both = prim(fl) && prim(fr);
+    const bothInt = fl === "int" && fr === "int", anyFloat = fl === "float" || fr === "float";
+    const zero = (helper: string, js: string) => (/^-?[1-9]\d*$/.test(r) ? js : ATOM.test(l) && ATOM.test(r) ? `(${r} === 0 ? ${helper}(${l}, ${r}) : ${js})` : `${helper}(${l}, ${r})`);
+    switch (e.op) {
+      case "==": return both ? `(${l} === ${r})` : `__eq(${l}, ${r})`;
+      case "!=": return both ? `(${l} !== ${r})` : `!__eq(${l}, ${r})`;
+      case "<": case "<=": case ">": case ">=": return text(fl) && text(fr) ? `(__cmpStr(${l}, ${r}) ${e.op} 0)` : `(${l} ${e.op} ${r})`;
+      case "/": return anyFloat && both ? `(${l} / ${r})` : bothInt ? zero("__div", `Math.trunc(${l} / ${r})`) : `__div(${l}, ${r})`;
+      case "%": return anyFloat && both ? `(${l} % ${r})` : bothInt ? zero("__mod", `(${l} % ${r})`) : `__mod(${l}, ${r})`;
+      case "&": return `__band(${l}, ${r})`;
+      case "|": return `__bor(${l}, ${r})`;
+      case "^": return `__bxor(${l}, ${r})`;
+      case "<<": return narrowInt(e._ty) ? this.fitInt(e._ty, "<<", l, r) : `__shl(${l}, ${r})`;
+      case ">>": return narrowInt(e._ty) ? this.fitInt(e._ty, ">>", l, r) : `__shr(${l}, ${r})`;
+      default: return bothInt ? this.fitInt(e._ty, e.op, l, r) : `(${l} ${e.op} ${r})`;
     }
-    void cond;
-    const lines = this.genIfLines(e, "return");
-    return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
   }
 
-  genMatchExpr(e: any): string {
-    const lines = this.genMatchLines(e, "return");
-    return `(() => {\n${ind(lines, 1).join("\n")}\n})()`;
-  }
-
-  genName(e: any): string {
-    const local = this.lookup(e.name);
-    if (local) return local;
-    if (this.checker.consts.has(e.name)) return this.constValueExpr(this.checker.consts.get(e.name).value);
-    const found = this.checker.findVariant ? this.checker.findVariant(e.name) : null;
-    if (found && (found.def.fields?.length ?? 0) === 0 && /^[A-Z]/.test(e.name)) return `__variant(${JSON.stringify(e.name)})`;
-    for (const [, vars] of this.checker.enums) {
-      const def = vars.get(e.name);
-      if (def && def.fields === null && !def.structFields) return `__variant(${JSON.stringify(e.name)})`;
-    }
-    const sdef = this.checker.structs.get(e.name);
-    if (sdef && !sdef.tupleFields && sdef.fields.size === 0) return `{$t: ${JSON.stringify(e.name)}}`;
-    const byBare = this.fnByBare.get(e.name);
-    if (byBare && (this.bareCounts.get(e.name) ?? 0) === 1) return byBare;
-    const builtins: Record<string, string> = { len: "__len", str: "__disp", int: "__toInt", float: "__toFloat" };
-    if (builtins[e.name]) return builtins[e.name];
-    return "null";
-  }
-
-  genPath(e: any): string {
-    const joined = e.parts.join("::");
-    if (this.checker.consts.has(joined)) return this.constValueExpr(this.checker.consts.get(joined).value);
-    const last = e.parts[e.parts.length - 1];
-    const found = this.checker.findVariant ? this.checker.findVariant(last) : null;
-    if (found && (found.def.fields?.length ?? 0) === 0) return `__variant(${JSON.stringify(last)})`;
-    for (const [, vars] of this.checker.enums) {
-      const def = vars.get(last);
-      if (def && def.fields === null && !def.structFields) return `__variant(${JSON.stringify(last)})`;
-    }
-    const q = this.fnByQualified.get(joined);
-    if (q) return q;
-    const bare = this.fnByBare.get(last);
-    if (bare && (this.bareCounts.get(last) ?? 0) === 1) return bare;
-    return "null";
-  }
-
-  genAssign(e: any): string {
-    const t = e.target;
-    const plain = e.op === "=";
-    const arith = (cur: string, val: string): string => {
+  genAssign(e: any) {
+    const t = e.target, plain = e.op === "=", ty = t._ty;
+    const next = (cur: string, val: string): string => {
       switch (e.op) {
-        case "=": return val;
-        case "+=": case "-=": case "*=":
-          return family(e.value?._ty ?? "unknown") === "int" ? this.fitInt(t._ty, e.op[0], cur, val) : `(${cur} ${e.op[0]} ${val})`;
-        case "/=": return `__div(${cur}, ${val})`;
-        case "%=": return `__mod(${cur}, ${val})`;
-        case "<<=": return narrowInt(t._ty) ? this.fitInt(t._ty, "<<", cur, val) : `__shl(${cur}, ${val})`;
-        case ">>=": return narrowInt(t._ty) ? this.fitInt(t._ty, ">>", cur, val) : `__shr(${cur}, ${val})`;
+        case "+=": case "-=": case "*=": return family(e.value?._ty ?? "unknown") === "int" ? this.fitInt(ty, e.op[0], cur, val) : `${cur} ${e.op[0]} ${val}`;
+        case "/=": return family(ty ?? "unknown") === "float" ? `${cur} / ${val}` : `__div(${cur}, ${val})`;
+        case "%=": return family(ty ?? "unknown") === "float" ? `${cur} % ${val}` : `__mod(${cur}, ${val})`;
+        case "<<=": return narrowInt(ty) ? this.fitInt(ty, "<<", cur, val) : `__shl(${cur}, ${val})`;
+        case ">>=": return narrowInt(ty) ? this.fitInt(ty, ">>", cur, val) : `__shr(${cur}, ${val})`;
         default: return val;
       }
     };
-    if (t.k === "name" || (t.k === "unary" && t.op === "*")) {
-      const name = t.k === "name" ? t.name : t.expr?.name;
-      const js = name ? this.lookup(name) : null;
-      const val = this.genExpr(e.value);
-      if (!js) return `(${val})`;
-      if (plain) return `(${js} = ${val})`;
-      return `(${js} = ${arith(js, val)})`;
-    }
-    if (t.k === "field") {
-      const o = this.genExpr(t.obj);
-      const val = this.genExpr(e.value);
-      if (/^\d+$/.test(t.name)) {
-        const idx = parseInt(t.name, 10);
-        if (plain) return `__setElem(${o}, ${idx}, ${val})`;
-        return `((__o, __v) => { __setElem(__o, ${idx}, ${arith(`__elem(__o, ${idx})`, "__v")}); return null; })(${o}, ${val})`;
+    /** `x op= v` reads `x` before it computes `v`. */
+    const update = (at: string) => { const [cur, val] = this.operands([raw(at), e.value]); return next(cur, val); };
+    if (t.k === "name") {
+      const js = this.lookup(t.name);
+      this.put(`${js} = ${plain ? this.genExpr(e.value) : update(js)};`);
+    } else if (t.k === "field") {
+      if (plain) {
+        const [o, v] = this.operands([t.obj, e.value]);
+        this.put(`${this.place(o)}${this.member(t.name)} = ${v};`);
+      } else {
+        const o = this.hold(this.genExpr(t.obj)), at = o + this.member(t.name);
+        this.put(`${at} = ${update(at)};`);
       }
-      if (plain) return `__setF(${o}, ${JSON.stringify(t.name)}, ${val})`;
-      return `((__o) => { __o[${JSON.stringify(t.name)}] = ${arith(`__o[${JSON.stringify(t.name)}]`, val)}; return null; })(${o})`;
-    }
-    if (t.k === "index") {
-      const o = this.genExpr(t.obj), idx = this.genExpr(t.idx), val = this.genExpr(e.value);
-      if (plain) return `__setIdx(${o}, ${idx}, ${val})`;
-      return `((__o, __i, __v) => { __setIdx(__o, __i, ${arith("__idx(__o, __i)", "__v")}); return null; })(${o}, ${idx}, ${val})`;
-    }
-    // destructuring assignment fallback: evaluate value, discard
-    return `(${this.genExpr(e.value)})`;
+    } else if (t.k === "index") {
+      const oty: string = t.obj?._ty ?? "unknown";
+      let [o, i, v] = plain ? this.operands([t.obj, t.idx, e.value]) : [...this.operands([t.obj, t.idx]), ""];
+      if (!isVec(oty) && plain) { this.put(`__setIdx(${o}, ${i}, ${v});`); return; }
+      o = this.hold(o); i = this.hold(i);
+      v = this.hold(plain ? v : update(this.at(oty, o, i)));
+      this.put(isVec(oty) ? `if (${i} >= 0 && ${i} < ${o}.length) ${o}[${i}] = ${v}; else __setIdx(${o}, ${i}, ${v});` : `__setIdx(${o}, ${i}, ${v});`);
+    } else throw new Error(`internal: assignment to \`${t.k}\``);
   }
 
-  genStructLit(e: any): string {
-    const name = e.path[e.path.length - 1];
-    const prefix = e.path.length > 1 ? e.path[e.path.length - 2] : null;
-    const byName = new Map(e.fields.map((f: any) => [f.name, f.value]));
-    if (prefix && this.checker.enums.has(prefix) && this.checker.enums.get(prefix).has(name)) {
-      const def = this.checker.enums.get(prefix).get(name);
-      const fieldNames: string[] = def.structFields ? [...def.structFields.keys()] : [];
-      const parts = fieldNames.map((fn_) => `${JSON.stringify(fn_)}: ${byName.has(fn_) ? this.genExpr(byName.get(fn_)) : "null"}`);
-      return `{$v: ${JSON.stringify(name)}, a: [], ${parts.join(", ")}}`;
-    }
-    const sdef = this.checker.structs.get(name);
-    if (!sdef) return `[${e.fields.map((f: any) => this.genExpr(f.value)).join(", ")}]`;
-    const fieldOrder: string[] = sdef.tupleFields ? sdef.tupleFields.map((_: any, i: number) => String(i)) : [...sdef.fields.keys()];
-    const parts = fieldOrder.map((fn_) => `${JSON.stringify(fn_)}: ${byName.has(fn_) ? this.genExpr(byName.get(fn_)) : "null"}`);
-    return `{$t: ${JSON.stringify(name)}${parts.length ? ", " : ""}${parts.join(", ")}}`;
+  fields(list: any[]): string {
+    const vs = this.operands(list.map((f) => f.value));
+    return vs.map((v, i) => `, ${JSON.stringify(list[i].name)}: ${v}`).join("");
   }
 
   genCall(e: any): string {
-    const f = e.f;
-    const argStrs = () => (e.args ?? []).map((a: any) => this.genExpr(a));
-    if (f.k === "name" || f.k === "path") {
-      const parts = f.k === "path" ? f.parts : [f.name];
-      const last = parts[parts.length - 1];
-      const prefix = parts.length > 1 ? parts[parts.length - 2] : null;
-      // local closure variable shadows everything
-      if (f.k === "name") {
-        const local = this.lookup(f.name);
-        if (local) return `(${local})(${argStrs().join(", ")})`;
-      }
-      // Map::new / Vec::new / String::new
-      if (last === "new" && prefix === "HashSet") return `new Set()`;
-      if (last === "new" && prefix === "Map") return `new Map()`;
-      if (last === "new" && prefix === "Vec") return `[]`;
-      if (last === "new" && prefix === "String") return `""`;
-      if (last === "with_capacity" && prefix === "Vec") return `__vecWithCapacity(${argStrs()[0] ?? "0"})`;
-      if (last === "with_capacity" && prefix === "Map") return `__mapWithCapacity(${argStrs()[0] ?? "0"})`;
-      if (last === "with_capacity" && prefix === "String") return `""`;
-      // variant constructors
-      if (["Some", "Ok", "Err", "None"].includes(last)) return `__variant(${JSON.stringify(last)}${e.args.length ? ", " + argStrs().join(", ") : ""})`;
-      if (prefix && this.checker.enums.has(prefix) && this.checker.enums.get(prefix).has(last)) {
-        return `__variant(${JSON.stringify(last)}${e.args.length ? ", " + argStrs().join(", ") : ""})`;
-      }
-      // tuple struct construction
-      const sdef = this.checker.structs.get(last);
-      if (sdef?.tupleFields) {
-        const parts2 = argStrs().map((a: string, i: number) => `${JSON.stringify(String(i))}: ${a}`);
-        return `{$t: ${JSON.stringify(last)}, ${parts2.join(", ")}}`;
-      }
-      if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
-        return `${this.fnByNode.get(e._sig.node)}(${argStrs().join(", ")})`;
-      }
-      if (f.k === "name") {
-        const b = this.genBuiltinCall(f.name, e);
-        if (b !== null) return b;
-      }
-      const q = this.fnByQualified.get(parts.join("::"));
-      if (q) return `${q}(${argStrs().join(", ")})`;
-      // indirect value call fallback
-      return `(${this.genExpr(f)})(${argStrs().join(", ")})`;
+    if (e._builtin) {
+      const js = this.genBuiltinCall(e.f.name, e);
+      if (js === null) throw new Error(`internal: the JS backend has no \`${e.f.name}\``);
+      return js;
     }
-    return `(${this.genExpr(f)})(${argStrs().join(", ")})`;
+    const fn = this.fnByNode.get(e._sig?.node);
+    if (fn) return `${fn}(${this.operands(e.args).join(", ")})`;
+    const [callee, ...args] = this.operands([e.f, ...e.args]);
+    return `${ATOM.test(callee) ? callee : `(${callee})`}(${args.join(", ")})`;
   }
 
   genBuiltinCall(name: string, e: any): string | null {
-    const args = (e.args ?? []).map((a: any) => this.genExpr(a));
+    const args = this.operands(e.args ?? []);
     switch (name) {
       case "len": return `__len(${args[0] ?? "null"})`;
       case "str": return `__disp(${args[0] ?? "null"})`;
@@ -3673,9 +3440,9 @@ class Transpiler {
       case "base64_decode": return `__b64Dec(${args[0] ?? '""'})`;
       case "gzip_b64": return `__gzipB64(${args[0] ?? '""'})`;
       case "gunzip_b64": return `__gunzipB64(${args[0] ?? '""'})`;
-      case "regex_test": return `(new RegExp(${args[0] ?? '""'})).test(${args[1] ?? '""'})`;
-      case "regex_find": return `(((${args[1] ?? '""'}).match(new RegExp(${args[0] ?? '""'})) || [""])[0])`;
-      case "regex_replace": return `(String(${args[1] ?? '""'}).replace(new RegExp(${args[0] ?? '""'}, "g"), String(${args[2] ?? '""'})))`;
+      case "regex_test": return `__reTest(${args.join(", ")})`;
+      case "regex_find": return `__reFind(${args.join(", ")})`;
+      case "regex_replace": return `__reReplace(${args.join(", ")})`;
       case "py_call": case "py_run": case "npm_call": {
         const { lang, fields } = FOREIGN[name];
         const c = foreignCommands(lang);
@@ -3720,6 +3487,7 @@ class Transpiler {
       case "pool_put": return `__poolPut(${args[0] ?? "null"}, ${args[1] ?? "null"})`;
       case "pool_size": return `__poolSize(${args[0] ?? "null"})`;
       case "set_new": return `new Set()`;
+      case "map_new": return `new Map()`;
       case "url_encode": return `__urlEncode(${args[0] ?? '""'})`;
       case "url_decode": return `__urlDecode(${args[0] ?? '""'})`;
       case "url_query_parse": return `__queryParse(${args[0] ?? '""'})`;
@@ -3844,10 +3612,13 @@ class Transpiler {
   }
 
   genMethod(e: any): string {
-    const obj = this.genExpr(e.obj);
-    const args = (e.args ?? []).map((a: any) => this.genExpr(a));
-    if (e._sig?.node && this.fnByNode.has(e._sig.node)) {
-      return `${this.fnByNode.get(e._sig.node)}(${[obj, ...args].join(", ")})`;
+    const [obj, ...args] = this.operands([e.obj, ...e.args]);
+    const fn = this.fnByNode.get(e._sig?.node);
+    if (fn) return `${fn}(${[obj, ...args].join(", ")})`;
+    if (e._dyn) {
+      const v = this.hold(obj);
+      this.chosen.add(e.name);
+      return `__m$${sanitize(e.name)}[${v}.$t](${[v, ...args].join(", ")})`;
     }
     const ot: string = e.obj?._ty ?? "unknown";
     const b = baseType(ot);
@@ -3873,20 +3644,7 @@ class Transpiler {
   }
 
   genMacro(e: any): string {
-    const argStrs = () => (e.args ?? []).map((a: any) => this.genExpr(a));
-    switch (e.name) {
-      case "println": return `__print(${argStrs().join(", ")})`;
-      case "print": return `__printRaw(${argStrs().join(", ")})`;
-      case "eprintln": return `__eprint(${argStrs().join(", ")})`;
-      case "eprint": return `__eprintRaw(${argStrs().join(", ")})`;
-      case "format": return `__fmt(${argStrs().join(", ")})`;
-      case "assert": return `__assert(${argStrs()[0] ?? "true"}, ${argStrs()[1] ?? '"assertion failed"'})`;
-      case "assert_eq": return `__assertEq(${argStrs()[0] ?? "null"}, ${argStrs()[1] ?? "null"}${e.args[2] ? ", " + argStrs()[2] : ""})`;
-      case "assert_ne": return `__assertNe(${argStrs()[0] ?? "null"}, ${argStrs()[1] ?? "null"}${e.args[2] ? ", " + argStrs()[2] : ""})`;
-      case "panic": case "todo": case "unreachable": return `__panic(${argStrs()[0] ?? JSON.stringify(e.name)})`;
-      case "vec": return `[${argStrs().join(", ")}]`;
-      case "dbg": return `__dbg(${argStrs()[0] ?? "null"})`;
-      default: return "null";
-    }
+    const fn = { println: "__print", print: "__printRaw", eprintln: "__eprint", eprint: "__eprintRaw", format: "__fmt" }[e.name as "print"];
+    return `${fn}(${this.operands(e.args).join(", ")})`;
   }
 }

@@ -16,7 +16,7 @@ export { I64_MAX, I64_MIN, INT_RANGES, type Interval };
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
 // version so a verifier fix is never masked by stale "proved" entries.
-export const VERIFY_CACHE_VERSION = 6;
+export const VERIFY_CACHE_VERSION = 7;
 
 export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; status: "proved" | "failed" | "unknown" }
 
@@ -42,13 +42,25 @@ export function typeStr(ty: any): string {
     default: return "unknown";
   }
 }
-export function baseType(t: string): string {
+/** `make(key)`, computed once per key. */
+function memo<V>(make: (key: string) => V): (key: string) => V {
+  const known = new Map<string, V>();
+  return (key) => {
+    let v = known.get(key);
+    if (v === undefined) {
+      if (known.size > 5000) known.clear(); // a daemon runs for days
+      known.set(key, (v = make(key)));
+    }
+    return v;
+  };
+}
+export const baseType = memo((t: string): string => {
   let s = t.trim();
   while (s.startsWith("&mut ") || s.startsWith("&")) s = s.replace(/^&mut\s|^&/, "").trim();
   const lt = s.indexOf("<");
   const base = (lt >= 0 ? s.slice(0, lt) : s).trim();
   return base.includes("::") ? base.split("::").pop()! : base;
-}
+});
 export function typeArgsOf(t: string): string[] {
   const s = t.trim().replace(/^&mut\s|^&/, "").trim();
   const lt = s.indexOf("<");
@@ -69,7 +81,8 @@ export function isUnknown(t: string): boolean {
   return !t || t === "unknown" || /^[A-Z]$/.test(t) || /^[A-Z][A-Za-z0-9]*$/.test(t) && !KNOWN_TYPES.has(t);
 }
 const KNOWN_TYPES = new Set(["Vec", "Option", "Result", "String", "Box", "String", "bool", "str", "char", "range", "Vec2", "Arena", "Pool", "HashSet", "Tcp", "TcpListener", "Udp", "Pg", "My", "Chan", "Thread", "Signal", "View", "Effect", "Event", "Query"]);
-export function family(t: string): "int" | "float" | "bool" | "str" | "char" | "unit" | "other" | "unknown" {
+type Family = "int" | "float" | "bool" | "str" | "char" | "unit" | "other" | "unknown";
+export const family = memo((t: string): Family => {
   const b = baseType(t);
   if (isUnknown(t) || t === "unknown") return "unknown";
   if (INT_FAMILY.has(b)) return "int";
@@ -79,7 +92,10 @@ export function family(t: string): "int" | "float" | "bool" | "str" | "char" | "
   if (b === "char") return "char";
   if (t === "()") return "unit";
   return "other";
-}
+});
+const familyBehindRef = memo((t: string) => family(t.replace(/^&mut\s+|^&/, "")));
+/** The family of the type written on `e`, a reference counts as what it points to. */
+export const plainFamily = (e: any): Family => familyBehindRef(String(e?._ty ?? "unknown"));
 export function substType(t: string, map: Map<string, string>): string {
   if (!map.size || !t) return t;
   let out = t;
@@ -88,10 +104,12 @@ export function substType(t: string, map: Map<string, string>): string {
 }
 
 interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string; async?: boolean }
+/** The type of the variable that `at` makes: what this pass found, or else what the type engine wrote on `at`. */
+const known = (ty: string, at: any): string => /\bunknown\b/.test(ty) && at._vt && at._vt !== "unknown" ? at._vt : ty;
 interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any; tainted?: boolean; secret?: boolean }
 
 /** The type engine decides these. The older pass below stays for moves, borrows, effects, taint and integer ranges. */
-const TYPE_CODES = new Set(["type-mismatch", "return-type", "operand-type", "cond-type", "branch-type", "arity", "unknown-name", "unknown-field", "unknown-function", "unknown-method", "unknown-struct", "unknown-variant", "missing-field", "non-exhaustive", "empty-match", "unreachable-arm", "contract-type", "ghost-type", "prove-type", "assert-type", "await-non-future"]);
+const TYPE_CODES = new Set(["type-mismatch", "return-type", "operand-type", "cond-type", "branch-type", "arity", "unknown-name", "unknown-field", "unknown-function", "unknown-method", "unknown-struct", "unknown-variant", "missing-field", "non-exhaustive", "empty-match", "unreachable-arm", "contract-type", "ghost-type", "prove-type", "assert-type", "await-non-future", "break-outside", "continue-outside"]);
 
 export class Checker {
   diags: Diag[] = [];
@@ -124,13 +142,16 @@ export class Checker {
     this._verifyOnly = false;
   }
   /** Hash of everything outside a function's own body that its proofs may rely on:
-   *  signatures, contracts, type definitions, ghost invariants, constants. */
+   *  signatures, contracts, type definitions, ghost invariants, constants, and which
+   *  module a function is in and what `use` names, since they decide what a name means. */
   registryFingerprint(): string {
     if (this._registryFp !== null) return this._registryFp;
-    const parts: string[] = [];
+    const parts: string[] = (this.program?.imports ?? []).map((u: any) => exprSig(u));
     const visit = (items: any[]) => {
       for (const item of items ?? []) {
-        if (item.k === "fn") parts.push(exprSig({ ...item, body: null }));
+        if (item._ns) parts.push(`in ${item._ns}`);
+        // types that are left out come from the bodies, so they have to be in the text
+        if (item.k === "fn") parts.push(exprSig({ ...item, body: null }), `${item._vt} ${(item.params ?? []).map((p: any) => p._vt).join()}`);
         else if (item.k === "impl") { parts.push(exprSig({ ...item, items: null })); visit(item.items); }
         else if (item.k === "mod") { parts.push("mod " + item.name + "{"); visit(item.inline); parts.push("}"); }
         else parts.push(exprSig(item));
@@ -242,8 +263,7 @@ export class Checker {
     // consts (including impl consts under Type::NAME)
     const regConst = (c: any, prefix?: string) => {
       const ty = c.ty ? this.resolveAlias(typeStr(c.ty)) : "unknown";
-      this.consts.set(c.name, { ty, value: c.value });
-      if (prefix) this.consts.set(`${prefix}::${c.name}`, { ty, value: c.value });
+      this.consts.set(prefix ? `${prefix}::${c.name}` : c.name, { ty, value: c.value });
     };
     for (const item of prog.items) if (item.k === "const") regConst(item);
 
@@ -342,12 +362,9 @@ export class Checker {
       if (!node.body) return;
       this.checkFn(node, owner);
     };
-    for (const item of this.program.items) {
-      if (item.k === "fn") checkFn(item, "");
-      else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && sub.body) checkFn(sub, baseType(typeStr(item.forType)));
-      else if (item.k === "mod" && item.inline) for (const sub of item.inline) if (sub.k === "fn" && sub.body) checkFn(sub, "");
-    }
-    for (const item of this.program.items) if (item.k === "const") {
+    // Constants first: their values are used while functions are checked.
+    const all = this.program.items.flatMap((item: any) => (item.k === "impl" || item.k === "trait" ? item.items : item.k === "mod" ? item.inline ?? [] : [item]));
+    for (const item of all) if (item.k === "const" && item.value) {
       const t = this.infer(item.value, item.ty ? typeStr(item.ty) : "unknown", [new Map()], this.fnCtx(item, "unknown", ""));
       item.value._ty = t;
       if (item.ty) {
@@ -356,6 +373,13 @@ export class Checker {
         delete item.value._fit;
         if (range && v !== null && (v < range.lo || v > range.hi) && item.value.k !== "lit") this.error(`constant \`${item.name}\` is ${v}, which does not fit in ${want}`, item.value.sp ?? item.sp, "literal-range");
       }
+      // `1 / 0` is wrong even if nothing uses the constant
+      if (item.value.k !== "lit") this.verifyFn({ k: "fn", name: item.name, params: [], body: item.value, sp: item.sp }, "");
+    }
+    for (const item of this.program.items) {
+      if (item.k === "fn") checkFn(item, "");
+      else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && sub.body) checkFn(sub, baseType(typeStr(item.forType)));
+      else if (item.k === "mod" && item.inline) for (const sub of item.inline) if (sub.k === "fn" && sub.body) checkFn(sub, "");
     }
     this.computeEffects();
     this.enforceEffects();
@@ -380,7 +404,7 @@ export class Checker {
           if (x._sig?.node) callees.add(x._sig.node);
         }
         for (const k in x) {
-          if (k === "_sig" || k === "sp") continue;
+          if (k === "sp" || k.charCodeAt(0) === 95) continue;
           const v = x[k];
           if (Array.isArray(v)) v.forEach(walk);
           else if (v && typeof v === "object") walk(v);
@@ -563,7 +587,7 @@ export class Checker {
   isCopyType(ty: string): boolean {
     const t = ty.trim();
     if (t.startsWith("&mut")) return false;
-    if (t.startsWith("&")) return true;
+    if (t.startsWith("&") || t === "never") return true;
     const bt0 = baseType(t);
     if (bt0 === "Signal" || bt0 === "Query" || bt0 === "Effect" || bt0 === "View" || bt0 === "Route" || bt0 === "Chan") return true;
     const f = family(t);
@@ -613,7 +637,7 @@ export class Checker {
   bindPattern(pat: any, ty: string, scopes: Map<string, VarInfo>[], sp: any, tainted = false) {
     const scope = scopes[scopes.length - 1];
     switch (pat.k) {
-      case "pname": scope.set(pat.name, { ty, mut: !!pat.mut, sp: pat.sp, tainted }); break;
+      case "pname": scope.set(pat.name, { ty: known(ty, pat), mut: !!pat.mut, sp: pat.sp, tainted }); break;
       case "pwild": break;
       case "pref": this.bindPattern(pat.inner, ty.replace(/^&mut\s|^&/, ""), scopes, sp, tainted); break;
       case "ptuple": {
@@ -622,7 +646,7 @@ export class Checker {
         break;
       }
       case "pstruct": {
-        const sname = baseType(pat.path[pat.path.length - 1] ?? ty);
+        const sname = pat._struct ?? baseType(pat.path[pat.path.length - 1] ?? ty);
         const sdef = this.structs.get(sname) ?? this.structs.get(baseType(ty));
         for (const f of pat.fields) {
           const ft = sdef?.fields.get(f.name) ?? "unknown";
@@ -646,7 +670,7 @@ export class Checker {
         // unit-variant patterns (None, Ok handled above) don't bind; others bind,
         // unless the name is a known unit variant of some enum and capitalized.
         if (found && /^[A-Z]/.test(pat.name) && (found.def.fields?.length ?? 0) === 0) break;
-        scope.set(pat.name, { ty, mut: false, sp: pat.sp, tainted });
+        scope.set(pat.name, { ty: known(ty, pat), mut: false, sp: pat.sp, tainted });
         break;
       }
       case "plit": case "prange": break;
@@ -691,12 +715,12 @@ export class Checker {
         if (v) v.used = true;
         if (v && v.moved) this.error("use of moved value: " + e.name, e.sp, "use-after-move");
         if (v) ty = v.ty;
-        else if (this.consts.has(e.name)) ty = this.consts.get(e.name)!.ty;
+        else if (e._const) ty = this.resolveAlias(typeStr(e._const.ty));
         else if (e.name === "true" || e.name === "false") ty = "bool";
         else if (this.findVariant(e.name)) {
           const f = this.findVariant(e.name)!;
           ty = f.enumName === "Option" ? "Option<unknown>" : f.enumName === "Result" ? "Result<unknown, unknown>" : f.enumName;
-        } else if (this.fns.has(e.name) || this.methodsHas(e.name)) { ty = "closure"; e._fnValue = this.fns.get(e.name); }
+        } else if (this.fns.has(e.name) || this.methodsHas(e.name)) ty = "closure";
         else if (["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "set_env", "now_iso", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "py_call", "py_run", "npm_call", "sleep_async", "http_get_async", "http_post_async", "serve_ws", "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close"].includes(e.name)) ty = "closure";
         else {
           this.error(`cannot find value \`${e.name}\` in this scope`, e.sp, "unknown-name");
@@ -707,20 +731,20 @@ export class Checker {
       case "path": {
         const last = e.parts[e.parts.length - 1];
         const prefix = e.parts.slice(0, -1).join("::");
-        if (this.consts.has(e.parts.join("::"))) ty = this.consts.get(e.parts.join("::"))!.ty;
+        if (e._const) ty = this.resolveAlias(typeStr(e._const.ty));
         else if (this.findVariant(last)) {
           const f = this.findVariant(last)!;
-          const pre = e.parts.length > 1 ? e.parts[e.parts.length - 2] : f.enumName;
+          const pre = e._enum ?? (e.parts.length > 1 ? e.parts[e.parts.length - 2] : f.enumName);
           const en = this.enums.get(pre) ? pre : f.enumName;
           ty = en === "Option" ? "Option<unknown>" : en === "Result" ? "Result<unknown, unknown>" : en;
-        } else if (this.fns.has(e.parts.join("::")) || this.fns.has(last)) { ty = "closure"; e._fnValue = this.fns.get(e.parts.join("::")) ?? this.fns.get(last); }
+        } else if (e._fn) ty = "closure";
         else if (prefix === "self" || prefix === "Self") ty = "unknown";
         else ty = "unknown";
         break;
       }
       case "unary": {
         const inner = this.infer(e.expr, "unknown", scopes, ctx);
-        if (e.op === "!") ty = family(inner) === "bool" || family(inner) === "unknown" ? inner === "unknown" ? "bool" : inner : inner;
+        if (e.op === "!") ty = inner === "unknown" && (e._not ?? "bool") === "bool" ? "bool" : inner;
         else if (e.op === "*") ty = inner.replace(/^&mut\s|^&/, "");
         else ty = inner;
         break;
@@ -813,7 +837,7 @@ export class Checker {
         ctx.loopDepth--;
         if (e.invariant) this.infer(e.invariant, "bool", scopes, ctx);
         if (e.decreases) this.infer(e.decreases, "unknown", scopes, ctx);
-        ty = "()";
+        ty = e.k === "loop" ? "unknown" : "()"; // the type engine knows what `break` gives
         break;
       }
       case "for": {
@@ -833,7 +857,7 @@ export class Checker {
       }
       case "closure": {
         const sc = new Map<string, VarInfo>();
-        for (const p of e.params) sc.set(p.name, { ty: p.ty ? typeStr(p.ty) : "unknown", mut: false });
+        for (const p of e.params) sc.set(p.name, { ty: known(p.ty ? typeStr(p.ty) : "unknown", p), mut: false });
         scopes.push(sc);
         ty = e.body.k === "block" ? this.inferBlock(e.body, "unknown", scopes, ctx) : this.infer(e.body, "unknown", scopes, ctx);
         scopes.pop();
@@ -1023,7 +1047,7 @@ export class Checker {
     if (e.value?.k === "name" && !(tgt.k === "name" && tgt.name === e.value.name)) this.markMoved(e.value, scopes);
     if (tgt.k === "name") {
       const tv = this.lookup(scopes, tgt.name);
-      if (tv) { tv.tainted = this.taintOf(e.value, scopes); tv.secret = this.secretOf(e.value, scopes); }
+      if (tv) { tv.tainted = this.taintOf(e.value, scopes); tv.secret = this.secretOf(e.value, scopes); if (e.op === "=") tv.moved = false; }
     }
     return "()";
   }
@@ -1081,7 +1105,7 @@ export class Checker {
     if (f.k === "closure") {
       const argTys = e.args.map((a: any) => { const t = this.infer(a, "unknown", scopes, ctx); this.markMoved(a, scopes); return t; });
       const sc = new Map<string, VarInfo>();
-      f.params.forEach((p: any, i: number) => sc.set(p.name, { ty: p.ty ? typeStr(p.ty) : argTys[i] ?? "unknown", mut: false }));
+      f.params.forEach((p: any, i: number) => sc.set(p.name, { ty: known(p.ty ? typeStr(p.ty) : argTys[i] ?? "unknown", p), mut: false }));
       scopes.push(sc);
       const bt = f.body.k === "block" ? this.inferBlock(f.body, "unknown", scopes, ctx) : this.infer(f.body, "unknown", scopes, ctx);
       scopes.pop();
@@ -1096,7 +1120,7 @@ export class Checker {
     else if (f.k === "path") {
       calleeName = f.parts.join("::");
       variantName = f.parts[f.parts.length - 1];
-      variantPrefix = f.parts.length > 1 ? f.parts[f.parts.length - 2] : null;
+      variantPrefix = e._enum ?? (f.parts.length > 1 ? f.parts[f.parts.length - 2] : null);
     }
     // enum variant constructors (Some/Ok/Err, Enum::Variant)
     if (variantName && (variantName === "Some" || variantName === "Ok" || variantName === "Err" || variantName === "None")) {
@@ -1528,7 +1552,7 @@ export class Checker {
   inferLambdaWith(closure: any, paramTys: string[], scopes: Map<string, VarInfo>[], ctx: any): string {
     if (closure.k !== "closure") { this.infer(closure, "unknown", scopes, ctx); return "unknown"; }
     const sc = new Map<string, VarInfo>();
-    closure.params.forEach((p: any, i: number) => sc.set(p.name, { ty: p.ty ? typeStr(p.ty) : paramTys[i] ?? "unknown", mut: false }));
+    closure.params.forEach((p: any, i: number) => sc.set(p.name, { ty: known(p.ty ? typeStr(p.ty) : paramTys[i] ?? "unknown", p), mut: false }));
     scopes.push(sc);
     const bt = closure.body.k === "block" ? this.inferBlock(closure.body, "unknown", scopes, ctx) : this.infer(closure.body, "unknown", scopes, ctx);
     scopes.pop();
@@ -1547,7 +1571,7 @@ export class Checker {
     const args = e.args ?? [];
     // inherent / trait methods on known types
     const table = this.methods.get(b);
-    let sig: Sig | undefined = e._sig ?? table?.get(name);
+    let sig: Sig | undefined = e._sig ?? e._dyn ?? table?.get(name);
     if (!sig) {
       // trait default methods
       for (const tname of this.traitImpls.get(b) ?? []) {
@@ -1566,8 +1590,7 @@ export class Checker {
       });
       const expN = sig.params.filter((p: any) => !p.selfKind).length;
       if (args.length !== expN) this.error(`method \`${name}\` takes ${expN} argument${expN === 1 ? "" : "s"} but ${args.length} supplied`, e.sp, "arity");
-      e._sig = sig;
-      e._owner = b;
+      if (!e._dyn) e._sig = sig;
       const r = this.substFromSig(sig, argTys, ot);
       return sig.async ? `Future<${r}>` : r;
     }
@@ -1743,9 +1766,9 @@ export class Checker {
   }
 
   inferStructLit(e: any, scopes: Map<string, VarInfo>[], ctx: any): string {
-    const name = e.path[e.path.length - 1];
+    const name = e._struct ?? e.path[e.path.length - 1];
     // enum struct-variant literal: Enum::Variant { ... }
-    const prefix0 = e.path.length > 1 ? e.path[e.path.length - 2] : null;
+    const prefix0 = e._enum ?? null;
     if (prefix0 && this.enums.has(prefix0) && this.enums.get(prefix0)!.has(name)) {
       const def = this.enums.get(prefix0)!.get(name)!;
       const seen0 = new Set<string>();
@@ -1764,7 +1787,6 @@ export class Checker {
       for (const fname of def.structFields?.keys() ?? []) {
         if (!seen0.has(fname)) this.error(`missing field \`${fname}\` in \`${prefix0}::${name}\` literal`, e.sp, "missing-field");
       }
-      e._structName = name;
       return prefix0;
     }
     const sdef = this.structs.get(name);
@@ -1793,7 +1815,6 @@ export class Checker {
     for (const fname of sdef.fields.keys()) {
       if (!seen.has(fname)) this.error(`missing field \`${fname}\` in \`${name}\` literal`, e.sp, "missing-field");
     }
-    e._structName = name;
     return name;
   }
 
@@ -1824,6 +1845,7 @@ export class Checker {
           }
         }
         st._ty = bindTy;
+        if (it === "never") diverges = true;
       } else if (st.k === "exprstmt") {
         const et = this.infer(st.expr, "unknown", scopes, ctx);
         if (et === "never") diverges = true;
@@ -1845,11 +1867,11 @@ export class Checker {
   }
 
   unify(a: string, b: string, e: any): string {
-    if (a === "unknown") return b;
-    if (b === "unknown") return a;
     if (a === b) return a;
     if (a === "never") return b;
     if (b === "never") return a;
+    if (a === "unknown") return b;
+    if (b === "unknown") return a;
     const fa = family(a), fb = family(b);
     if (fa === "int" && fb === "int") return "i64";
     if (fa === "float" && fb === "float") return "f64";
@@ -1870,14 +1892,15 @@ export class Checker {
     const tt = this.inferBlock(e.then, expected, scopes, ctx);
     const thenSnap = this.cloneScopes(scopes);
     this.restoreScopes(scopes, snap0);
+    // what a branch moves matters only if the code after the `if` can follow it
     if (!e.els) {
-      this.mergeMoved(scopes, [thenSnap]);
-      return expected !== "unknown" ? expected : tt;
+      if (tt !== "never") this.mergeMoved(scopes, [thenSnap]);
+      return "()";
     }
     const et = e.els.k === "if" ? this.infer(e.els, expected, scopes, ctx) : this.inferBlock(e.els, expected, scopes, ctx);
     const elseSnap = this.cloneScopes(scopes);
     this.restoreScopes(scopes, snap0);
-    this.mergeMoved(scopes, [thenSnap, elseSnap]);
+    this.mergeMoved(scopes, [...(tt === "never" ? [] : [thenSnap]), ...(et === "never" ? [] : [elseSnap])]);
     const u = this.unify(tt, et, e);
     return expected !== "unknown" && family(expected) !== "unknown" ? this.typesCompatible(expected, u) ? expected : u : u;
   }
@@ -1886,7 +1909,7 @@ export class Checker {
     const st = this.infer(e.scrut, "unknown", scopes, ctx);
     const matchSnap0 = this.cloneScopes(scopes);
     const matchSnaps: Map<string, VarInfo>[][] = [];
-    let result = "unknown";
+    let result = e.arms.length ? "never" : "unknown";
     let hasWild = false;
     const covered = new Set<string>();
     for (const arm of e.arms) {
@@ -1916,9 +1939,9 @@ export class Checker {
       }
       const bt = arm.body.k === "block" ? this.inferBlock(arm.body, expected, scopes, ctx) : this.infer(arm.body, expected, scopes, ctx);
       scopes.pop();
-      matchSnaps.push(this.cloneScopes(scopes));
+      if (bt !== "never") matchSnaps.push(this.cloneScopes(scopes));
       this.restoreScopes(scopes, matchSnap0);
-      result = result === "unknown" ? bt : this.unify(result, bt, arm.body);
+      result = this.unify(result, bt, arm.body);
     }
     const b = baseType(st);
     if (this.enums.has(b) && !hasWild) {
@@ -1951,7 +1974,7 @@ export class Checker {
   }
 
   inferMacro(e: any, expected: string, scopes: Map<string, VarInfo>[], ctx: any): string {
-    const name = e.name;
+    const name = e.name.replace(/^debug_assert/, "assert");
     if (name === "println" || name === "print" || name === "eprintln" || name === "eprint") {
       e.args.forEach((a: any, i: number) => {
         this.infer(a, i === 0 ? "str" : "unknown", scopes, ctx);
@@ -1973,7 +1996,7 @@ export class Checker {
       e.args.slice(1).forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
       return "()";
     }
-    if (name === "panic" || name === "todo" || name === "unreachable") {
+    if (["panic", "todo", "unreachable", "unimplemented"].includes(name)) {
       e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx));
       return "never";
     }
@@ -2000,33 +2023,52 @@ export class Checker {
   }
 
   // ================= verification (interval analysis) =================
-  constEval(e: any, seen = new Set<string>()): number | null {
+  /** The value of a constant expression, computed as the program would; null when that is not certain. */
+  constEval(e: any, busy = new Set<any>()): number | null {
     if (!e) return null;
-    if (e.k === "lit" && (e.litKind === "int" || e.litKind === "float")) return e.v;
-    if (e.k === "unary" && e.op === "-") { const v = this.constEval(e.expr, seen); return v === null ? null : -v; }
-    if (e.k === "name" && this.consts.has(e.name) && !seen.has(e.name)) {
-      seen.add(e.name);
-      return this.constEval(this.consts.get(e.name)!.value, seen);
-    }
-    if (e.k === "binary") {
-      const a = this.constEval(e.l, seen), b = this.constEval(e.r, seen);
-      if (a === null || b === null) return null;
-      switch (e.op) {
-        case "+": return a + b; case "-": return a - b; case "*": return a * b;
-        case "/": return b === 0 ? null : Math.trunc(a / b);
-        case "%": return b === 0 ? null : a % b;
-        case "<<": { if (b < 0 || b > 62 || !Number.isSafeInteger(a)) return null; const r = a * 2 ** b; return Number.isSafeInteger(r) ? r : null; }
-        case ">>": return b >= 0 && b <= 62 ? Math.floor(a / 2 ** b) : null;
-        case "&": case "|": case "^": {
-          if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return null;
-          const r = e.op === "&" ? BigInt(a) & BigInt(b) : e.op === "|" ? BigInt(a) | BigInt(b) : BigInt(a) ^ BigInt(b);
-          const n = Number(r);
-          return Number.isSafeInteger(n) ? n : null;
+    const exact = (v: number) => (Number.isInteger(v) && Number.isSafeInteger(v) ? v : null);
+    switch (e.k) {
+      case "lit": return e.litKind === "int" || e.litKind === "float" ? e.v : null;
+      case "name": case "path": {
+        const c = e._const;
+        if (!c || busy.has(c)) return null;
+        busy.add(c);
+        const v = this.constEval(c.value, busy);
+        busy.delete(c);
+        return v;
+      }
+      case "unary": {
+        const flips = flipped(e), v = e.op === "-" || flips !== null ? this.constEval(e.expr, busy) : null;
+        if (v === null) return null;
+        return flips !== null ? exact(flips - v) : v === 0 && family(e._ty ?? "") !== "float" ? 0 : -v;
+      }
+      case "cast": {
+        const v = this.constEval(e.expr, busy), to = this.resolveAlias(typeStr(e.ty)), range = INT_RANGES[to];
+        if (v === null) return null;
+        if (family(to) === "float") return to === "f32" ? null : v;
+        const whole = Math.trunc(v);
+        return range && whole >= range.lo && whole <= range.hi ? exact(whole + 0) : null;
+      }
+      case "binary": {
+        const a = this.constEval(e.l, busy), b = this.constEval(e.r, busy);
+        if (a === null || b === null) return null;
+        const fl = family(e.l._ty ?? "unknown"), fr = family(e.r._ty ?? "unknown");
+        if (fl === "float" && fr === "float") return e.op === "+" ? a + b : e.op === "-" ? a - b : e.op === "*" ? a * b : e.op === "/" && b !== 0 ? a / b : null;
+        if (fl !== "int" || fr !== "int") return null;
+        switch (e.op) {
+          case "+": return exact(a + b);
+          case "-": return exact(a - b);
+          case "*": return exact(a * b);
+          case "/": return b === 0 ? null : exact(Math.trunc(a / b) + 0);
+          case "%": return b === 0 ? null : exact((a % b) + 0);
+          case "<<": return b < 0 || b > 62 ? null : exact(a * 2 ** b);
+          case ">>": return b < 0 || b > 62 ? null : exact(Math.floor(a / 2 ** b));
+          case "&": return exact(Number(BigInt(a) & BigInt(b)));
+          case "|": return exact(Number(BigInt(a) | BigInt(b)));
+          case "^": return exact(Number(BigInt(a) ^ BigInt(b)));
         }
       }
     }
-    if (e.k === "cast") return this.constEval(e.expr, seen);
-    if (e.k === "paren") return this.constEval(e.expr, seen);
     return null;
   }
 
@@ -2070,30 +2112,23 @@ export class Checker {
     if (!e) return W;
     switch (e.k) {
       case "lit": {
-        if (e.litKind === "int" || e.litKind === "float") return { lo: e.v, hi: e.v };
-        if (e.litKind === "str") return { lo: e.v.length, hi: e.v.length };
-        return W;
+        return (e.litKind === "int" || e.litKind === "float") && Number.isFinite(e.v) ? { lo: e.v, hi: e.v } : W;
       }
-      case "name": {
-        if (e.name === "result") return env.get("result") ?? W;
-        // locals shadow constants
-        const local = env.get(e.name);
-        if (local) return local;
-        const cv = this.constEval(e);
-        return cv !== null ? { lo: cv, hi: cv } : W;
+      case "name": case "path": {
+        const cv = e._const ? this.constEval(e) : null;
+        return cv !== null ? { lo: cv, hi: cv } : (e.k === "name" && env.get(varId(e))) || W;
       }
       case "unary": {
         const x = this.evalInterval(e.expr, env, lenMap, excl);
+        const flips = flipped(e);
         if (e.op === "-") return { lo: -x.hi, hi: -x.lo };
-        if (e.op === "!") return { lo: 0, hi: 1 };
         if (e.op === "*") return x;
-        return W;
+        return flips === null ? W : { lo: flips - x.hi, hi: flips - x.lo };
       }
       case "cast": {
         const x = this.evalInterval(e.expr, env, lenMap, excl);
-        const tname = baseType(typeStr(e.ty));
-        const range = INT_RANGES[tname];
-        if (!range) return x;
+        const to = this.resolveAlias(typeStr(e.ty)), range = INT_RANGES[to];
+        if (!range) return to === "f64" ? x : W;
         // int casts truncate, then wrap: outside the target range nothing is known but the range itself
         const lo = Math.trunc(x.lo), hi = Math.trunc(x.hi);
         return lo >= range.lo && hi <= range.hi ? { lo, hi } : { ...range };
@@ -2105,22 +2140,24 @@ export class Checker {
           case "+": return { lo: a.lo + b.lo, hi: a.hi + b.hi };
           case "-": return { lo: a.lo - b.hi, hi: a.hi - b.lo };
           case "*": {
-            const ps = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi].filter((x) => !Number.isNaN(x));
-            if (!ps.length) return W;
+            const all = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi], ps = all.filter((x) => !Number.isNaN(x));
+            if (!ps.length || (ps.length < all.length && !isInt(e))) return W; // 0.0 * infinity is NaN
             return { lo: Math.min(...ps), hi: Math.max(...ps) };
           }
           case "/": {
             if (b.lo > 0 || b.hi < 0) {
-              const qs = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi];
-              return { lo: Math.floor(Math.min(...qs)), hi: Math.ceil(Math.max(...qs)) };
+              const qs = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi], lo = Math.min(...qs), hi = Math.max(...qs);
+              return isInt(e) ? { lo: Math.trunc(lo), hi: Math.trunc(hi) } : { lo, hi };
             }
             return W;
           }
           case "%": {
             if (a.lo === a.hi && b.lo === b.hi && b.lo !== 0) return { lo: a.lo % b.lo, hi: a.lo % b.lo };
             if (b.lo > 0 || b.hi < 0) {
-              const m = Math.max(Math.abs(b.lo), Math.abs(b.hi));
-              return a.lo >= 0 ? { lo: 0, hi: m - 1 } : { lo: -(m - 1), hi: m - 1 };
+              // the sign of the left side, smaller than the right side, and never further from zero than the left side
+              const m = Math.max(Math.abs(b.lo), Math.abs(b.hi)) - (isInt(e) ? 1 : 0);
+              if (!isInt(e) && !(Number.isFinite(a.lo) && Number.isFinite(a.hi))) return W;
+              return { lo: a.lo >= 0 ? 0 : Math.max(-m, a.lo), hi: a.hi <= 0 ? 0 : Math.min(m, a.hi) };
             }
             return W;
           }
@@ -2147,42 +2184,29 @@ export class Checker {
           default: return { lo: 0, hi: 1 };
         }
       }
-      case "call": {
-        if (e.f.k === "name") {
-          if (e.f.name === "len" && e.args[0]) {
-            if (exprLenKey(e.args[0]) !== null) return lenMap.get(exprLenKey(e.args[0])!) ?? { lo: 0, hi: Infinity };
-            if (e.args[0].k === "array") return { lo: e.args[0].elems.length, hi: e.args[0].elems.length };
-            if (e.args[0].k === "lit" && e.args[0].litKind === "str") return { lo: e.args[0].v.length, hi: e.args[0].v.length };
+      case "call": case "method": {
+        const args: any[] = e.k === "method" ? [e.obj, ...e.args] : e.args, x = args[0];
+        switch (builtinOf(e)) {
+          case "len": {
+            const n = exprLenKey(x) === null ? fixedLen(x) : null;
+            return n !== null ? { lo: n, hi: n } : lenMap.get(exprLenKey(x) ?? "") ?? { lo: 0, hi: Infinity };
           }
-          if (e.f.name === "abs" && e.args[0]) {
-            const x = this.evalInterval(e.args[0], env, lenMap, excl);
-            return x.lo >= 0 ? x : x.hi <= 0 ? { lo: -x.hi, hi: -x.lo } : { lo: 0, hi: Math.max(Math.abs(x.lo), Math.abs(x.hi)) };
+          case "abs": {
+            const v = this.evalInterval(x, env, lenMap, excl);
+            if (!isInt(x) && noBounds(v)) return W;
+            return v.lo >= 0 ? v : v.hi <= 0 ? { lo: -v.hi, hi: -v.lo } : { lo: 0, hi: Math.max(-v.lo, v.hi) };
           }
-          if ((e.f.name === "min" || e.f.name === "max") && e.args.length >= 2) {
-            // min/max are variadic: fold over ALL arguments, not only the first two.
-            const ivs = e.args.map((a: any) => this.evalInterval(a, env, lenMap, excl));
-            if (ivs.some((x: Interval) => Number.isNaN(x.lo) || Number.isNaN(x.hi))) return W;
-            const pick = e.f.name === "min" ? Math.min : Math.max;
-            return { lo: pick(...ivs.map((x: Interval) => x.lo)), hi: pick(...ivs.map((x: Interval) => x.hi)) };
+          case "min": case "max": {
+            if (args.length < 2) return W;
+            const ivs = args.map((a) => this.evalInterval(a, env, lenMap, excl));
+            if (ivs.some((v, i) => Number.isNaN(v.lo) || Number.isNaN(v.hi) || (!isInt(args[i]) && noBounds(v)))) return W;
+            const pick = builtinOf(e) === "min" ? Math.min : Math.max;
+            return { lo: pick(...ivs.map((v) => v.lo)), hi: pick(...ivs.map((v) => v.hi)) };
           }
+          default: return W;
         }
-        return W;
       }
-      case "method": {
-        if (e.name === "len") {
-          if (exprLenKey(e.obj) !== null) return lenMap.get(exprLenKey(e.obj)!) ?? { lo: 0, hi: Infinity };
-          if (e.obj.k === "array") return { lo: e.obj.elems.length, hi: e.obj.elems.length };
-          if (e.obj.k === "lit") return { lo: String(e.obj.v).length, hi: String(e.obj.v).length };
-        }
-        if (e.name === "abs") return this.evalInterval({ k: "call", f: { k: "name", name: "abs" }, args: [e.obj] }, env, lenMap, excl);
-        return W;
-      }
-      case "field": {
-        if (e.name === "old" || e.name === "now" || e.name === "new") return this.evalInterval(e.obj, env, lenMap, excl);
-        if (e.obj.k === "name" && e.obj.name === "self") return W;
-        const base = this.evalInterval(e.obj, env, lenMap, excl);
-        return base;
-      }
+      case "field": return e._whole ? this.evalInterval(e.obj, env, lenMap, excl) : W;
       case "index": {
         // elements of a known constant array
         if (e.obj.k === "array") {
@@ -2225,7 +2249,7 @@ export class Checker {
         if (rel !== null) return rel;
         const a = this.evalInterval(e.l, env, lenMap, excl);
         const b = this.evalInterval(e.r, env, lenMap, excl);
-        const c = cmpInterval(e.op, a, b, e.l, e.r, excl, this);
+        const c = cmpInterval(e.op, a, b, e.l, e.r, excl);
         if (c !== null) return c;
         return this.symbolicCmp(e.op, e.l, e.r, env, lenMap, excl);
       }
@@ -2237,7 +2261,7 @@ export class Checker {
     }
     if (e.k === "lit" && e.litKind === "bool") return e.v;
     if (e.k === "name") {
-      const iv = env.get(e.name);
+      const iv = env.get(varId(e));
       if (iv && iv.lo === iv.hi) return iv.lo !== 0;
       return null;
     }
@@ -2253,7 +2277,7 @@ export class Checker {
   // then bound the difference with per-atom intervals. Sound over-approximation:
   // it only upgrades `unknown` answers from interval arithmetic (it catches
   // cancellation identities such as a + b - b == a that intervals lose).
-  // Integer-only: float literals or float-typed sides bail out (rounding).
+  // Integers only: floats round.
   isPureForAtom(e: any): boolean {
     if (!e || typeof e !== "object") return true;
     if (Array.isArray(e)) return e.every((x) => this.isPureForAtom(x));
@@ -2265,12 +2289,8 @@ export class Checker {
       case "index": return this.isPureForAtom(e.obj) && this.isPureForAtom(e.idx);
       case "field": return this.isPureForAtom(e.obj);
       case "cast": return this.isPureForAtom(e.expr);
-      case "call": {
-        const nm = e.f?.k === "name" ? e.f.name : null;
-        return (nm === "len" || nm === "abs" || nm === "min" || nm === "max") && (e.args ?? []).every((a: any) => this.isPureForAtom(a));
-      }
-      case "method":
-        return (e.name === "len" || e.name === "abs") && this.isPureForAtom(e.obj) && (e.args ?? []).every((a: any) => this.isPureForAtom(a));
+      case "call": case "method":
+        return PURE_NUMERIC.has(builtinOf(e)!) && (e.k === "call" || this.isPureForAtom(e.obj)) && e.args.every((a: any) => this.isPureForAtom(a));
       default:
         return false;
     }
@@ -2289,7 +2309,7 @@ export class Checker {
   linForm(e: any): { c: number; terms: Map<string, number>; atoms: Map<string, any> } | null {
     if (!e || typeof e !== "object") return null;
     if (e.k === "name") {
-      const key = "v:" + e.name;
+      const key = "v:" + varId(e);
       return { c: 0, terms: new Map([[key, 1]]), atoms: new Map([[key, e]]) };
     }
     if (e.k === "lit" && (e.litKind === "int" || e.litKind === "num") && Number.isSafeInteger(e.v)) {
@@ -2349,7 +2369,7 @@ export class Checker {
         if (bConst) return scale(A, B.c);
       }
     }
-    if ((e.k === "call" && e.f?.k === "name" && e.f.name === "len") || (e.k === "method" && e.name === "len")) {
+    if (builtinOf(e) === "len") {
       const target = e.k === "call" ? e.args[0] : e.obj;
       const key = "len:" + (exprLenKey(target) ?? exprSig(target));
       return { c: 0, terms: new Map([[key, 1]]), atoms: new Map([[key, e]]) };
@@ -2360,17 +2380,7 @@ export class Checker {
   }
 
   symbolicCmp(op: string, l: any, r: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Tri {
-    const hasFloatLit = (x: any): boolean => {
-      if (!x || typeof x !== "object") return false;
-      if (Array.isArray(x)) return x.some(hasFloatLit);
-      if (x.k === "lit" && x.litKind === "float") return true;
-      return Object.entries(x).some(([k, v]) => k !== "_ty" && k !== "sp" && (typeof v === "object" ? hasFloatLit(v) : false));
-    };
-    if (hasFloatLit(l) || hasFloatLit(r)) return null;
-    for (const side of [l, r]) {
-      const ty = (side as any)?._ty;
-      if (typeof ty === "string" && family(ty) === "float") return null;
-    }
+    if (!isInt(l) || !isInt(r)) return null;
     // Safe bounds are exact safe integers or infinities; anything else (NaN or
     // a rounded value past 2^53) aborts the proof instead of risking unsoundness.
     const safeBound = (x: number): boolean => x === Infinity || x === -Infinity || Number.isSafeInteger(x);
@@ -2441,7 +2451,15 @@ export function collectCheckableFns(program: any): { node: any; owner: string }[
 
 export type Tri = boolean | null;
 
-function cmpInterval(op: string, a: Interval, b: Interval, le: any, re: any, excl: Map<string, Set<number>>, checker: Checker): Tri {
+/** Nothing is known about the value; if it is a float it may even be NaN. */
+const noBounds = (v: Interval) => v.lo === -Infinity && v.hi === Infinity;
+/** The length of a value that is written out in the program. */
+export function fixedLen(e: any): number | null {
+  if (e?.k === "array") return e.elems.length;
+  if (e?.k === "macro" && e.name === "vec") return e.args.length;
+  return e?.k === "lit" && e.litKind === "str" ? [...e.v].length : null;
+}
+function cmpInterval(op: string, a: Interval, b: Interval, le: any, re: any, excl: Map<string, Set<number>>): Tri {
   switch (op) {
     case "<": return a.hi < b.lo ? true : a.lo >= b.hi ? false : null;
     case "<=": return a.hi <= b.lo ? true : a.lo > b.hi ? false : null;
@@ -2525,9 +2543,28 @@ export function parseEffectsAttr(attrs: string[]): string[] | null {
   }
   return null;
 }
+/** `m` when `e` flips the bits of an integer (`!x`, `~x`): the result is `m - x`. */
+const flipped = (e: any): number | null => (!e._not || e._not === "bool" ? null : e._not === "bits" ? -1 : +e._not);
+/** One name for one variable: `x` and an `x` that shadows it are different. */
+export const varId = (e: any): string => e._vn ?? (e._const ? `::${e.name}` : e.name);
+/** The built-in function or method that a call runs; null when it runs a function of the program or a closure. */
+export function builtinOf(e: any): string | null {
+  if (!e || e._sig || e._dyn) return null;
+  if (e.k === "method") return e.name;
+  return e.k === "call" && e.f?.k === "name" && e.f._vn === undefined ? e.f.name : null;
+}
+export function isInt(e: any): boolean {
+  if (e?.k === "lit") return e.litKind === "int";
+  return builtinOf(e) === "len" || plainFamily(e) === "int";
+}
+/** `e == e` holds, and `!(e < x)` means `e >= x`: not so for a float, or for a value that may hold one. */
+export function isOrdered(e: any): boolean {
+  if (e?.k === "lit") return e.litKind !== "float";
+  return isInt(e) || ["bool", "char", "str"].includes(plainFamily(e));
+}
 export function exprLenKey(e: any): string | null {
   if (!e) return null;
-  if (e.k === "name") return e.name;
+  if (e.k === "name") return varId(e);
   if (e.k === "field") {
     const base = exprLenKey(e.obj);
     return base === null ? null : `${base}.${e.name}`;
@@ -2552,6 +2589,9 @@ function layoutHash(fn: any): number {
 const _sigCache = new WeakMap<any, string>();
 export function exprSig(e: any): string {
   if (e && typeof e === "object") {
+    // most operands are one of these two
+    if (e.k === "name") return varId(e);
+    if (e.k === "lit") return `#${e.litKind}${e.suffix ?? ""}:${e.v}`;
     const hit = _sigCache.get(e);
     if (hit !== undefined) return hit;
   }
@@ -2570,52 +2610,36 @@ export function exprSig(e: any): string {
         if (k === "sp" || k.charCodeAt(0) === 95) continue; // skip _ty/_sig/sp
         if (!first) s += ",";
         first = false;
-        s += k + ":" + build(x[k]);
+        s += k + ":" + build(k === "name" && x.k === "name" ? varId(x) : x[k]);
       }
       return s + "}";
     }
-    if (typeof x === "string") return JSON.stringify(x);
+    if (typeof x === "string") return `${x.length}:${x}`;
     return String(x);
   };
   const out = build(e);
   if (e && typeof e === "object") _sigCache.set(e, out);
   return out;
 }
-export function cloneAst(e: any): any {
-  if (Array.isArray(e)) return e.map(cloneAst);
-  if (e && typeof e === "object") {
-    const o: any = {};
-    for (const k of Object.keys(e)) {
-      if (k === "_sig" || k === "_ty" || k === "_structName" || k === "_bodyTy" || k === "_retTy" || k === "_elemTy") continue;
-      o[k] = cloneAst(e[k]);
-    }
-    return o;
-  }
-  return e;
-}
+// `ensures` with the returned expression in place of `result`. Everything the
+// type engine wrote on the nodes (keys starting with "_") stays as it is.
 export function substituteResult(expr: any, resultExpr: any): any {
   if (!expr || typeof expr !== "object") return expr;
   if (Array.isArray(expr)) return expr.map((x) => substituteResult(x, resultExpr));
-  if (expr.k === "name" && expr.name === "result") return cloneAst(resultExpr);
+  if (expr.k === "name" && varId(expr) === "result") return resultExpr;
   const o: any = {};
-  for (const k of Object.keys(expr)) {
-    if (k === "_sig") continue;
-    o[k] = substituteResult(expr[k], resultExpr);
-  }
+  for (const k of Object.keys(expr)) o[k] = k === "sp" || k.charCodeAt(0) === 95 ? expr[k] : substituteResult(expr[k], resultExpr);
   return o;
 }
 export interface RelAssumption { lk: string; op: string; rk: string }
+const PURE_NUMERIC = new Set(["len", "abs", "min", "max"]);
 // True when re-evaluating this contract expression gives the same value.
 // Calls (other than len/abs/min/max) may read clocks, randomness or mutable
 // state, so `r() == r()` must not be assumed/proved by syntax equality.
 export function exprDeterministic(e: any): boolean {
-  if (!e || typeof e !== "object") return true;
+  if (!e || typeof e !== "object" || e.k === "name" || e.k === "lit") return true;
   if (Array.isArray(e)) return e.every(exprDeterministic);
-  if (e.k === "call") {
-    const nm = e.f?.k === "name" ? e.f.name : null;
-    if (!(nm === "len" || nm === "abs" || nm === "min" || nm === "max")) return false;
-  }
-  if (e.k === "method" && !(e.name === "len" || e.name === "abs")) return false;
+  if ((e.k === "call" || e.k === "method") && !PURE_NUMERIC.has(builtinOf(e)!)) return false;
   if (e.k === "closure" || e.k === "asyncblock") return false;
   for (const k in e) {
     if (k === "sp" || k.charCodeAt(0) === 95) continue;
@@ -2628,9 +2652,10 @@ export function relationalEntails(op: string, l: any, r: any, rels: RelAssumptio
   if (!exprDeterministic(l) || !exprDeterministic(r)) return null;
   const lk = exprSig(l), rk = exprSig(r);
   if (lk === rk) {
+    if (op === ">" || op === "<") return false;
+    if (!isOrdered(l)) return null; // NaN != NaN
     if (op === ">=" || op === "<=" || op === "==") return true;
-    if (op === ">" || op === "<" || op === "!=") return false;
-    return null;
+    return op === "!=" ? false : null;
   }
   const decide = (known: string, query: string): Tri => {
     // known: lk <known> rk is true. Decide (lk <query> rk).
@@ -2663,8 +2688,9 @@ export function collectNames(e: any): string[] {
   const out = new Set<string>();
   const visit = (x: any) => {
     if (!x || typeof x !== "object") return;
-    if (x.k === "name") out.add(x.name);
-    for (const v of Object.values(x)) { if (Array.isArray(v)) v.forEach(visit); else if (v && typeof v === "object") visit(v); }
+    if (Array.isArray(x)) { x.forEach(visit); return; }
+    if (x.k === "name") out.add(varId(x));
+    for (const k in x) if (k !== "sp" && k.charCodeAt(0) !== 95) visit(x[k]);
   };
   visit(e);
   return [...out];

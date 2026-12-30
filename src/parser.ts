@@ -20,6 +20,8 @@ const BIN_PREC: Record<string, number> = {
   "|": 6, "^": 7, "&": 8, "<<": 9, ">>": 9, "+": 10, "-": 10, "*": 11, "/": 11, "%": 11,
 };
 const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>="]);
+/** Types that take no arguments. */
+const PRIMITIVES = new Set(["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64", "bool", "char", "str"]);
 
 export class Parser {
   toks: Tok[]; i = 0; lex: Lexer; noStructLit = 0; docIdx = 0;
@@ -68,6 +70,10 @@ export class Parser {
     return t.t;
   }
   toksText(toks: Tok[]): string { return toks.map((t) => this.tokText(t)).join(" "); }
+  /** The source text from token `from` to here, on one line. A macro has tokens from several places. */
+  textFrom(from: number): string {
+    return this.macroDepth ? this.toksText(this.toks.slice(from, this.i)) : this.lex.src.slice(this.toks[from].s, this.toks[this.i - 1].e).replace(/\s*\n\s*/g, " ");
+  }
   macroTokEq(a: Tok, b: Tok): boolean { return a.t === b.t && a.v === b.v; }
 
   captureGroupAt(openIdx: number): { inner: Tok[]; end: number } {
@@ -473,7 +479,7 @@ export class Parser {
         if (this.at("id")) { parts.push(this.name(this.next())); continue; }
         break;
       }
-      if (this.eat("<")) {
+      if (!PRIMITIVES.has(parts.join("::")) && this.eat("<")) { // `n as i64 < m` compares
         while (!this.atGt() && !this.at("eof")) {
           args.push(this.parseType());
           if (!this.eat(",")) break;
@@ -953,7 +959,7 @@ export class Parser {
       if (elems.length === 1) return elems[0];
       return { k: "ptuple", elems, sp: span(t) };
     }
-    if (this.at("_")) { this.next(); return { k: "pwild", sp: span(t) }; }
+    if (this.atId("_")) { this.next(); return { k: "pwild", sp: span(t) }; }
     if (this.at("num") || this.at("str") || this.at("char")) {
       const lit = this.next();
       // range pattern 0..=9 / 'a'..='z'
@@ -1064,7 +1070,7 @@ export class Parser {
     let left = this.parseUnary();
     for (;;) {
       const t = this.peek();
-      if (t.t === "as" && 2 >= minPrec) {
+      if (t.t === "as") { // binds tighter than every binary operator: `a + b as i64 * 2` is `a + ((b as i64) * 2)`
         this.next();
         const ty = this.parseType();
         left = { k: "cast", expr: left, ty, sp: left.sp };
@@ -1305,16 +1311,18 @@ export class Parser {
       const dt = this.peek();
       if (name === "prove" && dt.t === "{") {
         this.next();
-        const e = this.parseExpr();
+        const from = this.i, e = this.parseExpr(), _text = this.textFrom(from);
         this.expect("}");
-        return { k: "prove", expr: e, sp };
+        return { k: "prove", expr: e, sp, _text };
       }
-      let args: any[] = [];
+      let args: any[] = [], _text: string | undefined;
       if (dt.t === "(" || dt.t === "[") {
         const close = dt.t === "(" ? ")" : "]";
         this.next();
+        const from = this.i;
         while (!this.at(close) && !this.at("eof")) {
           args.push(this.parseExpr());
+          if (args.length === 1 && /^((debug_)?assert|dbg)$/.test(name)) _text = this.textFrom(from);
           if (name === "vec" && args.length === 1 && this.eat(";")) {
             const count = this.parseExpr();
             this.expect(close);
@@ -1331,7 +1339,7 @@ export class Parser {
         }
         this.expect("}");
       } else this.err("expected macro arguments");
-      return { k: "macro", name, args, sp };
+      return _text ? { k: "macro", name, args, sp, _text } : { k: "macro", name, args, sp };
     }
     // struct literal: Name { ... }  (suppressed in conditions)
     if (t.t === "{" && this.noStructLit === 0) {
