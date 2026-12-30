@@ -138,6 +138,7 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/codes.ts` | the stable diagnostic codes |
 | `src/checker.ts` | ownership moves, borrows, effects, taint, integer ranges |
 | `src/flow.ts` | verifier: proves obligations with intervals and relations along every path |
+| `src/proofs.ts` | the verifier's answers kept between runs |
 | `src/lower.ts` | checked AST → the small core language that every backend compiles |
 | `src/compiler.ts` | core → bytecode (VM backend) |
 | `src/vm.ts` | stack VM, checked arithmetic, runtime contracts |

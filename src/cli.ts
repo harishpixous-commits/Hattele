@@ -16,7 +16,8 @@
 
 import { Lexer, LexError } from "./lexer.ts";
 import { ParseError, parseSource } from "./parser.ts";
-import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
+import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation, type Proofs } from "./checker.ts";
+import { ProofFile } from "./proofs.ts";
 import { analyzeMemory } from "./smartmem.ts";
 import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
 import { cpus, homedir } from "node:os";
@@ -59,44 +60,10 @@ export function sha256(s: string): string {
   return createHash("sha256").update(s).digest("hex").slice(0, 16);
 }
 
-let _diskCache: Map<string, Obligation[]> | null = null;
-let _lastCacheSave = 0;
-let _cachePending = false;
-function diskVerifyCache(): Map<string, Obligation[]> {
-  if (_diskCache) return _diskCache;
-  _diskCache = new Map();
-  if (process.env.HATTELE_NO_CACHE) return _diskCache;
-  try {
-    const p = join(process.cwd(), ".hattele-cache", "verify.json");
-    if (existsSync(p)) {
-      const raw = JSON.parse(readFileSync(p, "utf8"));
-      if (raw && typeof raw === "object") {
-        for (const [k, v] of Object.entries(raw)) if (Array.isArray(v)) _diskCache.set(k, v as Obligation[]);
-      }
-    }
-  } catch { /* corrupted cache: start fresh */ }
-  process.on("exit", () => { if (_cachePending) saveDiskCacheNow(); });
-  return _diskCache;
-}
-function saveDiskCacheNow(): void {
-  if (!_diskCache || process.env.HATTELE_NO_CACHE) return;
-  _cachePending = false;
-  _lastCacheSave = Date.now();
-  try {
-    const dir = join(process.cwd(), ".hattele-cache");
-    mkdirSync(dir, { recursive: true });
-    const entries = [..._diskCache.entries()];
-    const kept = entries.length > 5000 ? entries.slice(-5000) : entries;
-    if (kept.length !== entries.length) _diskCache = new Map(kept);
-    writeFileSync(join(dir, "verify.json"), JSON.stringify(Object.fromEntries(kept)));
-  } catch { /* cache is best-effort */ }
-}
-function maybeSaveDiskCache(before: number): void {
-  if (!_diskCache || process.env.HATTELE_NO_CACHE) return;
-  if (_diskCache.size <= before) return;
-  _cachePending = true;
-  if (Date.now() - _lastCacheSave >= 250) saveDiskCacheNow();
-}
+/** Where Hattele keeps what it can compute again. */
+const cacheDir = () => process.env.HATTELE_CACHE || join(homedir(), ".hattele", "cache");
+/** Proofs of earlier runs. Only the command line tool keeps them: a program that imports this file gets nothing written. */
+let kept: ProofFile | undefined;
 
 const sourceHash = (source: string, release: boolean) => sha256(source + (release ? ":release" : ":debug"));
 
@@ -126,7 +93,7 @@ function generate(program: any, checker: Checker, source: string, release: boole
   }
 }
 
-export function compileSource(source: string, opts: { release?: boolean; name?: string; verifyCache?: Map<string, Obligation[]> } = {}): CompileResult {
+export function compileSource(source: string, opts: { release?: boolean; name?: string; verifyCache?: Proofs } = {}): CompileResult {
   const t0 = performance.now();
   const lexer = new Lexer();
   let program: any;
@@ -136,11 +103,9 @@ export function compileSource(source: string, opts: { release?: boolean; name?: 
   } catch (e: any) {
     return syntaxError(e, source, !!opts.release, t0);
   }
-  const diskCache = opts.verifyCache ? null : diskVerifyCache();
-  const cacheBefore = diskCache ? diskCache.size : 0;
-  const checker = new Checker(program, { verifyCache: opts.verifyCache ?? diskCache ?? undefined });
+  const checker = new Checker(program, { verifyCache: opts.verifyCache ?? kept });
   checker.check();
-  if (diskCache) maybeSaveDiskCache(cacheBefore);
+  kept?.save();
   return generate(program, checker, source, !!opts.release, t0);
 }
 
@@ -185,17 +150,15 @@ export function loadProgramFromFiles(paths: string[]): { source: string; program
   return { source: combinedSource, program: { k: "program", items, imports, crateAttrs } };
 }
 
-export function compileFiles(paths: string[], opts: { release?: boolean; verifyCache?: Map<string, Obligation[]> } = {}): CompileResult {
+export function compileFiles(paths: string[], opts: { release?: boolean; verifyCache?: Proofs } = {}): CompileResult {
   const t0 = performance.now();
   let loaded: { source: string; program: any };
   try { loaded = loadProgramFromFiles(paths); }
   catch (e: any) { return syntaxError(e, e.source, !!opts.release, t0); }
   const { source, program } = loaded;
-  const diskCache = opts.verifyCache ? null : diskVerifyCache();
-  const cacheBefore = diskCache ? diskCache.size : 0;
-  const checker = new Checker(program, { verifyCache: opts.verifyCache ?? diskCache ?? undefined });
+  const checker = new Checker(program, { verifyCache: opts.verifyCache ?? kept });
   checker.check();
-  if (diskCache) maybeSaveDiskCache(cacheBefore);
+  kept?.save();
   return generate(program, checker, source, !!opts.release, t0);
 }
 
@@ -369,7 +332,7 @@ async function parallelVerify(program: any, checker: Checker): Promise<Obligatio
   }
 }
 
-async function compileFilesParallel(files: string[], opts: { release?: boolean; verifyCache?: Map<string, Obligation[]> } = {}): Promise<CompileResult> {
+async function compileFilesParallel(files: string[], opts: { release?: boolean; verifyCache?: Proofs } = {}): Promise<CompileResult> {
   const t0 = performance.now();
   let loaded: { source: string; program: any };
   try { loaded = loadProgramFromFiles(files); }
@@ -615,7 +578,9 @@ async function cmdCheck(flags: Flags, files: string[]): Promise<number> {
 function cmdVerify(flags: Flags, files: string[]): number {
   if (!files.length) { process.stderr.write("hattele verify: missing file\n"); return 2; }
   let res: CompileResult;
-  try { res = compileFiles(files, { release: flags.release }); }
+  // a certificate says that this run proved it
+  const fresh = flags.certOut || flags.certCheck ? new Map<string, Obligation[]>() : undefined;
+  try { res = compileFiles(files, { release: flags.release, verifyCache: fresh }); }
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
   const file = files[0];
   const summary = obligationSummary(res.obligations);
@@ -732,7 +697,7 @@ function pruneRustPreludeCache(cacheRoot: string, keepKey: string): void {
 // Compile the Rust prelude once into a cached rlib keyed by rustc version,
 // target triple, panic mode and prelude source. Later builds link against it.
 function ensureRustPreludeRlib(found: RustcInfo, prelude: string, libSource: string, triple: string | null | undefined, panicAbort: boolean): string | null {
-  const cacheRoot = process.env.HATTELE_AOT_CACHE || join(homedir(), ".hattele", "cache", "aot");
+  const cacheRoot = process.env.HATTELE_AOT_CACHE || join(cacheDir(), "aot");
   const key = sha256(["v1", rustcVersion(found), triple ?? "host", panicAbort ? "abort" : "unwind", prelude].join("\n"));
   const dir = join(cacheRoot, key);
   const rlib = join(dir, "libht_prelude.rlib");
@@ -3189,7 +3154,7 @@ function cmdFix(flags: Flags, files: string[]): number {
 }
 
 function cmdClean(): number {
-  const targets = [".hattele-build", ".hattele-native"];
+  const targets = [".hattele-build", ".hattele-native", ".hattele-cache"]; // the last one is from older versions
   let removed = 0;
   for (const t of targets) {
     const p = join(process.cwd(), t);
@@ -3469,6 +3434,7 @@ export async function main(argv: string[]): Promise<number> {
   if (cmdRaw === "--version" || cmdRaw === "-V" || cmdRaw === "version") { console.log(`hattele ${VERSION}`); return 0; }
   const flags = parseFlags(rest);
   const cmd = cmdRaw;
+  if (!process.env.HATTELE_NO_CACHE) kept = new ProofFile(join(cacheDir(), "proofs"));
   switch (cmd) {
     case "run": return cmdRun(flags, flags.files);
     case "check": return cmdCheck(flags, flags.files);

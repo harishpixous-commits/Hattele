@@ -18,6 +18,8 @@ export interface Diag { level: "error" | "warning"; msg: string; line: number; c
 // version so a verifier fix is never masked by stale "proved" entries.
 export const VERIFY_CACHE_VERSION = 7;
 
+/** Answers of the verifier for functions that come up again; a `Map` will do. `ms` is what the answer took. */
+export interface Proofs { get(key: string): Obligation[] | undefined; set(key: string, answers: Obligation[], ms: number): unknown }
 export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; status: "proved" | "failed" | "unknown" }
 
 export const INT_FAMILY = new Set(["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"]);
@@ -126,12 +128,12 @@ export class Checker {
   traitImpls = new Map<string, string[]>(); // base type -> trait names implemented
   fnEffects = new Map<any, Set<string>>();
 
-  verifyCache?: Map<string, Obligation[]>;
+  verifyCache?: Proofs;
   private _registryFp: string | null = null;
   private typed = false;
   private _deferVerify = false;
   private _verifyOnly = false;
-  constructor(public program: any, opts?: { verifyCache?: Map<string, Obligation[]>; deferVerify?: boolean }) {
+  constructor(public program: any, opts?: { verifyCache?: Proofs; deferVerify?: boolean }) {
     this.verifyCache = opts?.verifyCache;
     this._deferVerify = !!opts?.deferVerify;
     this.collect();
@@ -164,16 +166,13 @@ export class Checker {
   verifyFnCached(node: any, owner: string) {
     if (this._deferVerify && !this._verifyOnly) return;
     if (!this.verifyCache || !node.body) { this.verifyFn(node, owner); return; }
-    const key = "v" + VERIFY_CACHE_VERSION + "|" + this.registryFingerprint() + "|" + owner + "|" + layoutHash(node) + "\n" + exprSig(node);
-    const hit = this.verifyCache.get(key);
-    if (hit) {
-      // Lines are stored relative to the function so edits above it keep the entry valid.
-      for (const o of hit) this.obligations.push({ ...o, line: o.line + (node.sp?.line ?? 0) });
-      return;
-    }
-    const before = this.obligations.length;
+    const key = createHash("sha256").update(`${VERIFY_CACHE_VERSION} ${this.registryFingerprint()} ${owner}\n${proofText(node)}`).digest("base64");
+    // Lines are stored relative to the function so edits above it keep the entry valid.
+    const hit = this.verifyCache.get(key), line = node.sp?.line ?? 0;
+    if (hit) { for (const o of hit) this.obligations.push({ ...o, line: o.line + line }); return; }
+    const before = this.obligations.length, t0 = performance.now();
     this.verifyFn(node, owner);
-    this.verifyCache.set(key, this.obligations.slice(before).map((o) => ({ ...o, line: o.line - (node.sp?.line ?? 0) })));
+    this.verifyCache.set(key, this.obligations.slice(before).map((o) => ({ ...o, line: o.line - line })), performance.now() - t0);
   }
 
   error(msg: string, sp: any, code?: string) {
@@ -2572,18 +2571,24 @@ export function exprLenKey(e: any): string | null {
   return null;
 }
 
-/** Where each node sits relative to its function, so cached positions are never stale. */
-function layoutHash(fn: any): number {
+/**
+ * A function as text, with everything on it that its proofs depend on: where each part stands,
+ * for the places in the answers, and what the type engine found out about it.
+ */
+function proofText(fn: any): string {
   const base = fn.sp?.line ?? 0;
-  let h = 17;
-  const visit = (x: any): void => {
-    if (!x || typeof x !== "object") return;
-    if (Array.isArray(x)) { for (const y of x) visit(y); return; }
-    if (x.sp) h = (Math.imul(Math.imul(h, 31) + ((x.sp.line ?? 0) - base), 31) + (x.sp.col ?? 0)) | 0;
-    for (const k in x) if (k !== "sp" && k.charCodeAt(0) !== 95) visit(x[k]);
+  const build = (x: any): string => {
+    if (typeof x === "string") return `${x.length}:${x}`;
+    if (!x || typeof x !== "object") return String(x);
+    let s = Array.isArray(x) ? "[" : x.sp ? `{${x.sp.line - base}.${x.sp.col} ` : "{";
+    if (Array.isArray(x)) { for (const y of x) s += build(y) + ","; return s + "]"; }
+    for (const k in x) {
+      // a note (`_..`) that is a node belongs to a declaration, and those are in the fingerprint
+      if (k !== "sp" && (k.charCodeAt(0) !== 95 || typeof x[k] !== "object")) s += `${k}=${build(x[k])},`;
+    }
+    return s + "}";
   };
-  visit(fn);
-  return h;
+  return build(fn);
 }
 
 const _sigCache = new WeakMap<any, string>();

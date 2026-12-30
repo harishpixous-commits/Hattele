@@ -285,7 +285,7 @@ variant that is known to stay non-negative; without a lower bound the result is 
   std networking, single-threaded accept loop). `hattele build --aot` compiles it
   with `rustc` (auto-detects the GNU toolchain on Windows) to a small native binary
   (measured ~5 MB, ms startup). The Rust prelude is compiled once into a cached
-  rlib (`~/.hattele/cache/aot`, override with `HATTELE_AOT_CACHE`) and programs
+  rlib (`~/.hattele/cache/aot`, override with `HATTELE_CACHE` or `HATTELE_AOT_CACHE`) and programs
   link against it, so later `--aot` builds skip the prelude (about 1 s warm vs
   about 11 s single-file; `HATTELE_NO_CACHE=1` forces the single-file LTO build).
   AOT subsets: `db_*`, `serve_ws`, `aes_gcm_*`, `gzip_*`,
@@ -533,9 +533,12 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     (`hattele add --registry <dir> <name>@<version>` → `.hattele-packages/`),
     hashed into `hattele.lock` by `hattele lock` (run/check/test/harness
     verify it and fail on drift), and audited with `hattele audit`.
-    `hattele watch` re-checks (or `--run`s) on file change, and verifier
-    results persist in `.hattele-cache/` across CLI invocations
-    (`HATTELE_NO_CACHE=1` disables).
+    `hattele watch` re-checks (or `--run`s) on file change.
+  - The answers of the verifier are kept between runs in `~/.hattele/cache/proofs`
+    (another folder: `HATTELE_CACHE`, none: `HATTELE_NO_CACHE=1`), at most about 1 MB.
+    An answer is used again only for exactly the same function, signatures, contracts, types,
+    imports and compiler. The file is never read from the project, and `verify` with
+    `--cert-out` or `--check-cert` proves everything anew.
   - Concurrency: `channel_new`/`chan_send`/`chan_recv`/`chan_try_recv`/
     `chan_recv_timeout`/`chan_close` mpsc channels plus `spawn`/`thread_join`
     tasks — real OS threads in AOT (deep-cloned captures) and a real Worker
@@ -583,9 +586,8 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   VM futures are eager; native futures are real Promises. `serve_ws(port, handler)`
   is a WebSocket echo server (native backend) and `ws_connect/ws_send/ws_recv_async/
   ws_close` the matching client.
-- Daemon/MCP incremental verification: `serve`/`mcp` keep a per-function obligation
-  cache keyed by function content + layout + a hash of all signatures, contracts and types — unchanged functions skip
-  re-verification across edits in a long-lived session.
+- Daemon/MCP incremental verification: `serve`/`mcp` keep the same per-function answers in memory:
+  unchanged functions skip re-verification across edits in a long-lived session.
 - Namespaces: functions of different modules may have one name. A bare `f()` is the `f` of the same
   module, else the one outside all modules, else the one that `use a::f;` names, else the only other
   one there is (unless a built-in is called `f`); if several are left the call has to say `a::f()`.

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { ProofFile } from "../src/proofs.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const ROOT = join(import.meta.dir, "..");
@@ -503,32 +504,69 @@ describe("hattele watch", () => {
   }, 90000);
 });
 
-describe("persistent verify cache", () => {
-  test("second check reuses .hattele-cache; edits are never served stale", () => {
-    const dir = tmpDir();
-    const file = join(dir, "c.ht");
-    writeFileSync(file, `fn f(x: i64) -> i64 requires { x >= 0 } ensures { result >= 0 } { x }\nfn main() { println!("{}", f(3)); }\n`);
+describe("proofs of earlier runs", () => {
+  // enough functions to be worth keeping
+  const many = (ensures: string) => Array.from({ length: 60 }, (_, i) => `fn f${i}(x: i64, y: i64) -> i64 requires { x >= 0 && x < 100 && y > 0 && y < 100 } ensures { ${i === 7 ? ensures : "result >= 0"} } { let mut s = 0; let mut k = x; while k > 0 { s = x / y; k -= 1; } s + x / y }\n`).join("") + "fn main() { println!(\"{}\", f7(3, 1)); }\n";
+
+  test("are used again, and only for exactly the same function", () => {
+    const dir = tmpDir(), file = join(dir, "c.ht"), home = join(dir, "home"), kept = join(home, "proofs");
+    const check = (text: string, env = {}) => {
+      writeFileSync(file, text);
+      const r = spawnCli(["check", file, "--json"], dir, { HATTELE_CACHE: home, ...env });
+      return { status: r.status, obligations: JSON.parse(r.stdout).obligations };
+    };
     try {
-      const first = spawnCli(["check", file], dir);
+      const first = check(many("result >= 0"));
       expect(first.status).toBe(0);
-      expect(existsSync(join(dir, ".hattele-cache", "verify.json"))).toBe(true);
-      const second = spawnCli(["check", file], dir);
-      expect(second.status).toBe(0);
-      // break the contract: cached obligations for the old body must not resurface
-      writeFileSync(file, `fn f(x: i64) -> i64 requires { x >= 0 } ensures { result < 0 } { x }\nfn main() { println!("{}", f(3)); }\n`);
-      const broken = spawnCli(["check", file], dir);
-      expect(broken.status).toBe(1);
+      const text = readFileSync(kept, "utf8");
+      expect(text.split("\n").length).toBeGreaterThan(50);
+      expect(existsSync(join(dir, ".hattele-cache"))).toBe(false);
+      // the same again: nothing new to write
+      expect(check(many("result >= 0"))).toEqual(first);
+      expect(readFileSync(kept, "utf8")).toBe(text);
+      // one function moves down: same answers, other lines
+      const moved = check("// a\n// b\n" + many("result >= 0"));
+      expect(moved.obligations).toEqual(first.obligations.map((o: any) => ({ ...o, line: o.line + 2 })));
+      // a contract that does not hold: the old answer must not come back
+      expect(check(many("result < 0")).status).toBe(1);
+      // an answer that somebody changed in the file does not count
+      writeFileSync(kept, readFileSync(kept, "utf8").replaceAll('"failed"', '"proved"').replaceAll('"unknown"', '"proved"'));
+      expect(check(many("result < 0")).status).toBe(1);
+      expect(check(many("result >= 0"))).toEqual(first);
+      // half a line, as a run that was stopped leaves it
+      writeFileSync(kept, text.slice(0, text.length >> 1));
+      expect(check(many("result >= 0"))).toEqual(first);
+      expect(readFileSync(kept, "utf8").split("\n").length).toBe(text.split("\n").length + 1);
     } finally { safeRm(dir); }
   }, 120000);
 
-  test("HATTELE_NO_CACHE=1 disables the disk cache", () => {
-    const dir = tmpDir();
-    const file = join(dir, "c.ht");
-    writeFileSync(file, `fn main() { println!("x"); }\n`);
+  test("do not grow without end", () => {
+    const dir = tmpDir(), file = join(dir, "home", "proofs");
+    const list = (i: number) => [{ kind: "index", fn: `f${i}`, msg: "x".repeat(1000), line: i, col: 1, status: "proved" as const }];
     try {
-      const r = spawnCli(["check", file], dir, { HATTELE_NO_CACHE: "1" });
-      expect(r.status).toBe(0);
-      expect(existsSync(join(dir, ".hattele-cache"))).toBe(false);
+      const one = new ProofFile(file);
+      for (let i = 0; i < 1000; i++) { expect(one.get(`k${i}`)).toBeUndefined(); one.set(`k${i}`, list(i), 1); }
+      one.save(true);
+      // the next run needs only the last ones, and then more than there is room for
+      const two = new ProofFile(file);
+      for (let i = 900; i < 1000; i++) expect(two.get(`k${i}`)).toEqual(list(i));
+      for (let i = 1000; i < 1100; i++) two.set(`k${i}`, list(i), 1);
+      two.save(true);
+      expect(readFileSync(file, "utf8").split("\n").length).toBe(201);
+      expect(readdirSync(dirname(file))).toEqual(["proofs"]);
+      for (const run of [two, new ProofFile(file)]) {
+        for (let i = 900; i < 1100; i++) expect(run.get(`k${i}`)).toEqual(list(i));
+        expect(run.get("k0")).toBeUndefined();
+      }
+    } finally { safeRm(dir); }
+  });
+
+  test("are not touched with HATTELE_NO_CACHE=1", () => {
+    const dir = tmpDir(), file = join(dir, "c.ht"), home = join(dir, "home");
+    try {
+      writeFileSync(file, many("result >= 0"));
+      expect(spawnCli(["check", file], dir, { HATTELE_CACHE: home, HATTELE_NO_CACHE: "1" }).status).toBe(0);
+      expect(existsSync(home)).toBe(false);
     } finally { safeRm(dir); }
   }, 60000);
 });
