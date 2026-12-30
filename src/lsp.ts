@@ -68,18 +68,14 @@ function spanRange(text: string, sp: any): { start: { line: number; character: n
 
 function collectDecls(program: any): { name: string; sp: any }[] {
   const out: { name: string; sp: any }[] = [];
-  const visitItems = (items: any[]) => {
-    for (const item of items ?? []) {
-      if (["fn", "struct", "enum", "trait", "const", "typealias"].includes(item.k) && item.name) out.push({ name: item.name, sp: item.sp });
-      if (item.k === "enum") for (const v of item.variants ?? []) out.push({ name: v.name, sp: v.sp });
-      if (item.k === "impl") for (const sub of item.items ?? []) if (sub.name) out.push({ name: sub.name, sp: sub.sp });
-      if (item.k === "mod" && item.inline) visitItems(item.inline);
-      if (item.k === "fn" || item.k === "trait") {
-        for (const p of item.params ?? []) if (p.name && p.name !== "self") out.push({ name: p.name, sp: p.sp });
-      }
+  for (const item of program?.items ?? []) {
+    if (["fn", "struct", "enum", "trait", "const", "typealias"].includes(item.k) && item.name) out.push({ name: item.name, sp: item.sp });
+    if (item.k === "enum") for (const v of item.variants ?? []) out.push({ name: v.name, sp: v.sp });
+    if (item.k === "impl") for (const sub of item.items ?? []) if (sub.name) out.push({ name: sub.name, sp: sub.sp });
+    if (item.k === "fn" || item.k === "trait") {
+      for (const p of item.params ?? []) if (p.name && p.name !== "self") out.push({ name: p.name, sp: p.sp });
     }
-  };
-  visitItems(program?.items ?? []);
+  }
   return out;
 }
 
@@ -214,15 +210,9 @@ export async function runLsp(): Promise<number> {
         const { program } = compileText(doc.text);
         const kindOf: Record<string, number> = { fn: 12, struct: 23, enum: 10, trait: 11, const: 14, typealias: 26 };
         const symbols: any[] = [];
-        const visitItems = (items: any[]) => {
-          for (const item of items ?? []) {
-            if (item.name && item.sp) {
-              symbols.push({ name: item.name, kind: kindOf[item.k] ?? 13, range: spanRange(doc.text, item.sp), selectionRange: spanRange(doc.text, item.sp) });
-            }
-            if (item.k === "mod" && item.inline) visitItems(item.inline);
-          }
-        };
-        visitItems(program?.items ?? []);
+        for (const item of program?.items ?? []) {
+          if (item.name && item.sp) symbols.push({ name: item.name, kind: kindOf[item.k] ?? 13, range: spanRange(doc.text, item.sp), selectionRange: spanRange(doc.text, item.sp) });
+        }
         reply(symbols);
         return {};
       }

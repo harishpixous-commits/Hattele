@@ -4695,7 +4695,7 @@ fn __callm(recv: &V, name: &str, args: Vec<V>, line: i64) -> V {
         }
         "to_string" => V::Str(__disp(recv)),
         "as_str" => match recv { V::Str(s) => V::Str(s.clone()), _ => V::Str(__disp(recv)) },
-        "clone" | "to_owned" => __shallow_clone(recv),
+        "clone" => __shallow_clone(recv),
         "is_some" => V::Bool(__variant_name(recv) == "Some"),
         "is_none" => V::Bool(__variant_name(recv) == "None"),
         "is_ok" => V::Bool(__variant_name(recv) == "Ok"),
@@ -4870,7 +4870,7 @@ class RustTranspiler {
       else if (item.k === "impl" || item.k === "trait") {
         const owner = item.k === "impl" ? baseType(typeStr(item.forType)) : item.name;
         for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner);
-      } else if (item.k === "mod" && item.inline) this.collectFns(item.inline);
+      }
     }
   }
   regFn(node: any, owner: string) {

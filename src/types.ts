@@ -432,10 +432,8 @@ export class TypeEngine {
       this.error(`${what} \`${item.name}\` is defined more than once`, item.sp, "duplicate-definition");
       return true;
     };
-    const flat: any[] = [];
-    const walk = (list: any[], ns: string) => { for (const it of list ?? []) if (it.k === "mod") { if (it.inline) walk(it.inline, it.name); } else flat.push([it, it._ns ?? ns]); };
-    walk(items, "");
-    for (const [it, ns] of flat) {
+    for (const it of items ?? []) {
+      const ns = it._ns ?? "";
       const unique = (names: { name: string; sp?: any }[], what: string) => {
         const seen = new Set<string>();
         for (const x of names) { if (seen.has(x.name)) this.error(`${what} \`${x.name}\` is declared more than once in \`${it.name}\``, x.sp ?? it.sp, "duplicate-definition"); seen.add(x.name); }
@@ -462,7 +460,8 @@ export class TypeEngine {
       this.enums.set("Json", { node, generics: [], variants: new Map(node.variants.map((x: any) => [x.name, x])) });
     }
     for (const [name, e] of this.enums) for (const v of e.variants.keys()) this.variantOwner.set(v, [...(this.variantOwner.get(v) ?? []), name]);
-    for (const [it, ns] of flat) {
+    for (const it of items ?? []) {
+      const ns = it._ns ?? "";
       if (it.k === "fn") {
         const d = this.decl(it, "", null, [], null, ns), key = ns ? `${ns}::${it.name}` : it.name;
         if (this.fns.has(key)) { this.error(`function \`${key}\` is defined more than once`, it.sp, "duplicate-definition"); continue; }
@@ -472,7 +471,7 @@ export class TypeEngine {
       } else if (it.k === "const") { if (!dup(this.consts, it, "constant")) this.consts.set(it.name, { node: it, ty: null }); }
       else if (it.k === "trait") for (const sub of it.items) if (sub.k === "const") this.consts.set(`${it.name}::${sub.name}`, { node: sub, ty: null });
     }
-    for (const [it, ns] of flat) if (it.k === "impl") this.collectImpl(it, ns);
+    for (const it of items ?? []) if (it.k === "impl") this.collectImpl(it, it._ns ?? "");
     this.oneMethodEach();
   }
   /** A type has one method for each name, also counting the ones that its traits give it. */

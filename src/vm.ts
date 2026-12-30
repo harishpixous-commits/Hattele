@@ -3039,7 +3039,7 @@ export class VM {
       }
       case "first": return Array.isArray(r) && r.length ? makeVariant("Some", [r[0]]) : makeVariant("None", []);
       case "last": return Array.isArray(r) && r.length ? makeVariant("Some", [r[r.length - 1]]) : makeVariant("None", []);
-      case "iter": case "into_iter": case "cloned": case "copied": case "collect": case "to_owned": case "clone": case "to_vec": case "as_slice":
+      case "iter": case "into_iter": case "cloned": case "copied": case "collect": case "clone": case "to_vec": case "as_slice":
         if (Array.isArray(r)) return [...r];
         return r;
       case "chars": return typeof r === "string" ? [...r] : this.trap("chars() on a non-string", fn, ip);

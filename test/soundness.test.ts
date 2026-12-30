@@ -4,30 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { compileSource } from "../src/cli.ts";
-import { transpile } from "../src/transpiler.ts";
-import { runSource } from "./helpers.ts";
+import { codesOf, jsOut, runBoth, runSource } from "./helpers.ts";
 
 const statusOf = (src: string, kind: string) => compileSource(src).obligations.filter((o) => o.kind === kind).map((o) => o.status);
-const codesOf = (src: string) => compileSource(src).diagnostics.filter((d) => d.level === "error").map((d) => d.code);
-
-/** What the JS backend (release semantics) prints. */
-function jsOut(src: string): string {
-  const res = compileSource(src);
-  const dir = mkdtempSync(join(tmpdir(), "ht-sound-"));
-  try {
-    const file = join(dir, "p.mjs");
-    writeFileSync(file, transpile(res.program!, res.checker!));
-    const r = spawnSync(process.execPath, ["run", file], { encoding: "utf8" });
-    return r.stdout.replace(/\r\n/g, "\n").trim();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-}
-
-/** VM and JS backend must print the same thing. */
-function runBoth(src: string): string {
-  const vm = runSource(src).stdout.trim();
-  expect(jsOut(src)).toBe(vm);
-  return vm;
-}
 
 describe("verifier never proves what can fail", () => {
   const main = (body: string) => `fn main() { ${body} }`;

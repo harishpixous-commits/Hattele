@@ -135,6 +135,7 @@ Every function may carry contracts; every dangerous operation creates an obligat
 | `ensures { Q }` | checked at every return point (branch-sensitive, `result` substituted) |
 | `ghost` struct fields | invariant re-checked at every construction |
 | `#[total]` + `decreases { m }` | recursive calls / loops must decrease `m` |
+| `#[never_panics]` | nothing the function runs may stop the program; the message names what may |
 | loop `invariant {}` / `decreases {}` | checked at loop entry (and at runtime in debug) |
 | `prove! { P }` | inline assertion, discharged statically when possible, checked at runtime in debug |
 

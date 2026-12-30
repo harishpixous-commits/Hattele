@@ -40,10 +40,10 @@ debug), `ensures { boolExpr }` (`result` names the return value), `invariant { b
 `decreases { intExpr }`. In `ensures`, `x.old` is the value of a reference on entry, `x.new` and
 `x.now` the current one. The verifier keeps them apart; the check that a debug build makes while
 it runs has no copy of the old value yet and reads the current one for all three.
-Attributes: `#[total]` (no panics + terminates — verified as far as obligations allow),
-`#[never_panics]`, `#[unconfined]` (I/O allowed; documentation-level in v1),
-`#![total]` / `#![never_panics]` crate defaults; trait default method bodies are used
-when an impl omits them.
+Attributes: `#[total]` (every loop and recursion has to be shown to end), `#[never_panics]`
+(nothing the function runs may stop the program, see section 5), `#[unconfined]` (I/O allowed;
+documentation-level in v1), `#![total]` / `#![never_panics]` crate defaults; trait default method
+bodies are used when an impl omits them.
 
 Parameters: `name: Type`, `mut name: Type`, `&self`, `&mut self`, `self`. Parameter and
 return types may be omitted; section 2 says how they are found.
@@ -302,7 +302,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
 - An integer may be used where a narrower integer type is declared (an `i64` for a `u8` binding,
   parameter, field, element or return value). The verifier states a `narrowing` obligation and the
   value is range-checked at run time in every build mode, `--release` included, so a `u8` always holds
-  0..=255. `u64`/`usize` subtraction that goes below zero traps in every mode too. An owned `Vec`,
+  0..=255. A `u64`/`usize` that would go below zero traps in every mode too, by a subtraction or by
+  `x += d`, `x *= d` and `x /= d` with a negative `d`. An owned `Vec`,
   array or `Option` of a wider integer is checked element by element; through a reference, a `Map`
   or a tuple it is a type error. `&mut` arguments need exactly the parameter's integer type. Mixed
   arithmetic, `min` and `max` have the wider type. Closures, and functions used as values, check
@@ -331,6 +332,16 @@ every return point with `result` substituted by the returning expression, branch
 conditions contributing relational assumptions (`x < y` proves `y >= x`).
 Ghost invariants are evaluated at struct construction. `#![total]` makes termination
 obligations errors in `--strict` mode via unknowns.
+
+Every body is checked: functions, methods, the default methods of traits, and what modules hold at
+any depth.
+
+`#[never_panics]` creates one `never-panics` obligation. It is proved when nothing the function can
+run may stop the program: its own divisions, arithmetic, indexes, casts, `unwrap()`, assertions,
+`panic!`, `requires` of callees and its `ensures`, and the same for every function it runs, called by
+name, through a trait (then every implementation counts) or passed as a value. A built-in function
+counts only when it has an answer for all arguments. Otherwise the message says what may stop the
+program and in which line. Running out of memory or stack is not covered.
 
 Limits: no dependent types, no separation logic, no proof that the compiler preserves
 semantics, no FFI/unsafe proofs. Unknown ≠ unsafe — unknown means "interval analysis
@@ -384,8 +395,8 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   (step/time/memory traps). Native backend honors the deny flags via
   `HATTELE_DENY_*` env gates; step/memory limits are VM-enforced.
 - Effects: `#[effects("fs", "net", "exec")]` declares a function's capabilities.
-  The checker computes each function's effective effects (direct builtins +
-  transitive callees) and errors (`missing-effect`) when declared effects don't
+  The checker computes each function's effective effects (direct builtins + everything it can run,
+  also through a trait or as a value) and errors (`missing-effect`) when declared effects don't
   cover computed ones; `#[unconfined]` opts out. `hattele fix` auto-inserts/extends
   declarations. Taint (sources → sanitizers → sinks) and `secret` print-lints are
   separate compile-time security checks (codes `tainted-sink`, `secret-print`).

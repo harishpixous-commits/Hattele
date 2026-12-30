@@ -294,14 +294,10 @@ export function unique(name: string, taken: Set<string>): string {
 /** What `value.name(..)` runs when only the value tells the type: `Type::name` and its function. */
 export function methodTable(items: any[], checker: any): Map<string, any> {
   const table = new Map<string, any>(), traits = new Map<string, any>(), impls: any[] = [];
-  const visit = (list: any[]) => {
-    for (const x of list) {
-      if (x.k === "trait") traits.set(x.name, x);
-      else if (x.k === "impl") impls.push(x);
-      else if (x.k === "mod" && x.inline) visit(x.inline);
-    }
-  };
-  visit(items);
+  for (const x of items) {
+    if (x.k === "trait") traits.set(x.name, x);
+    else if (x.k === "impl") impls.push(x);
+  }
   const add = (impl: any, fns: any[]) => {
     const type = baseType(checker.resolveAlias(typeStr(impl.forType)));
     for (const f of fns) if (f.k === "fn" && f.body && !table.has(`${type}::${f.name}`)) table.set(`${type}::${f.name}`, f);
@@ -322,7 +318,6 @@ export function lower(program: any, checker: any): void {
     for (const item of items ?? []) {
       if (item.k === "fn") new Lowering(checker).fn(item);
       else if (item.k === "impl" || item.k === "trait") visit(item.items);
-      else if (item.k === "mod" && item.inline) visit(item.inline);
     }
   };
   visit(program.items);
@@ -623,15 +618,16 @@ class Lowering {
   private assign(e: any): any {
     const t = this.place(e.target), value = this.go(e.value), sp = e.sp, plain = e.op === "=";
     const parts = t.k === "field" ? [t.obj] : t.k === "index" ? [t.obj, t.idx] : [];
-    // `u64`/`usize` must not go below zero: `x -= v` is `x = x - v` with a check
-    const checked = e.op === "-=" ? unsigned64(t._ty) : null;
+    // `u64`/`usize` must not go below zero: `x -= v` is `x = x - v` with a check, and so is `x += v` with a signed `v`
+    const signed = value.k === "lit" ? value.v < 0 : INT_RANGES[stripRef(String(value._ty))]?.lo !== 0;
+    const checked = e.op === "-=" || (/^[+*/]=$/.test(e.op) && signed) ? unsigned64(t._ty) : null;
     const v = info(value), p = all(parts);
     // The value comes first. It is kept when it would matter that a backend starts with the place.
     const first = parts.length ? v.acts || p.acts || (v.traps && (p.traps || (t.k === "index" && !plain))) : !plain && (!!v.sets?.has(t.name) || (v.acts && this.shared.has(t.name)));
     return this.ordered(e, [value, ...parts], ([value, obj, idx]) => {
       const at = t.k === "field" ? change(t, { obj }) : t.k === "index" ? change(t, { obj, idx }) : t;
       if (!checked) return { ...e, target: at, value };
-      return { ...e, op: "=", target: at, value: checkedFit({ k: "binary", op: "-", l: at, r: value, sp, _ty: t._ty }, checked) };
+      return { ...e, op: "=", target: at, value: checkedFit({ k: "binary", op: e.op[0], l: at, r: value, sp, _ty: t._ty }, checked) };
     }, checked && parts.length ? 3 : first ? 1 : 0);
   }
 
@@ -684,9 +680,10 @@ class Lowering {
   }
 }
 
-/** `wrapping_*` / `saturating_*` work at the width of the receiver's type; the backends only know i64's. */
+/** One name for what has two, and `wrapping_*` / `saturating_*` at the width of the receiver's type: the backends only know i64's. */
 function narrowMethod(e: any): any {
   const name = e.k === "method" ? builtinOf(e) ?? "" : "";
+  if (name === "to_owned") return { ...e, name: "clone" };
   if (name === "signum" && family(stripRef(e.obj?._ty ?? "")) === "float") return { ...e, name: "signum_f" };
   const ty = /^(wrapping|saturating)_/.test(name) ? narrowInt(e.obj?._ty) ?? unsigned64(e.obj?._ty) : null;
   if (!ty) return e;

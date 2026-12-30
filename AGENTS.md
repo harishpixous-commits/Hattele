@@ -83,9 +83,10 @@ Agent programmatic access (prefer these over scraping stderr):
   except between integer types (range-checked) and from integers to floats. Leave types out
   freely; `type-unknown` asks for an annotation. `match` has to cover every value.
 - Contracts on functions: `requires { P }`, `ensures { Q }` (`result` =
-  return value), `decreases { m }`, attributes `#[total]`,
-  `#[never_panics]`; loop annotations `invariant { P } decreases { m }`;
-  `prove! { P }` inline; `ghost name: { P }` proof-only struct fields.
+  return value), `decreases { m }`, attributes `#[total]` (it ends) and
+  `#[never_panics]` (nothing it runs may stop the program); loop annotations
+  `invariant { P } decreases { m }`; `prove! { P }` inline; `ghost name: { P }`
+  proof-only struct fields.
 - Every dangerous operator creates a verification obligation: division
   (divisor ≠ 0), overflow, shifts, indexing, and a callee's `requires`. The verifier answers
   proved/failed/unknown via interval + relational analysis. Strengthen

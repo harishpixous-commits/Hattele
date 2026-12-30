@@ -136,11 +136,6 @@ export function loadProgramFromFiles(paths: string[]): { source: string; program
         const found = candidates.find((c) => existsSync(c));
         if (!found) throw new Error(`cannot find module \`${item.name}\` (looked for ${item.name}.ht)`);
         queue.push({ file: found, ns: item.name });
-      } else if (item.k === "mod" && item.inline) {
-        for (const sub of item.inline) {
-          if (!(sub as any)._ns) (sub as any)._ns = item.name;
-          items.push(sub);
-        }
       } else {
         if (ns) (item as any)._ns = ns;
         items.push(item);
@@ -341,6 +336,7 @@ async function compileFilesParallel(files: string[], opts: { release?: boolean; 
   const checker = new Checker(program, { verifyCache: opts.verifyCache, deferVerify: true });
   checker.check();
   checker.obligations = await parallelVerify(program, checker);
+  checker.verifyNeverPanics();
   return generate(program, checker, source, !!opts.release, t0);
 }
 
@@ -1756,14 +1752,10 @@ function cmdAdd(dep: string, registry?: string | null): number {
 
 function collectTestFns(program: any): any[] {
   const out: any[] = [];
-  const visit = (items: any[]) => {
-    for (const item of items ?? []) {
-      if (item.k === "fn" && (item.attrs ?? []).some((a: string) => a === "test" || a.startsWith("test"))) out.push(item);
-      else if (item.k === "mod" && item.inline) visit(item.inline);
-      else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && (sub.attrs ?? []).some((a: string) => a === "test")) out.push(sub);
-    }
-  };
-  visit(program.items ?? []);
+  for (const item of program.items ?? []) {
+    if (item.k === "fn" && (item.attrs ?? []).some((a: string) => a === "test" || a.startsWith("test"))) out.push(item);
+    else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && (sub.attrs ?? []).some((a: string) => a === "test")) out.push(sub);
+  }
   return out;
 }
 
@@ -1919,8 +1911,6 @@ function cmdDoc(flags: Flags, files: string[]): number {
       const arr = implGroups.get(owner) ?? [];
       for (const sub of item.items) if (sub.k === "fn") arr.push(sub);
       implGroups.set(owner, arr);
-    } else if (item.k === "mod" && item.inline) {
-      for (const sub of item.inline) if (sub.k === "fn") fnItems.push(sub);
     }
   }
   if (fnItems.length) {

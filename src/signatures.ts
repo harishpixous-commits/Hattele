@@ -9,7 +9,7 @@
 // also when only named after `~`. `Reply` is what a request handler returns: a `Response` or
 // a `str`. `?` marks an optional parameter, `*` any number of further ones, `!` a call that
 // does not return.
-// Every backend implements every line (test/types.test.ts runs them).
+// Every backend implements every line.
 
 const table = (text: string): Map<string, string> => {
   const m = new Map<string, string>();
@@ -141,6 +141,30 @@ export const METHOD_SIGS = new Map<string, Map<string, string>>([
   ["Query", table(`state|error() str; data() T; reload() ()`)],
   ["Effect", table(`stop() ()`)],
 ]);
+
+/**
+ * Built-ins that have an answer for every argument, wherever the program runs. All others may stop it:
+ * `unwrap`, `int("x")`, a power that is too large, a file that may not be read, what a browser does
+ * not have. The verifier looks at divisions, indexes and shifts itself.
+ */
+export const TOTAL: Record<string, Set<string>> = Object.fromEntries(Object.entries({
+  "": "len str sqrt min max args input read_line env env_or time_ms now_iso exit has_flag flag_value positionals json_parse json_stringify csv_parse base64_encode base64url_encode path_join path_name path_ext set_new channel_new log_debug log_info log_warn log_error",
+  Vec: "len count capacity is_empty push pop clear shrink_to_fit reverse get first last contains join iter into_iter cloned copied to_vec as_slice clone to_owned collect map filter retain fold reduce find any all enumerate zip sort min max min_by max_by sort_by sort_by_key dedup",
+  str: "len count capacity is_empty is_alphabetic is_numeric is_whitespace is_ascii_alphabetic is_ascii_digit get chars split split_whitespace lines bytes trim trim_start trim_end to_lowercase to_uppercase to_string as_str clone to_owned contains starts_with ends_with replace cmp parse min max",
+  char: "is_alphabetic is_numeric is_whitespace is_ascii_alphabetic is_ascii_digit to_lowercase to_uppercase to_string len clone to_owned cmp min max",
+  bool: "to_string clone to_owned",
+  int: "signum wrapping_add wrapping_sub wrapping_mul wrapping_neg saturating_add saturating_sub saturating_mul saturating_neg clone to_owned min max cmp partial_cmp to_string powf sqrt floor ceil round trunc fract sin cos tan ln log2 log10 exp",
+  float: "abs signum clone to_owned min max is_nan is_infinite is_finite cmp partial_cmp to_string pow powf sqrt floor ceil round trunc fract sin cos tan ln log2 log10 exp",
+  Option: "is_some is_none unwrap_or unwrap_or_else map and_then clone to_owned cloned copied",
+  Result: "is_ok is_err unwrap_or unwrap_or_else ok map and_then clone to_owned",
+  Map: "insert get remove contains_key keys values len capacity is_empty clear shrink_to_fit clone to_owned",
+  HashSet: "insert remove contains len count is_empty clear iter to_vec clone to_owned union intersection difference",
+}).map(([type, names]) => [type, new Set(names.split(" "))]));
+/** Does the built-in `name` always have an answer? `type` is the type of the value a method is called on, "" for a function. */
+export function isTotal(type: string, name: string): boolean {
+  const t = type.replace(/^(&mut\s+|&)+/, "").replace(/<.*$/, "");
+  return !!TOTAL[/^([iu](8|16|32|64|size)|int)$/.test(t) ? "int" : /^(f32|f64|float)$/.test(t) ? "float" : t === "Range" || t.startsWith("[") ? "Vec" : t]?.has(name);
+}
 
 export const FIELD_SIGS = new Map<string, Map<string, string>>([
   ["Request", new Map([["method", "str"], ["path", "str"], ["query", "str"], ["body", "str"], ["headers", "Map<str, str>"]])],

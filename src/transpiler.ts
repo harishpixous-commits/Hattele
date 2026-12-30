@@ -2750,7 +2750,7 @@ function __callm(o, m, ...args) {
     case "partial_cmp": return o !== o || args[0] !== args[0] ? __variant("None") : __variant("Some", __cmpVal(o, args[0]));
     case "to_string": return __disp(o);
     case "as_str": return typeof o === "string" ? o : __disp(o);
-    case "clone": case "to_owned": return Array.isArray(o) ? [...o] : (o && typeof o === "object" ? { ...o } : o);
+    case "clone": return Array.isArray(o) ? [...o] : (o && typeof o === "object" ? { ...o } : o);
     case "is_some": return vn === "Some";
     case "is_none": return vn === "None";
     case "is_ok": return vn === "Ok";
@@ -2856,16 +2856,13 @@ class Transpiler {
   }
 
   collectFns(items: any[]) {
-    const visit = (list: any[]) => {
-      for (const item of list) {
-        if (item.k === "fn" && item.body) this.regFn(item, item._ns ?? "");
-        else if (item.k === "impl" || item.k === "trait") {
-          const owner = item.k === "impl" ? baseType(typeStr(item.forType)) : item.name;
-          for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner);
-        } else if (item.k === "mod" && item.inline) visit(item.inline);
+    for (const item of items) {
+      if (item.k === "fn" && item.body) this.regFn(item, item._ns ?? "");
+      else if (item.k === "impl" || item.k === "trait") {
+        const owner = item.k === "impl" ? baseType(typeStr(item.forType)) : item.name;
+        for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner);
       }
-    };
-    visit(items);
+    }
   }
 
   regFn(node: any, owner: string) {

@@ -161,7 +161,6 @@ export class Compiler {
       else if (item.k === "impl") for (const sub of item.items) this.addFn(sub, baseType(typeStr(item.forType)));
       // the body of a trait's method runs for the types that do not have their own
       else if (item.k === "trait") for (const sub of item.items) this.addFn(sub, item.name);
-      else if (item.k === "mod" && item.inline) this.addFns(item.inline);
     }
   }
   private addFn(node: any, owner: string) {

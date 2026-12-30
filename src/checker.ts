@@ -16,7 +16,7 @@ export { I64_MAX, I64_MIN, INT_RANGES, type Interval };
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
 // version so a verifier fix is never masked by stale "proved" entries.
-export const VERIFY_CACHE_VERSION = 7;
+export const VERIFY_CACHE_VERSION = 8;
 
 /** Answers of the verifier for functions that come up again; a `Map` will do. `ms` is what the answer took. */
 export interface Proofs { get(key: string): Obligation[] | undefined; set(key: string, answers: Obligation[], ms: number): unknown }
@@ -136,6 +136,7 @@ export class Checker {
   constructor(public program: any, opts?: { verifyCache?: Proofs; deferVerify?: boolean }) {
     this.verifyCache = opts?.verifyCache;
     this._deferVerify = !!opts?.deferVerify;
+    if (program?.items) program.items = flatten(program.items);
     this.collect();
   }
   verifyAllDeferred() {
@@ -155,7 +156,6 @@ export class Checker {
         // types that are left out come from the bodies, so they have to be in the text
         if (item.k === "fn") parts.push(exprSig({ ...item, body: null }), `${item._vt} ${(item.params ?? []).map((p: any) => p._vt).join()}`);
         else if (item.k === "impl") { parts.push(exprSig({ ...item, items: null })); visit(item.items); }
-        else if (item.k === "mod") { parts.push("mod " + item.name + "{"); visit(item.inline); parts.push("}"); }
         else parts.push(exprSig(item));
       }
     };
@@ -244,7 +244,6 @@ export class Checker {
       }
     };
     for (const item of prog.items) regType(item);
-    for (const item of prog.items) if (item.k === "mod" && item.inline) for (const sub of item.inline) regType(sub);
     // Built-in Json value type (unless the user defines their own)
     if (!this.enums.has("Json")) {
       this.enums.set("Json", new Map([
@@ -315,13 +314,6 @@ export class Checker {
             }
           }
         }
-      } else if (item.k === "mod" && item.inline) {
-        for (const sub of item.inline) if (sub.k === "fn") {
-          const sig = sigOf(sub);
-          this.fns.set(sub.name, sig);
-          if ((sub as any)._ns) this.fns.set(`${(sub as any)._ns}::${sub.name}`, sig);
-          this.ownerOfFn.set(sub, "");
-        }
       }
     }
   }
@@ -357,12 +349,8 @@ export class Checker {
         if (family(t) !== "bool" && family(t) !== "unknown") this.warn(`ghost invariant \`${g.name}\` of \`${sname}\` should be bool, got ${t}`, g.expr.sp, "ghost-type");
       }
     }
-    const checkFn = (node: any, owner: string) => {
-      if (!node.body) return;
-      this.checkFn(node, owner);
-    };
     // Constants first: their values are used while functions are checked.
-    const all = this.program.items.flatMap((item: any) => (item.k === "impl" || item.k === "trait" ? item.items : item.k === "mod" ? item.inline ?? [] : [item]));
+    const all = this.program.items.flatMap((item: any) => (item.k === "impl" || item.k === "trait" ? item.items : [item]));
     for (const item of all) if (item.k === "const" && item.value) {
       const t = this.infer(item.value, item.ty ? typeStr(item.ty) : "unknown", [new Map()], this.fnCtx(item, "unknown", ""));
       item.value._ty = t;
@@ -375,11 +363,8 @@ export class Checker {
       // `1 / 0` is wrong even if nothing uses the constant
       if (item.value.k !== "lit") this.verifyFn({ k: "fn", name: item.name, params: [], body: item.value, sp: item.sp }, "");
     }
-    for (const item of this.program.items) {
-      if (item.k === "fn") checkFn(item, "");
-      else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && sub.body) checkFn(sub, baseType(typeStr(item.forType)));
-      else if (item.k === "mod" && item.inline) for (const sub of item.inline) if (sub.k === "fn" && sub.body) checkFn(sub, "");
-    }
+    for (const { node, owner } of collectCheckableFns(this.program)) this.checkFn(node, owner);
+    if (!this._deferVerify) this.verifyNeverPanics();
     this.computeEffects();
     this.enforceEffects();
     return this.diags;
@@ -401,7 +386,9 @@ export class Checker {
             : x.name;
           if (nm && EFFECT_BUILTINS[nm] && !x._sig) effs.add(EFFECT_BUILTINS[nm]);
           if (x._sig?.node) callees.add(x._sig.node);
+          if (x._dyn) for (const f of this.implementations(x.name)) callees.add(f);
         }
+        if (x._fn) callees.add(x._fn); // used as a value: whoever gets it may call it
         for (const k in x) {
           if (k === "sp" || k.charCodeAt(0) === 95) continue;
           const v = x[k];
@@ -2075,22 +2062,56 @@ export class Checker {
     const fnName = node.name;
     const attrs: string[] = node.attrs ?? [];
     const crateTotal = (this.program.crateAttrs ?? []).some((a: string) => a.includes("total"));
-    const isTotal = attrs.some((a: string) => a === "total" || a.startsWith("total")) || crateTotal;
-    const neverPanics = attrs.some((a: string) => a.startsWith("never_panics")) || (this.program.crateAttrs ?? []).some((a: string) => a.includes("never_panics"));
+    const total = attrs.some((a: string) => a === "total" || a.startsWith("total")) || crateTotal;
     const add = (kind: string, msg: string, sp: any, status: Obligation["status"]) => {
       this.obligations.push({ kind, fn: fnName, msg, line: sp?.line ?? 1, col: sp?.col ?? 1, status });
     };
-    if (!node.body) return;
-    verifyFlow(this, node, { isTotal, add });
-    if (neverPanics) {
-      const mine = this.obligations.filter((o) => o.fn === fnName);
-      const bad = mine.some((o) => o.status === "failed");
-      const unk = mine.some((o) => o.status === "unknown");
-      add("never-panics", isTotal ? "function is total" : bad ? "function may panic (a proved-failing obligation exists)" : unk ? "function may panic (unproven obligations remain)" : "function provably does not panic", node.sp, bad || unk ? "unknown" : "proved");
+    if (node.body) verifyFlow(this, node, { total, add });
+  }
+
+  private traitBodies: Map<string, any[]> | undefined;
+  /** The bodies that a call of the trait method `name` may run. */
+  implementations(name: string): any[] {
+    if (!this.traitBodies) {
+      this.traitBodies = new Map();
+      for (const i of this.program.items) if (i.k === "trait" || (i.k === "impl" && i.traitName))
+        for (const f of i.items) if (f.k === "fn" && f.body) { const all = this.traitBodies.get(f.name); if (all) all.push(f); else this.traitBodies.set(f.name, [f]); }
+    }
+    return this.traitBodies.get(name) ?? [];
+  }
+
+  /**
+   * `#[never_panics]` holds when everything is proved that has to be proved in the function and in
+   * all functions it may run, and nothing else in them can stop the program. Running out of memory
+   * or of stack is not looked at. Needs the bodies of other functions, so it is never a cached answer.
+   */
+  verifyNeverPanics(): void {
+    const every = (this.program.crateAttrs ?? []).some((a: string) => a.includes("never_panics"));
+    const seen = new Map<any, { why: string | null; calls: Set<any> }>();
+    const look = (node: any) => {
+      let own = seen.get(node);
+      if (own) return own;
+      own = { why: null, calls: new Set() };
+      seen.set(node, own);
+      const may = (why: string, sp: any) => { own.why ??= `${why} (line ${sp?.line ?? node.sp?.line ?? 1})`; };
+      const add = (kind: string, msg: string, sp: any, status: Obligation["status"]) => { if (status !== "proved" && kind !== "termination") may(msg, sp); };
+      if (node.body) verifyFlow(this, node, { total: false, add, stops: { may, calls: (f) => own.calls.add(f) } });
+      return own;
+    };
+    for (const { node } of collectCheckableFns(this.program)) {
+      if (!every && !(node.attrs ?? []).some((a: string) => a.startsWith("never_panics"))) continue;
+      let why: string | null = null;
+      const runs = new Set([node]); // grows while it is walked: the nearest reason comes first
+      for (const f of runs) {
+        const own = look(f);
+        if (own.why) { why = f === node ? own.why : `it runs \`${f.name}\`, and there ${own.why}`; break; }
+        for (const g of own.calls) runs.add(g);
+      }
+      this.obligations.push({ kind: "never-panics", fn: node.name, msg: why ? `may panic: ${why}` : "function provably does not panic", line: node.sp?.line ?? 1, col: node.sp?.col ?? 1, status: why ? "unknown" : "proved" });
     }
   }
 
-  /** Interval of `e`; values of integer type never leave the checked i64 envelope. */
+  /** Interval of `e`; a value of an integer type is one that the type has. */
   evalInterval(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
     const iv = this.evalIntervalOf(e, env, lenMap, excl);
     const fit = e?._fit ? INT_RANGES[e._fit] : null;
@@ -2102,8 +2123,11 @@ export class Checker {
   private evalIntervalOf(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
     const v = this.rawInterval(e, env, lenMap, excl);
     const isValue = e && e.k !== "binary" && e.k !== "unary" && e.k !== "lit";
-    if (!isValue || typeof e._ty !== "string" || !INT_FAMILY.has(baseType(e._ty.replace(/^&mut\s+|^&/, "")))) return v;
-    return { lo: Math.max(v.lo, I64_MIN), hi: Math.min(v.hi, I64_MAX) };
+    if (!isValue || typeof e._ty !== "string") return v;
+    const ty = baseType(e._ty.replace(/^&mut\s+|^&/, "")), range = INT_RANGES[ty === "int" ? "i64" : ty];
+    if (!range) return v;
+    const lo = Math.max(v.lo, range.lo), hi = Math.min(v.hi, range.hi);
+    return lo <= hi ? { lo, hi } : { ...range };
   }
 
   private rawInterval(e: any, env: Map<string, Interval>, lenMap: Map<string, Interval>, excl: Map<string, Set<number>>): Interval {
@@ -2433,18 +2457,21 @@ export class Checker {
   }
 }
 
+/** What modules hold joins the other items, at any depth; `_ns` names the module something was in. */
+function flatten(items: any[], ns = ""): any[] {
+  return items.flatMap((it) => {
+    if (it.k === "mod" && it.inline) return flatten(it.inline, it.name);
+    if (ns) it._ns ??= ns;
+    return [it];
+  });
+}
+/** Every function that has a body, with the type or trait it belongs to. */
 export function collectCheckableFns(program: any): { node: any; owner: string }[] {
   const out: { node: any; owner: string }[] = [];
-  const visit = (items: any[]) => {
-    for (const item of items ?? []) {
-      if (item.k === "fn" && item.body) out.push({ node: item, owner: "" });
-      else if (item.k === "impl") {
-        const owner = baseType(typeStr(item.forType));
-        for (const sub of item.items ?? []) if (sub.k === "fn" && sub.body) out.push({ node: sub, owner });
-      } else if (item.k === "mod" && item.inline) visit(item.inline);
-    }
-  };
-  visit(program?.items ?? []);
+  for (const item of program?.items ?? []) {
+    const owner = item.k === "impl" ? baseType(typeStr(item.forType)) : item.k === "trait" ? item.name : "";
+    for (const node of item.k === "fn" ? [item] : owner ? item.items : []) if (node.k === "fn" && node.body) out.push({ node, owner });
+  }
   return out;
 }
 

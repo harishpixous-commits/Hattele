@@ -19,6 +19,7 @@ import {
   INT_RANGES, baseType, builtinOf, collectNames, exprDeterministic, exprLenKey, exprSig, family, fixedLen,
   isInt, isOrdered, plainFamily, substituteResult, varId, type Checker, type Interval, type Obligation, type RelAssumption,
 } from "./checker.ts";
+import { isTotal } from "./signatures.ts";
 
 type Env = Map<string, Interval>;
 interface Fact { rel: RelAssumption; names: string[]; lens: string[] }
@@ -26,6 +27,8 @@ interface State { env: Env; lens: Env; rels: Fact[]; mutated: Set<string>; dead:
 interface LoopCtx { breaks: State[]; continues: State[] }
 interface ReturnPoint { expr: any; st: State }
 type Add = (kind: string, msg: string, sp: any, status: Obligation["status"]) => void;
+/** What can stop the program although every obligation is proved, and the functions that may run. */
+export interface Stops { may: (why: string, sp: any) => void; calls: (node: any) => void }
 
 const wide = (): Interval => ({ lo: -Infinity, hi: Infinity });
 const NO_EXCL: Map<string, Set<number>> = new Map();
@@ -45,6 +48,11 @@ const PURE_METHODS = new Set([
   "abs", "sqrt", "floor", "ceil", "round", "pow", "to_vec", "as_slice", "capacity", "union", "intersection", "difference",
   "cmp", "partial_cmp", "peek", "to_owned", "position", "skip", "take", "rev", "flatten",
 ]);
+
+/** Built-in methods that run the function they are given as their last argument. */
+const TAKES_FN = new Set(["map", "filter", "retain", "fold", "reduce", "find", "any", "all", "min_by", "max_by", "sort_by", "sort_by_key", "unwrap_or_else", "and_then"]);
+/** Built-in methods that divide, and what they compute. */
+const DIVIDES: Record<string, string> = { div_euclid: "/", wrapping_div: "/", saturating_div: "/", rem_euclid: "%", wrapping_rem: "%" };
 
 function isScalar(e: any): boolean {
   const f = plainFamily(e);
@@ -173,8 +181,8 @@ function substNames(e: any, map: Map<string, any>): any {
   return o;
 }
 
-export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean; add: Add }): void {
-  const { isTotal, add } = opts;
+export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; add: Add; stops?: Stops }): void {
+  const { total, add, stops } = opts;
   const params: any[] = node.params ?? [];
   const idOf = (p: any): string => (p.selfKind ? "self" : varId(p));
   const paramIds = new Set<string>(params.map(idOf));
@@ -214,6 +222,29 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
       });
     }
   }
+
+  // ---- what can stop the program although no obligation speaks of it ----
+  const may = (why: string, sp: any, s: State) => { if (stops && emit && !s.dead) stops.may(why, sp); };
+  /** Variables that always hold a function named or written here: what that does is looked at where it stands. */
+  const ownClosures = new Set<string>();
+  if (stops) visit(node.body, (x) => { if (x.k === "let" && (x.init?.k === "closure" || x.init?._fn)) for (const id of boundIds(x.pat)) if (!mutatedAnywhere.has(id)) ownClosures.add(id); });
+  const ownFn = (e: any): boolean => e.k === "closure" || !!e._fn || (e.k === "name" && ownClosures.has(varId(e)));
+  const constants = new Set<any>();
+  /** Built-ins, functions of the program and closures that a call may run. */
+  const callStops = (e: any, s: State) => {
+    if (!stops || !emit || s.dead || e._variant || e._struct) return;
+    if (e._sig) { stops.calls(e._sig.node); return; }
+    if (e._dyn) { for (const node of checker.implementations(e.name)) stops.calls(node); return; }
+    const args: any[] = e.args ?? [], path = e.k === "call" && e.f?.k === "path" ? e.f.parts : null, own = path ? path[path.length - 1] : builtinOf(e);
+    if (own === null) { if (!ownFn(e.f)) may(`the call of \`${e.f?.name ?? "a value"}\` runs a function that is not known here`, e.sp, s); return; }
+    if (own === "new" && path) return;
+    if (TAKES_FN.has(own) && !ownFn(args[args.length - 1])) may(`\`${own}\` runs a function that is not known here`, e.sp, s);
+    const x = e.k === "method" ? e.obj : args[0], ty = String(x?._ty ?? "unknown");
+    if (own === "abs" && isInt(x)) { const r = INT_RANGES[baseType(ty.replace(/^(&mut\s+|&)+/, ""))], v = evalIv(x, s); if (!r || -v.lo > r.hi) may("`abs` may overflow", e.sp, s); return; }
+    if ((own === "int" || own === "float") && e.k === "call" && ["int", "float", "bool"].includes(plainFamily(x))) return;
+    if (DIVIDES[own] && isInt(x)) return; // has its obligation
+    if (!isTotal(e.k === "method" || path ? ty : "", own)) may(`\`${own}\` may stop the program`, e.sp, s);
+  };
 
   /** The places this node itself writes. */
   function written(x: any): any[] {
@@ -380,12 +411,15 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
 
   const operator = (op: string, l: any, r: any, ty: string, sp: any, s: State) => {
     if (!emit) return;
+    if (["+", "-", "*", "/", "%"].includes(op) && !["int", "float", "str"].includes(family(ty))) may(`\`${op}\` on a type that is not known here`, sp, s);
     if (op === "/" || op === "%") {
       if (family(ty) === "float") return; // x / 0.0 is infinite or NaN
       const d = evalIv(r, s);
       let st: Obligation["status"] = d.lo > 0 || d.hi < 0 ? "proved" : d.lo === 0 && d.hi === 0 ? "failed" : "unknown";
       if (st === "unknown" && evalB({ k: "binary", op: "!=", l: r, r: { k: "lit", v: 0, litKind: "int" } }, s) === true) st = "proved";
       report(op === "/" ? "division" : "remainder", `divisor ${st === "proved" ? "is provably non-zero" : st === "failed" ? "is provably zero" : "may be zero"}`, sp, st);
+      const least = INT_RANGES[baseType(ty)]?.lo;
+      if (op === "/" && least !== undefined && least < 0 && !(evalIv(l, s).lo > least || d.lo > -1 || d.hi < -1) && -least > INT_RANGES[baseType(ty)].hi) may("`/` may overflow", sp, s);
     } else if (op === "<<" || op === ">>") {
       const n = evalIv(r, s);
       const st: Obligation["status"] = n.lo >= 0 && n.hi < 64 ? "proved" : n.hi < 0 || n.lo >= 64 ? "failed" : "unknown";
@@ -411,9 +445,10 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   };
 
   const indexObligation = (e: any, s: State) => {
-    if (!emit || baseType(String(e.obj?._ty ?? "")) === "Map") return;
+    if (!emit) return;
+    if (baseType(String(e.obj?._ty ?? "").replace(/^(&mut\s+|&)+/, "")) === "Map") { may("the map may not have this key", e.sp, s); return; }
     const idx = evalIv(e.idx, s);
-    if (e.idx?.k === "range") return;
+    if (e.idx?.k === "range") { may("the range may be out of bounds", e.sp, s); return; }
     const key = exprLenKey(e.obj);
     const len = (key !== null ? s.lens.get(key) : freshLen(e.obj, s)) ?? { lo: 0, hi: Infinity };
     let st: Obligation["status"] = idx.lo >= 0 && idx.hi < len.lo ? "proved" : idx.hi < 0 || idx.lo >= len.hi ? "failed" : "unknown";
@@ -452,7 +487,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   };
 
   const recursionObligation = (e: any, s: State) => {
-    if (!isTotal || !emit) return;
+    if (!total || !emit) return;
     const dec = node.contracts?.decreases ?? (() => { const p = params.find((q) => !q.selfKind && q.name !== "_"); return p ? { k: "name", name: p.name, _ty: p.ty ? baseTypeOf(p) : "unknown" } : null; })();
     let ok = false;
     if (dec && !hasEffects(dec)) {
@@ -498,7 +533,33 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
   };
   const walkExpr = (e: any, s: State): void => {
     switch (e.k) {
-      case "lit": case "name": case "path": return;
+      case "lit": return;
+      case "name": case "path":
+        if (!stops || !emit || s.dead) return;
+        if (e._fn) stops.calls(e._fn);
+        // the value of a constant is worked out where it is used
+        if (e._const && !constants.has(e._const)) { constants.add(e._const); walk(e._const.value, clone(s)); constants.delete(e._const); }
+        return;
+      case "unary": {
+        walk(e.expr, s);
+        const r = e.op === "-" && e.expr?.k !== "lit" ? INT_RANGES[baseType(String(e._ty ?? ""))] : null;
+        if (r && -evalIv(e.expr, s).lo > r.hi) may("`-` may overflow", e.sp, s);
+        return;
+      }
+      case "cast": {
+        walk(e.expr, s);
+        const v = evalIv(e.expr, s);
+        if (e._to === "char" && e._from === "int" && !((v.lo >= 0 && v.hi < 0xd800) || (v.lo > 0xdfff && v.hi <= 0x10ffff))) may("not every number is a `char`", e.sp, s);
+        return;
+      }
+      case "arrayrepeat": walk(e.elem, s); walk(e.count, s); if (!(evalIv(e.count, s).lo >= 0)) may("the length may be negative", e.sp, s); return;
+      case "range": {
+        walk(e.lo, s); walk(e.hi, s);
+        const lo = e.lo ? evalIv(e.lo, s).lo : 0, hi = e.hi ? evalIv(e.hi, s).hi : Infinity;
+        if (!(hi - lo < 1e7)) may("the range may be too large for a `Vec`", e.sp, s);
+        return;
+      }
+      case "prove": walk(e.expr, s); if (evalB(e.expr, s) !== true) may("`prove!` is not shown to hold", e.sp, s); return;
       case "binary": {
         walk(e.l, s);
         if (e.op === "&&" || e.op === "||") {
@@ -512,7 +573,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
         operator(e.op, e.l, e.r, e._ty ?? "unknown", e.sp, s);
         return;
       }
-      case "index": walk(e.obj, s); walk(e.idx, s); indexObligation(e, s); return;
+      case "index": walk(e.obj, s); if (e.idx?.k === "range") { walk(e.idx.lo, s); walk(e.idx.hi, s); } else walk(e.idx, s); indexObligation(e, s); return;
       case "assign": walkAssign(e, s); return;
       case "call": case "method": walkCall(e, s); return;
       case "ref": walk(e.expr, s); if (e.mut) killPlace(s, e.expr); return;
@@ -580,10 +641,12 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
       case "macro": {
         const checked = e.name === "assert" ? 1 : e.name === "assert_eq" || e.name === "assert_ne" ? 2 : 0;
         walkAll(checked ? e.args.slice(0, checked) : e.args, s);
-        if (e.name === "panic" || e.name === "todo" || e.name === "unreachable") s.dead = true;
+        if (/^(panic|todo|unreachable|unimplemented)$/.test(e.name)) { may(`\`${e.name}!\` may be reached`, e.sp, s); s.dead = true; }
+        if (e.name.startsWith("debug_assert")) may(`\`${e.name}!\` may fail`, e.sp, s);
         if (!checked) return;
         // the message is only built when the check fails
         const [l, r] = e.args, cond = checked === 1 ? l : { k: "binary", op: e.name === "assert_eq" ? "==" : "!=", l, r, _ty: "bool" }, failed = clone(s);
+        if (evalB(cond, s) !== true) may(`\`${e.name}!\` is not shown to hold`, e.sp, s);
         refine(failed, cond, false);
         walkAll(e.args.slice(checked), failed);
         refine(s, cond, true);
@@ -636,6 +699,9 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     }
     if (e.k === "call" && e._sig?.node === node && !inClosure) recursionObligation(e, s);
     callObligations(e, s);
+    callStops(e, s);
+    const divides = e.k === "method" && isInt(e.obj) ? DIVIDES[builtinOf(e) ?? ""] : undefined;
+    if (divides) operator(divides, e.obj, e.args[0], "i64", e.sp, s);
     for (const a of e.args ?? []) if (a?.k === "ref" && a.mut) killPlace(s, a.expr);
     if (e.k === "call") for (const a of mutatedArgs(e)) killPlace(s, a);
     if (e.k === "method") {
@@ -680,7 +746,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
 
   // ---- loops ----
   const walkLoop = (e: any, s: State) => {
-    if (e.k === "for") walk(e.iter, s);
+    if (e.k === "for") { if (e.iter?.k === "range") { walk(e.iter.lo, s); walk(e.iter.hi, s); } else walk(e.iter, s); }
     const patNames = e.k === "for" ? boundIds(e.pat) : [];
     withScope(s, patNames, () => loopBody(e, s, patNames));
   };
@@ -771,7 +837,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { isTotal: boolean
     if (e.k === "for") {
       const endless = e.iter?.k === "range" && !e.iter.hi;
       report("termination", endless ? "`for` over an open range may not terminate" : "bounded `for` loop terminates", e.sp, endless ? "unknown" : "proved");
-    } else if (isTotal) {
+    } else if (total) {
       const ok = e.decreases ? loopDecreases(e, entry) : false;
       report("termination", ok ? "loop provably decreases its variant" : "loop termination not established (needs a `decreases` measure that stays >= 0 and gets smaller on every iteration)", e.sp, ok ? "proved" : "unknown");
     }
