@@ -132,7 +132,7 @@ test("what the list of total built-ins says holds for every kind of value", asyn
     if (skip.has(name)) continue;
     const given = type ? METHOD_SIGS.get(type)?.get(name) : FN_SIGS.get(name), [sig, turbos] = given ? [given, []] : special[name] ?? [];
     if (!sig) throw new Error(`no signature for ${type}.${name}`);
-    const params = split(inside(sig)).filter((p) => p !== "?I");
+    const params = split(inside(sig)).filter((p) => p !== "?I" && !p.endsWith("*"));
     for (const self of type ? values[type] : [""]) for (let k = 0; k < 5; k++) {
       const args = params.map((p, i) => { const vs = p === "S" ? values[type] : values[p]; if (!vs) throw new Error(`no value for ${p} of ${type}.${name}`); return vs[(k + i) % vs.length]; });
       const turbo = turbos?.length ? turbos[k % turbos.length] : "";

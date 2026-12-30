@@ -73,7 +73,8 @@ fn main() {
     println!("path={}", route_path());
     println!("{}", render_to_string(|| app()));
     println!("---");
-    println!("{}", hydrate("#app", || el("p", Map::new(), vec![text("hi")])));
+    hydrate("#app", || el("p", Map::new(), vec![text("hi")]));
+    println!("{}", render_to_string(|| el("p", Map::new(), vec![text("hi")])));
 }
 `;
 
@@ -389,7 +390,7 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
       expect(r.status, r.stderr + r.stdout).toBe(0);
       const html = readFileSync(out, "utf8");
       expect(html).toContain('<div id="app"></div>');
-      for (const sym of ["__htSignal", "__htEachKeyed", "__htRouter", "__htScoped", "__htQuery", "__htHydrate", "data-ht-style"]) {
+      for (const sym of ["__signal", "__each_keyed", "__router", "__scoped", "__query_json", "__hydrate", "data-ht-style"]) {
         expect(html).toContain(sym);
       }
     } finally { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }

@@ -10,57 +10,10 @@
 // booleans, null, JS Map/Array, variants {$v, a} and VM closures {$fn, caps}.
 
 import { execFileSync } from "node:child_process";
+import { common } from "./common.ts";
 
 export interface HtHost {
   invokeCallable(cal: any, args: any[]): any;
-}
-
-const VOID_TAGS: Record<string, 1> = {
-  area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1,
-  link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1,
-};
-
-export function htEscape(s: any): string {
-  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-
-function htDispDebug(v: any): string {
-  if (typeof v === "string") return JSON.stringify(v);
-  return htDisp(v);
-}
-
-function htDisp(v: any): string {
-  if (v === null || v === undefined) return "()";
-  if (typeof v === "string") return v;
-  if (typeof v === "boolean") return v ? "true" : "false";
-  if (typeof v === "number" || typeof v === "bigint") return String(v);
-  if (v instanceof Map) return `{${[...v.entries()].map(([k, val]) => `${htDispDebug(k)}: ${htDispDebug(val)}`).join(", ")}}`;
-  if (v instanceof Set) return `{${[...v].map(htDispDebug).join(", ")}}`;
-  if (Array.isArray(v)) return `[${v.map(htDispDebug).join(", ")}]`;
-  if (typeof v === "object") {
-    if ("$fn" in v) return "<closure>";
-    if ("$v" in v) {
-      const args = v.a ?? [];
-      if (args.length) return `${v.$v}(${args.map(htDispDebug).join(", ")})`;
-      return String(v.$v);
-    }
-    return String(v);
-  }
-  return String(v);
-}
-
-function htToJsonValue(v: any): any {
-  if (v === null || v === undefined) return { $v: "Null", a: [] };
-  if (typeof v === "boolean") return { $v: "Bool", a: [v] };
-  if (typeof v === "number") return { $v: "Num", a: [v] };
-  if (typeof v === "string") return { $v: "Str", a: [v] };
-  if (Array.isArray(v)) return { $v: "Arr", a: [v.map(htToJsonValue)] };
-  if (typeof v === "object") {
-    const m = new Map<string, any>();
-    for (const k of Object.keys(v)) m.set(k, htToJsonValue(v[k]));
-    return { $v: "Obj", a: [m] };
-  }
-  return { $v: "Null", a: [] };
 }
 
 function isCallableV(fn: any): boolean {
@@ -265,10 +218,11 @@ export class HtRuntime {
   batch(fn: any) {
     if (!isCallableV(fn)) throw new Error("batch() expects a closure");
     this.batchDepth++;
-    try { return this.call(fn, []); } finally {
+    try { this.call(fn, []); } finally {
       this.batchDepth--;
       if (this.batchDepth === 0) this.scheduleFlush();
     }
+    return null;
   }
   untracked(fn: any) {
     if (!isCallableV(fn)) throw new Error("untracked() expects a closure");
@@ -278,40 +232,26 @@ export class HtRuntime {
   }
 
   // ---- views ----
-  view(h: string): HtView { return { $ht: "view", h }; }
-  html(v: any): string {
-    if (v === null || v === undefined || typeof v === "boolean") return "";
-    if (isView(v)) return v.h;
-    if (Array.isArray(v)) return v.map((x) => this.html(x)).join("");
-    if (typeof v === "string") return htEscape(v);
-    return htEscape(htDisp(v));
+  view(h: string, s = ""): HtView { return { $ht: "view", h, s }; }
+  text(v: any) { return this.view(common.__ui_text(v), common.__disp(v)); }
+  fragment(v: any): HtView {
+    if (isView(v)) return v;
+    if (!Array.isArray(v)) return v === null || v === undefined || typeof v === "boolean" ? this.view("") : this.text(v);
+    const all = v.map((x) => this.fragment(x));
+    return this.view(all.map((x) => x.h).join(""), all.map((x) => x.s).join(""));
   }
-  text(s: any) {
-    return this.view(htEscape(typeof s === "string" ? s : htDisp(s)));
+  html(v: any): string { return this.fragment(v).h; }
+  /** The attributes of an element; an input that shows a signal takes no value or checked of its own. */
+  attrs(attrs: Map<string, string>, without?: string): Map<string, string> {
+    return new Map(Array.from(attrs, ([k, v]): [string, string] => [common.__attrName("el", k), v]).filter(([k]) => k !== without));
   }
-  attrs(attrs: any): Map<string, string> {
-    const out = new Map<string, string>();
-    if (attrs instanceof Map) {
-      for (const [k, v] of attrs) {
-        const key = String(k);
-        if (!/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(key)) throw new Error("el: invalid attribute name " + JSON.stringify(key));
-        if (v === null || v === undefined || v === false) continue;
-        out.set(key, v === true ? "" : String(v));
-      }
-    }
-    return out;
+  el(tag: string, attrs: Map<string, string>, children: any) {
+    let out = "<" + common.__tagName("el", tag);
+    for (const [k, v] of this.attrs(attrs)) out += " " + k + '="' + common.__escape(v) + '"';
+    if (common.__isVoid(tag)) return this.view(out + ">");
+    const inner = this.fragment(children);
+    return this.view(out + ">" + (tag.toLowerCase() === "style" ? common.__cssText(inner.s) : inner.h) + "</" + tag + ">");
   }
-  el(tag: any, attrs: any, children: any) {
-    const t = String(tag ?? "");
-    if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(t)) throw new Error("el: invalid tag name " + JSON.stringify(t));
-    let out = "<" + t;
-    for (const [k, v] of this.attrs(attrs)) out += " " + k + '="' + htEscape(v) + '"';
-    out += ">";
-    if (VOID_TAGS[t.toLowerCase()]) return this.view(out);
-    out += this.html(children);
-    return this.view(out + "</" + t + ">");
-  }
-  fragment(children: any) { return this.view(this.html(children)); }
   when(cond: any, fn: any) {
     if (!cond) return this.view("");
     if (!isCallableV(fn)) throw new Error("when() expects a closure");
@@ -341,48 +281,19 @@ export class HtRuntime {
     }
     return this.view(out);
   }
-  normAttrsWith(attrs: any, extra: Map<string, string>): Map<string, string> {
-    const p = this.attrs(attrs);
-    for (const [k, v] of extra) p.set(k, v);
-    return p;
+  /** An input without its end, which says what the signal holds. */
+  private input(attrs: Map<string, string>, type: string, last: string) {
+    const p = this.attrs(attrs, type === "checkbox" ? "checked" : "value");
+    if (type === "checkbox" || !p.get("type")) p.set("type", type);
+    return this.view(this.el("input", p, []).h.slice(0, -1) + last + ">");
   }
-  field(sig: any, attrs: any) {
-    const val = String(sig.get() ?? "");
-    const p = this.attrs(attrs);
-    if (!p.has("type")) p.set("type", "text");
-    const v = this.el("input", p, []);
-    return { $ht: "view", h: v.h.replace(/>$/, ' value="' + htEscape(val) + '">') };
-  }
-  numberField(sig: any, attrs: any) {
-    const val = htDisp(sig.get());
-    const p = this.attrs(attrs);
-    if (!p.has("type")) p.set("type", "number");
-    const v = this.el("input", p, []);
-    return { $ht: "view", h: v.h.replace(/>$/, ' value="' + htEscape(val) + '">') };
-  }
-  checkbox(sig: any, attrs: any) {
-    const on = !!sig.get();
-    const p = this.attrs(attrs);
-    p.set("type", "checkbox");
-    const v = this.el("input", p, []);
-    return { $ht: "view", h: on ? v.h.replace(/>$/, ' checked="">') : v.h };
-  }
-  selectField(sig: any, options: any, attrs: any) {
-    const cur = String(sig.get() ?? "");
-    const opts = Array.isArray(options) ? options : [];
-    let optsHtml = "";
-    for (const opt of opts) {
-      const os = String(opt);
-      const op = new Map<string, string>();
-      op.set("value", os);
-      if (os === cur) op.set("selected", "");
-      optsHtml += this.el("option", op, [this.text(os)]).h;
-    }
-    const p = this.attrs(attrs);
-    let out = "<select";
-    for (const [k, v] of p) out += " " + k + '="' + htEscape(v) + '"';
-    out += ">" + optsHtml + "</select>";
-    return this.view(out);
+  private value(sig: any): string { return ' value="' + common.__ui_text(sig.get()) + '"'; }
+  field(sig: any, attrs: any) { return this.input(attrs, "text", this.value(sig)); }
+  numberField(sig: any, attrs: any) { return this.input(attrs, "number", this.value(sig)); }
+  checkbox(sig: any, attrs: any) { return this.input(attrs, "checkbox", sig.get() ? ' checked=""' : ""); }
+  selectField(sig: any, options: string[], attrs: any) {
+    const now = sig.get(), list = options.map((o) => this.el("option", new Map(o === now ? [["value", o], ["selected", ""]] : [["value", o]]), [this.text(o)]));
+    return this.el("select", this.attrs(attrs, "value"), list);
   }
   evValue(e: any) { return e && e.target && "value" in e.target ? String(e.target.value ?? "") : ""; }
   evChecked(e: any) { return !!(e && e.target && e.target.checked); }
@@ -391,88 +302,10 @@ export class HtRuntime {
   evPrevent(e: any) { if (e && typeof e.preventDefault === "function") e.preventDefault(); return null; }
 
   // ---- scoped CSS ----
-  hash(s: any): string {
-    let h = 5381;
-    const text = String(s ?? "");
-    for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
-    return h.toString(36);
-  }
-  scopeClass(scope: any): string {
-    return "ht-" + String(scope ?? "scope").replace(/[^A-Za-z0-9_-]/g, "-");
-  }
-  scopeCss(scope: any, css: any): string {
-    const cls = "." + this.scopeClass(scope);
-    const text = String(css ?? "");
-    const rewriteSel = (sel: string) => {
-      const out: string[] = [];
-      for (let p0 of sel.split(",")) {
-        const p = p0.trim();
-        if (!p) continue;
-        if (p === ":self" || p === ":host") { out.push(cls); continue; }
-        if (p.indexOf(":self") >= 0) { out.push(p.replace(/:self/g, cls)); continue; }
-        if (p === "body" || p === "html" || p === "root") { out.push(p); continue; }
-        out.push(cls + " " + p);
-      }
-      return out.join(", ");
-    };
-    const parseBlock = (src: string): string => {
-      let out = "";
-      let i = 0;
-      while (i < src.length) {
-        while (i < src.length && /\s/.test(src[i])) { out += src[i]; i++; }
-        if (i >= src.length) break;
-        if (src[i] === "/" && src[i + 1] === "*") {
-          const endc = src.indexOf("*/", i + 2);
-          if (endc < 0) break;
-          i = endc + 2;
-          continue;
-        }
-        if (src[i] === "@") {
-          let j = i;
-          while (j < src.length && src[j] !== "{" && src[j] !== ";") j++;
-          if (j >= src.length) { out += src.slice(i); break; }
-          if (src[j] === ";") { out += src.slice(i, j + 1); i = j + 1; continue; }
-          const head = src.slice(i, j + 1);
-          let depth = 1;
-          let k = j + 1;
-          while (k < src.length && depth > 0) {
-            if (src[k] === "{") depth++;
-            else if (src[k] === "}") depth--;
-            if (depth > 0) k++;
-          }
-          const body = src.slice(j + 1, k);
-          if (/^@(media|supports|layer|container|document)/i.test(head)) out += head + parseBlock(body) + "}";
-          else out += head + body + "}";
-          i = k + 1;
-          continue;
-        }
-        const b = src.indexOf("{", i);
-        if (b < 0) { out += src.slice(i); break; }
-        const sel = src.slice(i, b);
-        let d2 = 1;
-        let q = b + 1;
-        while (q < src.length && d2 > 0) {
-          if (src[q] === "{") d2++;
-          else if (src[q] === "}") d2--;
-          if (d2 > 0) q++;
-        }
-        const decls = src.slice(b + 1, q);
-        out += rewriteSel(sel) + "{" + decls + "}";
-        i = q + 1;
-      }
-      return out;
-    };
-    return parseBlock(text);
-  }
-  style(css: any) {
-    const text = String(css ?? "");
-    return this.el("style", new Map<string, string>([["data-ht-style", this.hash(text)]]), [this.view(text)]);
-  }
-  scoped(scope: any, css: any, children: any) {
-    const cls = this.scopeClass(scope);
-    const styleView = this.style(this.scopeCss(scope, css));
-    const wrapper = this.el("div", new Map<string, string>([["class", cls], ["data-ht-scope", String(scope ?? "")]]), children);
-    return this.view(styleView.h + wrapper.h);
+  style(css: string) { return this.el("style", new Map([["data-ht-style", common.__htHash(css)]]), [this.text(css)]); }
+  scoped(scope: string, css: string, children: any) {
+    const inner = this.el("div", new Map([["class", common.__htScopeClass(scope)], ["data-ht-scope", scope]]), children);
+    return this.view(this.style(common.__htScopeCss(scope, css)).h + inner.h);
   }
 
   // ---- router ----
@@ -486,53 +319,6 @@ export class HtRuntime {
     if (!isCallableV(renderFn)) throw new Error("route() expects a render closure");
     return { $ht: "route", pattern: String(pattern), render: renderFn };
   }
-  matchRoute(pattern: any, fullPath: any): Map<string, string> | null {
-    const raw = String(fullPath ?? "/");
-    const qi = raw.indexOf("?");
-    let pathname = qi >= 0 ? raw.slice(0, qi) : raw;
-    const qs = qi >= 0 ? raw.slice(qi + 1) : "";
-    if (!pathname.startsWith("/")) pathname = "/" + pathname;
-    if (pathname.length > 1 && pathname.endsWith("/")) pathname = pathname.slice(0, -1);
-    const params = new Map<string, string>();
-    if (qs) {
-      for (const pair of qs.split("&")) {
-        if (!pair) continue;
-        const eq = pair.indexOf("=");
-        let k = eq < 0 ? pair : pair.slice(0, eq);
-        let v = eq < 0 ? "" : pair.slice(eq + 1);
-        try {
-          k = decodeURIComponent(k.replace(/\+/g, " "));
-          v = decodeURIComponent(v.replace(/\+/g, " "));
-        } catch { /* keep raw */ }
-        params.set(k, v);
-      }
-    }
-    const splitPath = (p: string) => {
-      const s = String(p ?? "/");
-      if (s === "" || s === "/") return [] as string[];
-      return s.replace(/^\/+|\/+$/g, "").split("/");
-    };
-    let pat = String(pattern ?? "/");
-    if (pat === "*") { params.set("*", splitPath(pathname).join("/")); return params; }
-    let wildcard = false;
-    if (pat.endsWith("/*")) { wildcard = true; pat = pat.slice(0, -2) || "/"; }
-    const patSegs = splitPath(pat);
-    const pathSegs = splitPath(pathname);
-    if (wildcard) { if (pathSegs.length < patSegs.length) return null; }
-    else if (patSegs.length !== pathSegs.length) return null;
-    for (let i = 0; i < patSegs.length; i++) {
-      const seg = patSegs[i];
-      if (seg.startsWith(":")) {
-        let val = pathSegs[i];
-        try { val = decodeURIComponent(val); } catch { /* keep raw */ }
-        params.set(seg.slice(1), val);
-      } else if (seg !== "*" && seg !== pathSegs[i]) return null;
-    }
-    if (wildcard) {
-      params.set("*", pathSegs.slice(patSegs.length).map((s) => { try { return decodeURIComponent(s); } catch { return s; } }).join("/"));
-    }
-    return params;
-  }
   router(routes: any) {
     const path = this.routePath();
     const list = Array.isArray(routes) ? routes : [];
@@ -542,7 +328,7 @@ export class HtRuntime {
         const isWild = r.pattern === "*" || r.pattern.endsWith("/*");
         if (pass === 0 && isWild) continue;
         if (pass === 1 && !isWild) continue;
-        const params = this.matchRoute(r.pattern, path);
+        const params = common.__htMatchRoute(r.pattern, path);
         if (params) return this.call(r.render, [params]);
       }
     }
@@ -603,15 +389,15 @@ export class HtRuntime {
       const method = String(q.method ?? "GET").toUpperCase();
       let out: string;
       if (method === "GET" || method === "HEAD") {
-        out = String(execFileSync("curl", ["-sS", "-f", "-m", "15", url], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+        out = String(execFileSync("curl", common.__curlArgs(url, ["-f"]), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
       } else {
-        out = String(execFileSync("curl", ["-sS", "-f", "-m", "15", "-X", method, "-H", "content-type: text/plain; charset=utf-8", "--data-binary", String(q.body ?? ""), url], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+        out = String(execFileSync("curl", common.__curlArgs(url, ["-f", "-X", method, "-H", "content-type: text/plain; charset=utf-8", "--data-binary", String(q.body ?? "")]), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
       }
       q.errSig.set("");
       if (q.isJson) {
-        let parsed: any;
-        try { parsed = JSON.parse(out); } catch (e: any) { fail("invalid JSON: " + String(e?.message ?? e)); return; }
-        q.dataSig.set(htToJsonValue(parsed));
+        const json = common.__json_parse(out);
+        if (json.$v === "Err") { fail(json.a[0]); return; }
+        q.dataSig.set(json.a[0]);
       } else {
         q.dataSig.set(out);
       }
@@ -643,11 +429,6 @@ export class HtRuntime {
       this.pending = savedPending;
       this.flushing = savedFlushing;
     }
-  }
-  mountOrHydrate(sel: any, fn: any) {
-    void sel;
-    // Non-browser backends have no DOM: render the app once and return the HTML.
-    return this.renderToString(fn);
   }
 
   callMethod(receiver: any, name: string, args: any[]): any {

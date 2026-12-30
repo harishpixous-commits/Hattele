@@ -70,10 +70,13 @@ and so is a type nothing in the program decides (`type-unknown`: write an annota
   declared (range-checked, section 4) and an integer where a float is declared. In arithmetic
   and comparisons an integer and a float give a float. `str`, `char`, `bool`, `Option` and
   `Result` never convert by themselves.
-- `==` and `!=` need two values of the same type (not functions). `< <= > >=` work on numbers,
-  `str` and `char`. `sort`, `min` and `max` also order `bool` (`false` first), tuples and `Vec`
-  (element by element), `Option` (`None` first) and `Result` (`Ok` first); text is ordered by
-  code point and NaN comes last. A struct or enum has no order: use `sort_by_key` or `sort_by`.
+- `==` and `!=` need two values of the same type (not functions). They compare part by part, so a
+  value with a NaN in it is not equal to itself; signals and handles are equal only to themselves.
+  `< <= > >=` work on numbers, `str` and `char`. `sort`, `min` and `max` also order `bool` (`false`
+  first), tuples and `Vec` (element by element), `Option` (`None` first) and `Result` (`Ok` first);
+  text is ordered by code point and NaN comes last. A struct or enum has no order: use `sort_by_key`
+  or `sort_by`.
+- `& | ^` take two integers or two `bool`s; both sides run.
 - `as` converts between numbers, from `bool` and `char` to an integer, from an integer to
   `char`, and anything printable to `str`. Text becomes a number with `parse`, `int` or `float`.
 - Conditions are `bool`. The branches of an `if` or `match` whose value is used have one type;
@@ -164,6 +167,21 @@ variant that is known to stay non-negative; without a lower bound the result is 
   calls on the VM and at the limit of the JS engine or the operating system elsewhere.
 - Strings are immutable; `+` concatenates; indexing yields `char` (codepoint);
   `s[i]` bounds are codepoint indices.
+- A number becomes text with the fewest digits that give it back and never with an exponent: `1e21`
+  is `1000000000000000000000`, a whole float has no `.0`, and there are `inf`, `-inf` and `NaN`. Zero
+  has no sign. `{:.2}` rounds the exact value, and what lies in the middle goes to the even digit.
+- `s.parse::<T>()` reads the whole text, with spaces around it if there are any: `-12` and `+7`, for a
+  float also `1e3`, `.5`, `inf` and `NaN`, `true` or `false`, one `char`. Anything else, and a number
+  that does not fit in `T`, is an `Err`. `int(s)` and `float(s)` stop the program there. None of the
+  messages holds the text, which may be a secret. `int(x)` of a float is `x as i64`.
+- `clone()` copies all that a value holds, at any depth. Closures, signals and handles stay the ones
+  they are. `clamp(low, high)` needs `low <= high`. `min(a, b, ...)` and `max` take two or more values.
+- An integer `pow`, `lcm`, `binom` or `sum` whose result is outside ±(2⁵³−1) stops the program, on every
+  backend and in every build mode.
+- Every built-in that a backend has gives the same answer there (`test/builtins.ts` calls all that only
+  compute). Two exceptions so far: in native code `sin cos tan exp ln log2 log10 powi powf` and `pow` of
+  floats come from the system's library and can differ in the last digits; and an `effect` runs again as
+  soon as a signal changes, but in JavaScript only after the code that is running.
 - `Vec<T>` is a growable array. Methods include (non-exhaustive): `len is_empty push pop
   insert get first last iter into_iter cloned collect map filter fold reduce sum count
   find any all min max sort sort_by sort_by_key reverse retain enumerate zip join
@@ -184,7 +202,9 @@ variant that is known to stay non-negative; without a lower bound the result is 
   with `json_parse(s) -> Result<Json, str>` and `json_stringify(v) -> str`. Match on variants as usual.
   `json_stringify` takes any value: a struct or `Map` becomes an object, a `Vec`, tuple or
   `HashSet` an array, `Some(x)` is `x`, `None` is `null`, and any other enum value is
-  `"Name"`, `{"Name": x}` or `{"Name": [x, y]}`.
+  `"Name"`, `{"Name": x}`, `{"Name": [x, y]}` or, with named fields, `{"Name": {"field": x}}`.
+  `json_parse` keeps the order of the keys, takes the last of two equal ones, reads at most 500
+  levels and says in its `Err` which character is wrong.
 - Python and npm libraries (VM, JS and native backends; not in browsers or WASM):
   `py_call(module, function, args)` calls a Python function (`function` may be dotted),
   `py_run(code, input)` runs Python code that reads `input` and sets `result`, and
@@ -205,15 +225,16 @@ variant that is known to stay non-negative; without a lower bound the result is 
   `html_response(body)`, `json_response(v)`, or `file_response(path)` (static files
   with content type by extension, 404 when missing). `with_header(resp, k, v)` and
   `with_cors(resp)` add headers to any response (CORS: allow-origin `*`, common
-  methods/headers); `static_response(dir, path)` serves a built SPA directory —
+  methods/headers); a name or value that could start another header stops the program, there and in
+  `redirect` and `make_cookie`; `static_response(dir, path)` serves a built SPA directory —
   the file if present under `dir`, else `dir/index.html` (client-route fallback,
   `..` segments stripped). The response helpers also work
   on the VM (pure values); `serve` itself traps on the VM with a clear error — run
   backend programs with `--native` or as `--exe` builds. See `examples/backend.ht`,
   `examples/webapp.ht`, `examples/spa_backend.ht`, and `docs/FRONTEND.md`.
 - HTTP client (all backends): `http_get(url) -> Result<str, str>` and
-  `http_post(url, body, contentType) -> Result<str, str>` (via curl subprocess on
-  the VM and AOT backends; supported on the native backend too).
+  `http_post(url, body, contentType) -> Result<str, str>`. Only `http://` and `https://` addresses:
+  a `file://` address is an `Err`. They run `curl`, for at most 15 seconds.
 - UI in Hattele (all backends for HTML rendering; reactive/DOM builtins need
   the web/JS backend): `ui_text(s) -> str` (HTML-escapes text), `ui_attr(s) -> str`
   (escapes an attribute value), `ui_el(tag, attrs: Map<str, str>, children: Vec<str>) -> str`
@@ -230,9 +251,9 @@ variant that is known to stay non-negative; without a lower bound the result is 
   `-o dist` (`dist/index.html` + `dist/app.mjs`), or serve it through
   `static_response("dist", req.path)`.
 - Reactive UI framework in Hattele (runs on every backend: web/JS has live DOM
-  reactivity; VM, JS-native, Rust AOT and WASM use a headless SSR runtime where
-  `render_to_string`/`mount`/`hydrate` return HTML, `use_effect` is skipped,
-  `navigate` sets the route path (`HATTELE_PATH` overrides `route_path()`), and
+  reactivity; VM, JS-native, Rust AOT and WASM have no page: `render_to_string` gives the
+  HTML, `use_effect` is skipped while it runs, `navigate` sets the route path (until then
+  `route_path()` is `HATTELE_PATH` or `/`), and
   `query_fetch`/`query_json` fetch synchronously with `curl` outside rendering
   (absolute URL or relative with `HATTELE_BASE_URL`); browser DOM builtins still
   trap; Bun required for `dev` and `--ssr`): signals `signal(init)` /
@@ -253,9 +274,9 @@ variant that is known to stay non-negative; without a lower bound the result is 
   `query_fetch(method, url, body) -> Query<str>`,
   `query_json(url) -> Query<Json>` (`.state()` = `"loading"|"ok"|"error"`,
   `.data()`, `.error()`, `.reload()`); SSR `render_to_string(|| app)`,
-  `mount(selector, || app)`, `hydrate(selector, || app)` (hydrate SSR markup in a
-  browser; on non-browser backends both return the rendered HTML; `hydrate`
-  captures `globalThis.__hatteleSsrMarkup` when no DOM exists).
+  `mount(selector, || app)`, `hydrate(selector, || app)` (`hydrate` takes over the
+  markup that a server has rendered; without a browser both only name the app that
+  the page server shows).
   `hattele build app.ht --target web --ssr -o dist` emits `app.mjs`,
   `index.html`, `server.mjs` (serve with `bun dist/server.mjs --port 3000`); add
   `--aot` to emit a native `server` (`server.exe` on Windows) instead of
@@ -288,8 +309,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
   rlib (`~/.hattele/cache/aot`, override with `HATTELE_CACHE` or `HATTELE_AOT_CACHE`) and programs
   link against it, so later `--aot` builds skip the prelude (about 1 s warm vs
   about 11 s single-file; `HATTELE_NO_CACHE=1` forces the single-file LTO build).
-  AOT subsets: `db_*`, `serve_ws`, `aes_gcm_*`, `gzip_*`,
-  and `regex_*` trap with a clear error there — use `--native` (JS backend) for those.
+  AOT subsets: `db_*`, `gzip_*` and `regex_*` trap with a clear error there and
+  `aes_gcm_*` give an `Err` — use `--native` (JS backend) for those.
 - Ownership: non-Copy values (structs, enums, `Vec`, `Map`, `String`/`str` variables,
   closures) *move* when passed by value to a function, bound by `let`, assigned, or
   placed in a tuple/array/struct literal. Use after a definite move is a compile error

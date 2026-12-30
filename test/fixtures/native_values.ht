@@ -1,0 +1,86 @@
+// Values whose type only the type engine knows, methods that take part of a value, and a bit of everything.
+struct P { x: i64, y: f64, name: str }
+struct B { v: Option<u8>, m: Map<str, f32> }
+enum E { X { a: i64, b: str }, Y(i64), Z }
+struct Pool { size: i64 }
+struct Request { id: i64 }
+enum Shape { Circle(f64), Rect { w: f64, h: f64 }, Empty }
+trait Area { fn area(&self) -> f64; fn twice(&self) -> f64 { self.area() * 2.0 } }
+struct Sq { a: f64 }
+impl Area for Sq { fn area(&self) -> f64 { self.a * self.a } }
+fn size(s: Shape) -> f64 { match s { Shape::Circle(r) => r * r, Shape::Rect { w, h } => w * h, Shape::Empty => 0.0 } }
+fn part(e: E) -> i64 { match e { E::X { a, b } => a + b.len(), E::Y(n) => n, E::Z => 0 } }
+fn count(n: i64, acc: i64) -> i64 { if n == 0 { acc } else { count(n - 1, acc + n) } }
+fn bump(d: &mut i64) { *d += 5; }
+fn word(s: str) -> i64 { match s { "one" => 1, "two" => 2, "a" | "b" => 3, _ => 0 } }
+fn said(x: i64) -> bool { println!("said {}", x); x > 1 }
+fn half(o: Option<f64>) -> f64 { o.unwrap_or(1.0) / 2.0 }
+fn first<T>(v: Vec<T>) -> Option<T> { v.get(0) }
+fn less<T>(a: T, b: T) -> bool { a < b }
+fn dup<T>(x: T) -> T { x.clone() }
+fn show<T>(x: T) -> str { x.to_string() }
+fn both<T: Ord>(a: T, b: T) -> i64 { a.cmp(b) }
+fn small<T>(a: T, b: T) -> T { min(a, b) }
+fn many<T>(v: Vec<T>) -> usize { v.len() }
+fn divide<T>(x: T, y: T) -> T { x / y }
+fn add<T>(x: T, y: T) -> T { x + y }
+
+fn known_late() {
+    let o: Option<f64> = Some(5.0);
+    let (f, g, h) = (|x: f64| x, |p: P| p, |a: f64, b: f64| a / b);
+    let r: Result<f64, str> = Ok(9.0);
+    println!("{} {} {} {}", o.unwrap_or(1.0) / 2.0, half(Some(7.0)), r.unwrap_or(1.0) / 2.0, h(9.0, 2.0));
+    println!("{} {}", f(5.0) / 2.0, g(P { x: 1, y: 3.0, name: "" }).y / 2.0);
+    println!("{} {}", str::len("abc") / 2, vec![1.0, 3.0].iter().map(|x| x).fold(1.0, |a, b| a / b));
+    let n: Option<u8> = Some(250);
+    println!("{} {} {}", n.unwrap_or(1).wrapping_add(10), n.unwrap_or(1).saturating_add(10), first(vec![250]).unwrap_or(0).wrapping_add(10));
+    let b = B { v: Some(200), m: Map::new() };
+    println!("{} {}", b.v.unwrap_or(1).saturating_add(100), b.m.get("x").unwrap_or(5.0) / 2.0);
+    println!("{} {}", Some("😀").unwrap_or("") < "\u{ff5e}", less("😀", "\u{ff5e}"));
+    for x in Some(vec![3, 4]).unwrap_or(vec![]) { println!("{}", x); }
+    let mut set: HashSet<i64> = HashSet::new();
+    for x in Some(set.clone()).unwrap_or(HashSet::new()) { println!("never {}", x); }
+    set.insert(1); set.insert(2);
+    for x in Some(set).unwrap_or(HashSet::new()) { println!("in the set: {}", x); }
+}
+fn by_value() {
+    println!("{} {:?} {} {} {} {:?} {}", dup(5), dup("x"), show(5), both(1, 2), small(3, 2), first(vec![1]), many(vec!["a"]));
+    println!("{} {} {} {}", divide(5.0, 2.0), add(5, 2), add(5.5, 2.0), add("a", "b"));
+    println!("{} {} {}", true & false, true ^ false, true | false);
+    println!("{} {} {}", said(1) & said(2), said(2) | said(3), said(2) ^ said(3));
+    println!("{} {} {} {}", 6 & 3, 6 | 3, 6 ^ 3, i64::abs(-3));
+}
+fn everything() {
+    let mut p = P { x: 1, y: 2.5, name: "ab" };
+    p.x += 4; p.name += "cd"; p.name = p.name + "ef" + "!";
+    println!("{} {} {} {:?}", p.x, p.y, p.name, p);
+    let e = E::X { a: 3, b: "hi" };
+    println!("{:?} {} {} {} {}", e, json_stringify(e), part(e), part(E::Y(8)), part(E::Z));
+    println!("{:?} {:?} {}", Pool { size: 3 }, Request { id: 3 }, json_stringify(Request { id: 4 }));
+    println!("{} {} {}", size(Shape::Circle(2.0)), size(Shape::Rect { w: 2.0, h: 3.5 }), size(Shape::Empty));
+    let mut s = "x";
+    for i in 0..5 { s += "-"; s = s + str(i); }
+    for i in (0..=3) { s += str(i * i); }
+    println!("{} {} {}", s, s.len(), count(100000, 0));
+    let mut v = vec![3, 1, 2];
+    v.push(9); v.sort();
+    let w: Vec<i64> = v.iter().map(|x| x * 2).filter(|x| x > 2).collect();
+    println!("{:?} {:?} {} {}", v, w, w.len(), v.iter().sum::<i64>());
+    let mut total = 0;
+    let sum = |k| { total += k; total };
+    sum(3); sum(4);
+    let mut d = 1; bump(&mut d);
+    println!("{} {} {} {} {}", total, d, word("one"), word("b"), word("zz"));
+    let sq = Sq { a: 3.0 };
+    println!("{} {}", sq.area(), sq.twice());
+    let mut m = Map::new();
+    m.insert("k", 5); m.insert("j", 6);
+    for (k, x) in m { println!("{}={}", k, x); }
+    println!("{} {:?}", m["k"], m.get("zz"));
+    let mut arr = [0; 10];
+    for i in 0..10 { arr[i] = i * i; }
+    println!("{:?} {}", arr, match (d, s.len()) { (6, _) => "six", _ => "other" });
+    let (a, b, c) = (1, "two", 3.5);
+    println!("{} {} {} {:?} {:?}", a, b, c, "தமிழ்", vec!["அ", "b\n"]);
+}
+fn main() { known_late(); by_value(); everything(); }

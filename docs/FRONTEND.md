@@ -134,13 +134,13 @@ What is builtin:
 `Signal`, `Query`, `Effect`, `View` and `Route` are Copy types in the checker, so
 passing them to component functions does not move them. The framework runs on
 every backend: the web/JS backend adds live DOM reactivity and hydration; the
-VM, JS-native, Rust AOT and WASM backends run a headless SSR runtime where views
-render eagerly to HTML strings, `render_to_string(|| app)` / `mount` / `hydrate`
-return that HTML, `use_effect` is skipped, and `navigate(to)` sets the route
-path (`HATTELE_PATH` is also read by `route_path()`). Outside rendering on the
+VM, JS-native, Rust AOT and WASM backends have no page: `render_to_string(|| app)`
+gives the HTML, `mount` and `hydrate` only name the app that the page server shows,
+`use_effect` is skipped while rendering, and `navigate(to)` sets the route
+path (until then `route_path()` is `HATTELE_PATH` or `/`). Outside rendering on the
 VM and AOT, `query_fetch`/`query_json` fetch synchronously with `curl` (absolute
 URL, or relative with `HATTELE_BASE_URL`; HTTP errors set `"error"`); inside
-`render_to_string`/`mount`/`hydrate` they stay in `loading` and skip network
+`render_to_string` they stay in `loading` and skip network
 I/O, like the web SSR server. Browser DOM builtins (`dom_*`, `web_fetch`, DOM
 event handlers) still need a browser and trap with guidance on other backends.
 The SSR build and `hattele dev` need Bun. See `test/framework.test.ts` for the

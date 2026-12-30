@@ -21,7 +21,8 @@ import { ProofFile } from "./proofs.ts";
 import { analyzeMemory } from "./smartmem.ts";
 import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
 import { cpus, homedir } from "node:os";
-import { Compiler, NATIVES, type Bundle } from "./compiler.ts";
+import { Compiler, type Bundle } from "./compiler.ts";
+import { FN_SIGS } from "./signatures.ts";
 import { VM, VmTrap, serializeBundle, deserializeBundle, toDisplay } from "./vm.ts";
 // Transpiler is loaded lazily (dynamic import) so cold `check`/`run` (VM) paths
 // don't pay its parse cost at process startup.
@@ -723,10 +724,6 @@ function ensureRustPreludeRlib(found: RustcInfo, prelude: string, libSource: str
   } catch { return null; }
 }
 
-function needsUnwind(rsSource: string): boolean {
-  return rsSource.slice(rsSource.indexOf("// __HT_PRELUDE_END__")).includes("__serve(");
-}
-
 async function buildAotBinary(rsSource: string, out: string, hash: string, triple?: string | null): Promise<number> {
   const tmpDir = join(process.cwd(), ".hattele-build");
   mkdirSync(tmpDir, { recursive: true });
@@ -737,10 +734,10 @@ async function buildAotBinary(rsSource: string, out: string, hash: string, tripl
     process.stderr.write("error: AOT compile requires rustc on PATH (install Rust via https://rustup.rs) or use --target rust to emit source only\n");
     return 1;
   }
-  const { splitRustPrelude, rustPreludeLibrarySource, rustProgramSource } = await import("./rust-transpiler.ts");
+  const { rustNeedsUnwind, splitRustPrelude, rustPreludeLibrarySource, rustProgramSource } = await import("./rust-transpiler.ts");
   const split = process.env.HATTELE_NO_CACHE ? null : splitRustPrelude(rsSource);
-  // A server must survive a failing request, which takes unwinding; the rest gets smaller code.
-  const abort = !needsUnwind(rsSource);
+  // Without unwinding the code is smaller.
+  const abort = !rustNeedsUnwind(rsSource);
   const common = [
     "--edition", "2021", "-O", "-C", "opt-level=2", "-C", "codegen-units=1", "-C", "strip=symbols",
     `--remap-path-prefix=${tmpDir}=.`, ...(triple ? ["--target", triple] : []),
@@ -2170,17 +2167,17 @@ async function cmdPackage(flags: Flags, files: string[]): Promise<number> {
   writeFileSync(join(outDir, ".dockerignore"), ".git\ndist-package\ndata\n*.db-wal\n*.db-shm\nnode_modules\n");
 
   if (aot) {
-    if (res.source.includes("db_") || res.source.includes("serve_ws")) {
-      process.stderr.write("warning: this program uses db_*/serve_ws, which are unavailable in the AOT backend — package with the JS backend for those features\n");
+    if (/\bdb_\w+\s*\(/.test(res.source)) {
+      process.stderr.write("warning: this program uses SQLite (db_*), which is unavailable in the AOT backend — package with the JS backend for it\n");
     }
-    const { transpileRust } = await import("./rust-transpiler.ts");
+    const { rustNeedsUnwind, transpileRust } = await import("./rust-transpiler.ts");
     const rs = transpileRust(res.program, res.checker!);
     writeFileSync(join(outDir, "main.rs"), rs);
     const dockerfile = [
       "FROM rust:1-bookworm AS build",
       "WORKDIR /src",
       "COPY main.rs .",
-      `RUN rustc --edition 2021 -O -C opt-level=2 -C lto=fat -C codegen-units=1 ${needsUnwind(rs) ? "" : "-C panic=abort "}main.rs -o app`,
+      `RUN rustc --edition 2021 -O -C opt-level=2 -C lto=fat -C codegen-units=1 ${rustNeedsUnwind(rs) ? "" : "-C panic=abort "}main.rs -o app`,
       "FROM debian:bookworm-slim",
       "WORKDIR /app",
       "COPY --from=build /src/app ./app",
@@ -3045,7 +3042,7 @@ function buildSchema(): any {
       { name: "bench", synopsis: "hattele bench [file] [--json]" },
       { name: "disasm", synopsis: "hattele disasm <file.ht>" },
     ],
-    builtins: [...NATIVES],
+    builtins: [...FN_SIGS.keys()],
     stdlibFunctions: ["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "read_line", "args", "exit", "panic", "env", "env_or", "set_env", "time_ms", "sleep_ms", "sleep_async", "now_iso", "random_i64", "read_file", "write_file", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "path_join", "path_name", "path_ext", "sha256_hex", "hmac_sha256_hex", "pbkdf2_hex", "password_hash", "password_verify", "secure_compare", "crypto_random_hex", "keygen_hex", "aes_gcm_encrypt", "aes_gcm_decrypt", "pq_keygen", "pq_public", "pq_sign", "pq_verify", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "py_call", "py_run", "npm_call", "http_get", "http_post", "http_get_async", "http_post_async", "json_parse", "json_stringify", "serve", "serve_ws", "ws_connect", "ws_send", "ws_recv_async", "ws_close", "join_all", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "respond", "html_response", "json_response", "file_response", "with_header", "with_cors", "static_response", "vec_with_capacity", "map_with_capacity", "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free", "pool_new", "pool_get", "pool_put", "pool_size", "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get", "csv_parse", "csv_build", "read_bytes", "write_bytes", "append_file", "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims", "parse_cookies", "make_cookie", "log_debug", "log_info", "log_warn", "log_error", "has_flag", "flag_value", "positionals", "money_parse", "money_format", "date_parse_ms", "date_format_ms", "map_get_or", "uuid_v4", "redirect", "ui_text", "ui_attr", "ui_el", "ui_doc", "ui_fragment", "ui_classes", "dom_mount", "dom_set", "dom_text", "dom_value", "dom_attr", "dom_on", "dom_remove", "dom_append", "web_fetch", "signal", "state", "computed", "effect", "use_effect", "batch", "untracked", "el", "text", "fragment", "when", "on", "each", "each_keyed", "field", "number_field", "checkbox", "select_field", "ev_value", "ev_checked", "ev_key", "ev_target", "ev_prevent", "style", "scoped", "route", "router", "link", "navigate", "route_path", "router_mode", "query_fetch", "query_json", "mount", "hydrate", "render_to_string"],
     types: ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64", "bool", "char", "str", "Vec<T>", "Option<T>", "Result<T, E>", "Map<K, V>", "Json (Null|Bool|Num|Str|Arr|Obj)", "Future<T>", "Db (opaque)", "Ws (opaque)", "Response", "Arena (bulk allocator)", "Pool (buffer pool)", "HashSet<T>", "[T; N]", "[T]", "(A, B)", "&T", "&mut T"],
     smartMemory: {

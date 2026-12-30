@@ -121,7 +121,7 @@ describe("--target web builds a browser app from Hattele UI code", () => {
       const html = readFileSync(single, "utf8");
       expect(html).toContain('<div id="app"></div>');
       expect(html).toContain('<script type="module">');
-      expect(html).toContain("__domMount");
+      expect(html).toContain("__dom_mount");
       expect(html).not.toContain('src="./app.mjs"');
 
       const outDir = join(dir, "dist");

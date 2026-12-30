@@ -111,7 +111,7 @@ Agent programmatic access (prefer these over scraping stderr):
   serve/DB; helpers also VM; SPA hosting per docs/FRONTEND.md), frontend UI
   builtins `ui_text/ui_attr/ui_el/ui_fragment/ui_classes/ui_doc` (all backends),
   reactive UI framework (all backends: web/JS has live DOM; VM/JS-native/Rust
-  AOT/WASM run headless SSR, `render_to_string`/`mount`/`hydrate` return HTML,
+  AOT/WASM have no page, `render_to_string` gives the HTML,
   `navigate` sets the path, queries fetch synchronously with curl outside
   rendering; browser DOM builtins still trap):
   signals `signal/state/computed/effect/use_effect/batch/untracked`, views
@@ -144,7 +144,9 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/compiler.ts` | core → bytecode (VM backend) |
 | `src/vm.ts` | stack VM, checked arithmetic, runtime contracts |
 | `src/transpiler.ts` | core → JS (native/JIT backend, `--exe`, browser) |
+| `src/common.ts` | the built-ins that only compute, for the VM and for JS |
 | `src/rust-transpiler.ts` | core → Rust (`--aot`, `--target wasm`) |
+| `src/native/*.rs` | the runtime of native programs, all built-ins among it |
 | `src/formatter.ts` | idempotent AST printer |
 | `src/cli.ts` | CLI + `serve` daemon + MCP tools, resources and prompts |
 | `src/mcp.ts` | MCP protocol: versions, stdio and HTTP transports |
@@ -164,4 +166,8 @@ Agent programmatic access (prefer these over scraping stderr):
 - Keep all backends in parity. What the language means belongs into `src/types.ts` or
   `src/lower.ts`, once; a backend only writes down the core it is given. A new form of
   expression needs a case in `test/fuzz_expr.ts` or `test/fuzz_program.ts`.
+- A built-in is one line in `src/signatures.ts`, a function `__<name>` or `__<type>_<name>` in
+  `src/common.ts` and one with the same name in `src/native`; both get arguments of the types in that
+  line and check nothing again. `test/builtins.ts` then calls it on every backend by itself, and
+  `test/fixtures/answers.txt` says what comes out where it is easy to get wrong.
 - `dist/*.exe` (~110 MB Bun binaries) must never be committed — see `.gitignore`.

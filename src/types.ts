@@ -12,7 +12,8 @@
 // What the engine cannot decide is an error that asks for an annotation, never silently
 // accepted.
 import type { Checker } from "./checker.ts";
-import { FN_SIGS, METHOD_SIGS, FIELD_SIGS, OPAQUE_TYPES } from "./signatures.ts";
+import { methodFn } from "./common.ts";
+import { FN_SIGS, METHOD_SIGS, FIELD_SIGS, OPAQUE_TYPES, tableOf } from "./signatures.ts";
 import { checkMatch, irrefutable } from "./patterns.ts";
 
 export interface Interval { lo: number; hi: number }
@@ -92,6 +93,19 @@ function isNever(t0: Ty): boolean {
 function complete(t0: Ty): boolean {
   const t = prune(t0);
   return t.v ? t.lit : t.n !== "?" && t.a.every(complete);
+}
+/** Every type that `e` has: a body that is used with several types is checked once for each. */
+function noteFound(e: any, t: Ty) { if (!e._t) e._t = t; else if (e._t !== t) e._t = [e._t, t].flat(); }
+/** The type of an expression in every use of its function, if it is known; "int" or "f64" for several of integers or floats. */
+export function foundType(e: any): string | null {
+  let out: string | null = null;
+  for (const t of [e._t ?? []].flat() as Ty[]) {
+    const p = settled(t);
+    if (!p || !complete(p)) return null;
+    const s = p.n === "fn" ? "closure" : show(p);
+    out = out === null || out === s ? s : isFloat(out) && isFloat(s) ? "f64" : (isInt(out) || out === "int") && isInt(s) ? "int" : "";
+  }
+  return out || null;
 }
 function occurs(v: TVar, t0: Ty): boolean {
   const t = prune(t0);
@@ -208,8 +222,6 @@ export class TypeEngine {
   impls = new Map<string, Set<string>>();
   consts = new Map<string, { node: any; ty: Ty | null }>();
   variantOwner = new Map<string, string[]>();
-  /** The type of every expression, and the last one for a generic body. */
-  types = new Map<any, Ty>();
   /** Patterns that name a variant, not a new variable. */
   variants = new Set<any>();
   /** The functions a call runs: one, or one for each type a generic body is used with. */
@@ -810,7 +822,7 @@ export class TypeEngine {
     if (!e) return UNIT;
     const t = this.node(e, env, cx, exp);
     if (isNever(t)) cx.b.gone = true;
-    this.types.set(e, t);
+    if (!cx.b.quiet) noteFound(e, t);
     if (cx.b.pend.length) this.solve(cx.b);
     return t;
   }
@@ -934,6 +946,8 @@ export class TypeEngine {
    *   _fn       declaration of the function used as a value
    *   _to _from the type that a cast converts to and how (`castForm`)
    *   _not      what `!` and `~` do (`notForm`)
+   *   _op       on `/`, `%`, `&`, `|` and `^`: "int", "float" or "bool"
+   *   _on       the type whose built-in method runs, as signatures.ts names it, or several with `|` between them
    *   _vt       on the pattern or parameter that makes a variable: its type, if it is the same in every use of the function;
    *             on a function: the type it returns
    */
@@ -1172,9 +1186,9 @@ export class TypeEngine {
     const cmp = op === "==" || op === "!=" || op === "<" || op === "<=" || op === ">" || op === ">=";
     const a = this.infer(e.l, env, cx), b = this.infer(e.r, env, cx);
     if (cmp) { this.compare(op, a, b, e, cx); return BOOL; }
-    const now = this.arith(op, a, b, e, cx);
+    const now = this.arith(op, a, b, e, cx), out = now ?? fresh();
+    this.noteOp(e, op, out, cx);
     if (now) return now;
-    const out = fresh();
     this.later(cx, (final) => {
       if (final) this.guess(op, a, b);
       const t = this.arith(op, a, b, e, cx);
@@ -1184,6 +1198,14 @@ export class TypeEngine {
       return true;
     });
     return out;
+  }
+  /** `/` and `%` are other code for floats than for integers, `&`, `|` and `^` for bools. */
+  private noteOp(e: any, op: string, t: Ty, cx: Cx) {
+    if (!/^[\/%&|^]$/.test(op)) return;
+    cx.b.late.push(() => {
+      const p = settled(t);
+      if (p && p.n !== "?" && p.n !== "!") e._op = this.sameCode(e, `\`${op}\``, p.n === "bool" ? "bool" : isFloat(p.n) ? "float" : "int", show(p), cx);
+    });
   }
   /** Nothing else decides an operand: both sides have the same type. */
   private guess(op: string, a0: Ty, b0: Ty) {
@@ -1222,6 +1244,7 @@ export class TypeEngine {
     if (!["name", "field", "index", "unary"].includes(k)) return UNIT;
     if (e.op === "=") { this.want(e.value, env, cx, target, "this assignment"); return UNIT; }
     const op = e.op.slice(0, -1), v = this.infer(e.value, env, cx);
+    this.noteOp(e, op, target, cx);
     this.later(cx, (final) => {
       if (final) this.guess(op, target, v);
       const t = this.arith(op, target, v, e, cx, e.target, e.value);
@@ -1411,9 +1434,7 @@ export class TypeEngine {
   /** A value nobody reads: branches may have different types. */
   private discard(e: any, env: Env | null, cx: Cx): Ty {
     const t = e.k === "block" ? this.block(e, env, cx, undefined, true) : e.k === "if" ? this.ifExpr(e, env, cx, undefined, true) : e.k === "match" ? this.matchExpr(e, env, cx, undefined, true) : null;
-    if (!t) return this.infer(e, env, cx);
-    this.types.set(e, t);
-    return t;
+    return t ?? this.infer(e, env, cx);
   }
   private condition(e: any, env: Env | null, cx: Cx, what: string) {
     const t = this.infer(e, env, cx);
@@ -1573,7 +1594,6 @@ export class TypeEngine {
     };
     const bad = (msg: string, code = "pattern-type") => this.error(msg, p.sp, code, cx.b);
     const against = (ty: Ty, what: string) => { this.why = ""; if (!this.unify(t0, ty)) bad(`this pattern matches \`${what}\`, but the value is \`${show(t0)}\``); };
-    this.types.set(p, t0);
     switch (p.k) {
       case "pwild": return env;
       case "pname": return put(p.name, t0);
@@ -1818,7 +1838,7 @@ export class TypeEngine {
     if (owner === "?") return rest();
     if (TRANSPARENT.has(owner) && name === "new" && e.args.length === 1) return this.infer(e.args[0], env, cx, exp);
     // `i64::abs(x)`: a built-in method written as a function
-    if (e.args.length && METHOD_SIGS.get(owner)?.has(name)) return this.method({ ...e, k: "method", obj: e.args[0], args: e.args.slice(1), name }, env, cx, exp);
+    if (e.args.length && METHOD_SIGS.get(tableOf(owner))?.has(name)) return this.method({ ...e, k: "method", obj: e.args[0], args: e.args.slice(1), name, call: e }, env, cx, exp);
     const among = [...(this.methods.get(owner)?.keys() ?? []), ...(this.enums.get(owner)?.variants.keys() ?? [])];
     this.error(this.structs.has(owner) || this.enums.has(owner) ? `no function \`${name}\` on type \`${owner}\`${this.near(name, among)}` : `cannot find function \`${full}\``, f.sp, "unknown-function", cx.b);
     return rest();
@@ -1999,10 +2019,12 @@ export class TypeEngine {
     if (!d && head.startsWith("dyn ")) for (const s of [head.slice(4), ...this.supers(head.slice(4))]) if ((d = this.traits.get(s)?.fns.get(name))) return this.dynCall(d, e, t, args, env, cx);
     if (d) return this.callFn(d, e, { self: t, value: true }, args, env, cx, name);
     const special = this.specialMethod(e, t, head, name, args, env, cx, exp);
-    if (special) return special;
+    // `1.min(2.5)` compares floats
+    if (special) { if (name !== "parse") this.noteOn(e, name === "min" || name === "max" ? special : t, cx); return special; }
     const table = head === "Range" ? "Vec" : isInt(head) ? "int" : isFloat(head) ? "float" : head;
     const sig = METHOD_SIGS.get(table)?.get(name);
     if (sig) {
+      this.noteOn(e, t, cx);
       const a = t.v ? [] : t.a;
       const bound: Record<string, Ty> = table === "Map" ? { K: a[0], V: a[1] } : table === "Result" ? { T: a[0], E: a[1] } : table === "int" || table === "float" ? { S: t } : { T: a[0] };
       // Class letters of the receiver's element: `sort()` needs an order, `contains` equality.
@@ -2018,6 +2040,18 @@ export class TypeEngine {
     if (field) this.error(`\`${name}\` is a field of \`${head}\`, not a method: ${args.length || prune(this.fieldOf(t as TCon, name, e, cx)).v === false && (prune(this.fieldOf(t as TCon, name, e, cx)) as TCon).n === "fn" ? `call it with \`(value.${name})(...)\`` : `write \`value.${name}\``}`, e.sp, "unknown-method", cx.b);
     else this.error(`no method named \`${name}\` found for type \`${show(t.v ? I64 : t)}\`${METHOD_HINT[`${table}.${name}`] ?? this.near(name, [...(this.methods.get(head)?.keys() ?? []), ...(METHOD_SIGS.get(table)?.keys() ?? [])])}`, e.sp, "unknown-method", cx.b);
     return ANY;
+  }
+  /** Which type's built-in method `e` runs. In a function that is used with several types the value tells, but not whether a number is a float. */
+  private noteOn(e: any, t: Ty, cx: Cx) {
+    const at = e.call ?? e, name: string = e.name ?? e.f.name;
+    cx.b.late.push(() => {
+      const p = settled(t);
+      if (!p || p.n === "?" || p.n === "!") return;
+      at._on = this.sameCode(at, `\`${name}\``, tableOf(p.n), show(p), cx, (a, b) => {
+        const all = [...new Set([...a.split("|"), b])].sort();
+        return all.includes("int") && all.includes("float") && methodFn("int", name) !== methodFn("float", name) ? null : all.join("|");
+      });
+    });
   }
   private dynCall(d: FnDecl, e: any, self: Ty, args: any[], env: Env | null, cx: Cx): Ty {
     this.runs(d, e, self);
@@ -2043,6 +2077,12 @@ export class TypeEngine {
       }
       return vec(elem!);
     }
+    if (name === "flatten" && head === "Option") {
+      none();
+      this.why = "";
+      if (!this.unify(elem!, con("Option", [fresh()]))) this.error(`\`flatten\` needs an \`Option\` inside the \`Option\`, found \`${show(t)}\``, e.sp, "type-mismatch", cx.b);
+      return elem!;
+    }
     if (name === "parse" && head === "str") {
       none();
       const h = headArgs(exp, "Result")?.[0], r = turbo ?? (h && !prune(h).v ? h : fresh());
@@ -2053,6 +2093,9 @@ export class TypeEngine {
         return true;
       };
       this.later(cx, check);
+      const at = e.call ?? e;
+      at._on = "str";
+      cx.b.late.push(() => { const p = settled(r); if (p) at._to = this.sameCode(at, "`parse`", p.n, show(p), cx); });
       return con("Result", [r, STR]);
     }
     if (name === "sum" && seq) {
@@ -2088,7 +2131,12 @@ export class TypeEngine {
     };
     switch (name) {
       case "min": case "max": {
-        if (!count(1, Infinity)) return ANY;
+        if (args.length === 1) {
+          this.error(`function \`${name}\` takes at least 2 arguments; the ${name === "min" ? "smallest" : "largest"} element of a \`Vec\` is \`v.${name}()\``, e.sp, "arity", cx.b);
+          this.infer(args[0], env, cx);
+          return ANY;
+        }
+        if (!count(2, Infinity)) return ANY;
         const ts = args.map((a) => this.infer(a, env, cx)), out = fresh();
         this.later(cx, (final) => {
           if (!final && ts.some((t) => !this.known(prune(t)))) return false;
@@ -2099,11 +2147,13 @@ export class TypeEngine {
           this.unify(out, t);
           return true;
         });
+        this.noteOn(e, out, cx);
         return out;
       }
       case "pow": {
         if (!count(2)) return F64;
         const a = this.class(args[0], env, cx, C.NUM, "`pow`"), b = this.class(args[1], env, cx, C.NUM, "`pow`"), p = prune(a), q = prune(b);
+        this.noteOn(e, a, cx);
         return !q.v && isFloat(q.n) && !(!p.v && isFloat(p.n)) ? F64 : a;
       }
     }
@@ -2213,6 +2263,7 @@ export function countHoles(s: string): number | string {
       if (s[i + 1] === "{") { i++; continue; }
       const end = s.indexOf("}", i);
       if (end < 0) return "`{` without `}` in the format string; write `{{` for a brace";
+      if (/:.*\d{5}/.test(s.slice(i, end))) return "a width or precision in the format string is above 9999";
       n++;
       i = end;
     } else if (s[i] === "}" && s[i + 1] === "}") i++;

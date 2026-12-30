@@ -52,7 +52,7 @@ export async function jsOutcome(res: ReturnType<typeof compileSource>, args: str
   const file = { write(s: string) { if (code === null) out += s; } };
   const process = { argv: ["bun", "p.mjs", ...args], stdout: file, stderr: file, env: {}, versions: {}, on() {}, exit(c: number) { code ??= c; throw quit; } };
   try { await lastJs.run(process); } catch (e) { if (e !== quit) throw e; }
-  return out + (code && !(code === 1 && /error: .*\n$/.test(out)) ? `exit ${code}` : "");
+  return out + (code && !(code === 1 && /error: [^]*\n$/.test(out)) ? `exit ${code}` : "");
 }
 
 export function checkSource(source: string) {

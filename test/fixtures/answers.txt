@@ -1,0 +1,121 @@
+" 42 ".parse::<i64>() ==> Ok(42)
+"-0".parse::<i64>() ==> Ok(0)
+"1_000".parse::<i64>() ==> Err("cannot parse this text as i64")
+"".parse::<i64>() ==> Err("cannot parse this text as i64")
+"9007199254740991".parse::<i64>() ==> Ok(9007199254740991)
+"9007199254740992".parse::<i64>() ==> Err("cannot parse this text as i64")
+"300".parse::<u8>() ==> Err("cannot parse this text as u8")
+"-1".parse::<u64>() ==> Err("cannot parse this text as u64")
+"5.".parse::<f64>() ==> Ok(5)
+".5".parse::<f64>() ==> Ok(0.5)
+".".parse::<f64>() ==> Err("cannot parse this text as f64")
+"-Infinity".parse::<f64>() ==> Ok(-inf)
+"nan".parse::<f64>() ==> Ok(NaN)
+"1e999".parse::<f64>() ==> Ok(inf)
+"0x1F".parse::<f64>() ==> Err("cannot parse this text as f64")
+"true".parse::<bool>() ==> Ok(true)
+"yes".parse::<bool>() ==> Err("cannot parse this text as bool")
+"😀".parse::<char>() ==> Ok("😀")
+"ab".parse::<char>() ==> Err("cannot parse this text as char")
+int(-3.99) ==> -3
+int(0.0 / 0.0) ==> 0
+int(1e300) ==> 9007199254740991
+int(true) ==> 1
+int("12px") ==> error: cannot parse this text as i64
+float("1.5x") ==> error: cannot parse this text as f64
+1e21 ==> 1000000000000000000000
+1e-7 ==> 0.0000001
+0.1 + 0.2 ==> 0.30000000000000004
+-0.0 ==> 0
+-1.0 / 0.0 ==> -inf
+format!("{:.0} {:.0} {:.0} {:.1} {:.1} {:.2}", 0.5, 1.5, 2.5, 0.25, 0.35, 1.005) ==> "0 2 2 0.2 0.3 1.00"
+format!("{:.2} {:.3}", -0.001, 1e21) ==> "-0.00 1000000000000000000000.000"
+format!("{:.120}", 0.1).len() ==> 122
+format!("[{:>5}] [{:<5}] [{:^5}] [{:.1}]", "ä", 1.5, true, "அது") ==> "[    ä] [1.5  ] [true ] [அ]"
+(-7) / 2 ==> -3
+(-7) % 3 ==> -1
+(-7).rem_euclid(3) ==> 2
+(-7).div_euclid(3) ==> -3
+(-7.5).rem_euclid(2.0) ==> 0.5
+(-7.5).div_euclid(2.0) ==> -4
+200u8.wrapping_add(100) ==> 44
+200u8.saturating_add(100) ==> 255
+127i8.wrapping_add(1) ==> -128
+gcd(-12, 18) ==> 6
+lcm(4, 6) ==> 12
+lcm(9007199254740991, 2) ==> error: overflow: 18014398509481982 does not fit in i64
+binom(52, 5) ==> 2598960
+mod_pow(2, 100, 1000000007) ==> 976371285
+prime_factors(360) ==> [2, 2, 2, 3, 3, 5]
+is_prime(2147483647) ==> true
+2.pow(52) ==> 4503599627370496
+7.pow(64) ==> error: overflow: 7 to the power of 64 does not fit in i64
+vec![9007199254740991, 1].iter().sum::<i64>() ==> error: overflow: 9007199254740992 does not fit in i64
+min(7, -2.5) ==> -2.5
+max(2, 2.5, 1) ==> 2.5
+5.clamp(9, 7) ==> error: clamp: 9 is not at most 7
+vec![2.5, 0.0 / 0.0, -1.0].iter().max() ==> Some(NaN)
+{ let mut v = vec![2.5, 0.0 / 0.0, -1.0]; v.sort(); v } ==> [-1, 2.5, NaN]
+{ let mut v = vec!["a😀", "b", "a～"]; v.sort(); v } ==> ["a～", "a😀", "b"]
+{ let mut v = vec![Some(2), None, Some(-1)]; v.sort(); v } ==> [None, Some(-1), Some(2)]
+{ let mut v = vec![(2, "a"), (1, "b"), (2, "A")]; v.sort_by_key(|p| p.0); v } ==> [[1, "b"], [2, "a"], [2, "A"]]
+vec!["bb", "a", "cc"].iter().max_by(|a, b| a.len().cmp(b.len())) ==> Some("cc")
+vec!["bb", "a", "c"].iter().min_by(|a, b| a.len().cmp(b.len())) ==> Some("a")
+vec![0.0 / 0.0] == vec![0.0 / 0.0] ==> false
+Some(vec![1, 2]) == Some(vec![1, 2]) ==> true
+{ let a = vec![vec![1]]; let mut b = a.clone(); b[0].push(2); (a, b) } ==> [[[1]], [[1, 2]]]
+{ let mut m = Map::new(); m.insert("k", vec![1]); let mut n = m.clone(); n["k"].push(2); (m, n) } ==> [{"k": [1]}, {"k": [1, 2]}]
+{ let mut v = vec![vec![0]; 2]; v[0].push(1); v } ==> [[0, 1], [0]]
+json_parse("[1, 2.50, 1e2, -0]") ==> Ok(Arr([Num(1), Num(2.5), Num(100), Num(0)]))
+json_parse("{\"b\": 1, \"a\": null, \"1\": true}") ==> Ok(Obj({"b": Num(1), "a": Null, "1": Bool(true)}))
+json_parse("\"\\ud83d\\ude00 \\ud800\"") ==> Ok(Str("😀 �"))
+json_parse("[1,]") ==> Err("invalid JSON: unexpected \"]\" at character 4")
+json_parse("01") ==> Err("invalid JSON: unexpected \"1\" at character 2")
+json_parse("1.") ==> Err("invalid JSON: unexpected \".\" at character 2")
+json_parse("-") ==> Err("invalid JSON: unexpected \"-\" at character 1")
+json_parse("[1") ==> Err("invalid JSON: it ends too early")
+json_parse("\"a") ==> Err("invalid JSON: the string at character 1 is not valid")
+json_parse("\"\\x\"") ==> Err("invalid JSON: the string at character 1 is not valid")
+json_parse("{} x") ==> Err("invalid JSON: unexpected \"x\" at character 4")
+json_parse("1e999") ==> Ok(Num(inf))
+json_parse("[".repeat(500) + "]".repeat(500)).is_ok() ==> true
+json_parse("[".repeat(100000)) ==> Err("invalid JSON: more than 500 levels")
+json_stringify(json_parse("{\"b\":[1,\"\\u00e9\\n\"],\"2\":{}}").unwrap()) ==> "{\"b\":[1,\"é\\n\"],\"2\":{}}"
+json_stringify(Some(vec![(1, "a")])) ==> "[[1,\"a\"]]"
+"ß".to_uppercase() ==> "SS"
+"தமிழ்".len() ==> 5
+"தமிழ்".chars()[1] ==> "ம"
+"a,b,,c".split(",") ==> ["a", "b", "", "c"]
+"".split(",") ==> [""]
+" a  b ".split_whitespace() ==> ["a", "b"]
+"a\r\nb\n".lines() ==> ["a", "b"]
+"日本".bytes().len() ==> 6
+"😀" < "～" ==> false
+url_decode("%E0%AE%A4+%zz%+A%") ==> "த %zz% A%"
+url_encode("a b&ä/~") ==> "a%20b%26%C3%A4%2F~"
+url_query_parse("a=1&b=&c&a=2") ==> {"a": "2", "b": "", "c": ""}
+base64_decode("aGk") ==> Ok("hi")
+base64_decode("a") ==> Err("invalid base64")
+base64url_encode("??>") ==> "Pz8-"
+parse_cookies("a=1; b=x=y; c") ==> {"a": "1", "b": "x=y"}
+make_cookie("id", "7", 60) ==> "id=7; Path=/; HttpOnly; Max-Age=60"
+make_cookie("id", "7; Domain=x", 60) ==> error: make_cookie: the value of id has a character that is not allowed
+with_header(respond(200, ""), "x y", "1") ==> error: with_header: "x y" is not a valid name
+redirect("/a\r\nset-cookie: b=1") ==> error: with_header: the value of Location has a character that is not allowed
+set_env("A=B", "x") ==> error: set_env: "A=B" is not a valid name
+ui_el("b onclick", Map::new(), vec![]) ==> error: ui_el: invalid tag name "b onclick"
+ui_doc("a<b", "", "p{} </StYle><script>").contains("</StYle>") ==> false
+csv_parse("a,\"b \"\"c\"\"\"\r\n1,") ==> Ok([["a", "b \"c\""], ["1", ""]])
+csv_build(vec![vec!["a,b", "c\"d"], vec!["", "e"]]) ==> "\"a,b\",\"c\"\"d\"\n,e"
+date_parse_ms("2024-02-29T12:30:15.5+05:30") ==> Ok(1709190015500)
+date_parse_ms("2023-02-29") ==> Err("invalid calendar date: 2023-02-29")
+date_format_ms(1709190015500) ==> "2024-02-29T07:00:15.500Z"
+date_format_ms(-1) ==> "1969-12-31T23:59:59.999Z"
+date_format_ms(9007199254740991) ==> "+287396-10-12T08:59:00.991Z"
+money_parse("1,234.5") ==> Ok(123450)
+money_parse("1.234") ==> Err("invalid money amount: 1.234")
+money_format(-123450) ==> "-1,234.50"
+path_join("a/", "/b.txt") ==> "a/b.txt"
+path_ext("a.b/c") ==> ""
+password_verify("x", "pbkdf2$1$$") ==> false
+jwt_verify("a.b.c", "k") ==> false

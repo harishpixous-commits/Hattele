@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 import { verifyFlow } from "./flow.ts";
 import { checkMutRefs } from "./lower.ts";
-import { I64_MAX, I64_MIN, INT_RANGES, TypeEngine, type Interval } from "./types.ts";
+import { foundType, I64_MAX, I64_MIN, INT_RANGES, TypeEngine, type Interval } from "./types.ts";
 
 export { I64_MAX, I64_MIN, INT_RANGES, type Interval };
 
@@ -902,7 +902,8 @@ export class Checker {
       }
       default: ty = "unknown";
     }
-    e._ty = ty;
+    // the type engine knows more, also what a type parameter stands for
+    e._ty = (ty === "unknown" || ctx.generics?.includes(ty) ? foundType(e) : null) ?? ty;
     return ty;
   }
 
@@ -922,7 +923,7 @@ export class Checker {
     return L.lo <= R.lo && L.hi >= R.hi ? lt : R.lo <= L.lo && R.hi >= L.hi ? rt : "i64";
   }
   private joinInt(a: string, b: string, x: any, y: any): string {
-    return family(a) === "int" && family(b) === "int" ? this.commonInt(a, b, x, y) : a;
+    return family(a) !== "int" ? a : family(b) === "int" ? this.commonInt(a, b, x, y) : family(b) === "float" ? b : a;
   }
   binaryType(op: string, lt: string, rt: string, e: any): string {
     if (["==", "!=", "<", "<=", ">", ">="].includes(op)) return "bool";
@@ -1365,9 +1366,8 @@ export class Checker {
       return ty;
     }
     if (name === "pow") {
-      const a = e.args[0] ? this.infer(e.args[0], "unknown", scopes, ctx) : "unknown";
-      e.args.slice(1).forEach((x: any) => this.infer(x, "unknown", scopes, ctx));
-      return a;
+      const [a, n] = e.args.map((x: any) => this.infer(x, "unknown", scopes, ctx));
+      return family(n ?? "") === "float" ? "f64" : a ?? "unknown";
     }
     if (name === "dom_on") {
       if (e.args[0]) this.infer(e.args[0], "str", scopes, ctx);
@@ -1727,7 +1727,7 @@ export class Checker {
       case "wrapping_add": case "wrapping_sub": case "wrapping_mul": case "wrapping_div": case "wrapping_rem":
       case "saturating_add": case "saturating_sub": case "saturating_mul": case "saturating_div":
         inferArgs(ot); return ot;
-      case "powi": case "powf": inferArgs(); return ot;
+      case "powi": case "powf": inferArgs(); return family(ot) === "int" ? "f64" : ot;
       case "clone": inferArgs(); return ot;
       case "parse": {
         inferArgs();

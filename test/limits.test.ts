@@ -351,14 +351,16 @@ fn main() {
     const cliSrc = join(dir, "wscli.ht");
     writeFileSync(srvSrc, `
 fn main() {
-    serve_ws(${port}, |msg| { "echo:" + msg });
+    serve_ws(${port}, |msg| { assert!(msg != "bad", "no luck"); "echo:" + msg });
 }
 `);
     writeFileSync(cliSrc, `
 fn main() {
     let ws = ws_connect("ws://127.0.0.1:${port}/").await.unwrap();
-    ws_send(ws, "ping42").unwrap();
-    println!("{}", ws_recv_async(ws).await.unwrap());
+    for text in vec!["bad", "ping42"] {
+        ws_send(ws, text).unwrap();
+        println!("{}", ws_recv_async(ws).await.unwrap());
+    }
     ws_close(ws);
 }
 `);
@@ -370,7 +372,7 @@ fn main() {
         await waitMs(1200);
         const r = spawnSync(exe("wscli"), [], { encoding: "utf8", cwd: dir });
         expect(r.status).toBe(0);
-        expect(r.stdout).toContain("echo:ping42");
+        expect(r.stdout.replace(/\r\n/g, "\n")).toBe("error: assertion failed: no luck\necho:ping42\n");
       } finally { proc.kill(); }
     } finally { safeRm(dir); }
   }, 900000);
@@ -387,9 +389,16 @@ describe("WASM target", () => {
     const nodeVer = spawnSync("node", ["--version"], { encoding: "utf8" });
     if (nodeVer.status !== 0) return;
     const dir = tmpDir();
-    const wasm = join(dir, "fib.wasm");
+    const source = join(dir, "fib.ht"), wasm = join(dir, "fib.wasm");
+    writeFileSync(source, `
+fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn main() {
+    println!("fib(20) = {}", fib(20));
+    let key = keygen_hex();
+    println!("{} {} {}", key.len(), key == "0".repeat(64), key == keygen_hex());
+}`);
     try {
-      const build = spawnCli(["build", join(ROOT, "examples", "fib.ht"), "--target", "wasm", "-o", wasm], dir);
+      const build = spawnCli(["build", source, "--target", "wasm", "-o", wasm], dir);
       expect(build.status).toBe(0);
       expect(existsSync(wasm)).toBe(true);
       const runner = join(dir, "run.mjs");
@@ -404,7 +413,7 @@ wasi.start(instance);
 `);
       const r = spawnSync("node", [runner, wasm], { encoding: "utf8" });
       expect(r.status).toBe(0);
-      expect(r.stdout).toContain("fib(20) = 6765");
+      expect(r.stdout.replace(/\r\n/g, "\n")).toBe("fib(20) = 6765\n64 false false\n");
     } finally { safeRm(dir); }
   }, 900000);
 });

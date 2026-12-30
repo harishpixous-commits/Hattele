@@ -87,8 +87,8 @@ functions returning `View` (`el`, `text`, `fragment`, `when`, `on`, `each`,
 hydration (`render_to_string`, `mount`, `hydrate`); and a live-reload dev server
 (`hattele dev app.ht`), and `build --target web --ssr --aot` serves SSR from a
 native binary with no Bun at runtime. The framework runs on every backend: web/JS has live DOM
-reactivity; VM, JS-native, Rust AOT and WASM run a headless SSR runtime and
-return HTML from `render_to_string`/`mount`/`hydrate` (browser DOM builtins need
+reactivity; VM, JS-native, Rust AOT and WASM give the HTML with
+`render_to_string` (browser DOM builtins need
 the web target). Low-level HTML rendering builtins (`ui_el`, `ui_text`,
 `ui_attr`, `ui_fragment`, `ui_classes`, `ui_doc`) and DOM builtins (`dom_mount`,
 `dom_set`, `dom_text`, `dom_value`, `dom_attr`, `dom_on`, `dom_remove`,
@@ -165,11 +165,13 @@ with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
   └─ checker.ts    moves, borrows, effects, taint; runs the verifier
   └─ flow.ts       verifier: flow-sensitive interval/relational analysis of obligations
   └─ lower.ts      checked AST → small core language; what every backend below compiles
+  └─ common.ts     built-ins that only compute, once for the VM and for JS
   └─ compiler.ts   core → flat bytecode (constant folding, tail calls, closures)
   └─ vm.ts         stack VM: frames as arrays, cells for mutable captures,
                    native-method dispatch, checked arithmetic, runtime contracts
   └─ transpiler.ts core → optimized JS (native backend: --native / --target js / --exe)
   └─ rust-transpiler.ts core → Rust, built by rustc (--aot / --target wasm)
+  └─ native/*.rs   the runtime of those programs
   └─ formatter.ts  idempotent AST printer
   └─ cli.ts        run/check/verify/build/fmt/repl/disasm/serve/new/bench
 ```
@@ -197,7 +199,7 @@ Research-grade v1.0: single-file programs and simple `mod` files; generics are e
 strings are UTF-8-ish JS strings with codepoint indexing for `chars()`/indexing;
 async functions/blocks/`.await` work (eager futures on the VM, real Promises on
 the native backend); no unsafe pointers or general FFI. AOT (Rust) has a subset of
-runtime natives (SQLite, gzip, regex, AES trap with guidance there — use
+runtime natives (SQLite, gzip, regex and AES say so there — use
 `--native`). Semantics are documented in `docs/SPEC.md`.
 
 Licensed under the Apache License 2.0.

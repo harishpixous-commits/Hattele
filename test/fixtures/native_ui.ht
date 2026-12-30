@@ -1,0 +1,47 @@
+// Views as text, routes and signals without a browser.
+fn page() -> View {
+  let name = signal("a\"b<c>");
+  let n = signal(3);
+  let on1 = signal(true);
+  let off = signal(false);
+  let pick = signal("two");
+  let mut attrs = Map::new();
+  attrs.insert("class", "x \"y\"");
+  attrs.insert("id", "main");
+  let none: Map<str, str> = Map::new();
+  let mut typed = Map::new();
+  typed.insert("type", "password");
+  fragment(vec![
+    el("h1", attrs.clone(), vec![text("hi <b>"), text(5), text(2.50), text(vec![1, 2]), text(true)]),
+    field(name, attrs.clone()), field(name, typed), number_field(n, attrs.clone()), checkbox(on1, none.clone()), checkbox(off, attrs.clone()),
+    select_field(pick, vec!["one", "two", "th<ree"], attrs.clone()),
+    el("style", none.clone(), vec![text("a > b {}</sty"), text("le>"), el("i", none.clone(), vec![])]),
+    el("br", none.clone(), vec![]), el("img", attrs.clone(), vec![]),
+    each(vec![1, 2, 3], |x| el("li", Map::new(), vec![text(x)])),
+    each_keyed(vec!["a", "b"], |x| x, |x| text(x)),
+    when(true, || text("yes")), when(false, || text("no")),
+    link("about", attrs.clone(), vec![text("About")]),
+    style("p > a { color: red } </style><script>alert(1)</script>"),
+    scoped("my card", ":self { a: b } p, .q > r { c: d } @media (x) { p { e: f } } /* z */ body { g: h } @import 'x'; b:hover{i:j} :host { k: l } :self.on, .m { n: o } @font-face { p: q }", vec![text("inside")]),
+    router(vec![route("/user/:id", |p| text(p.get("id").unwrap_or("?"))), route("/", |p| text(format!("home {:?}", p))), route("*", |p| text("rest"))]),
+  ])
+}
+fn state_changes() {
+  let count = signal(1);
+  let double = computed(|| count.get() * 2);
+  println!("{}", double.get());
+  batch(|| { count.set(5); count.set(6); println!("{} {}", count.get(), double.get()); });
+  count.update(|n| n + 1);
+  println!("{} {}", double.get(), untracked(|| count.peek()));
+  println!("{:?} {:?}", batch(|| 5), mount("#app", || text("")));
+}
+fn main() {
+  state_changes();
+  println!("{}", render_to_string(|| page()));
+  for p in vec!["/user/7?a=1&b=x%20y", "/user/%E0%AE%A4/", "/nope/x", "user/9", "/user//", "/?q=%zz&r=a+b", "//user/3"] {
+    navigate(p);
+    println!("{} {}", route_path(), render_to_string(|| router(vec![
+      route("/user/:id", |p| text(format!("user {:?}", p))), route("/", |p| text(format!("home {:?}", p))),
+      route("/user/*", |p| text(format!("under {:?}", p))), route("*", |p| text(format!("rest {:?}", p)))])));
+  }
+}

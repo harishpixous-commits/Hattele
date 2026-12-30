@@ -7,12 +7,16 @@
 //            value first and then the place; what follows `return`, `break`, `continue` or a
 //            `panic!` is dropped
 //   macros   `assert!`, `panic!`, `dbg!` and friends become `if`, `panic(..)` and output
+//   built-in functions and methods have one name (`firstName`) and all their arguments; `abs(x)` is
+//            `x.abs()`; `_on` says whose method it is, with `|` between the types when only the value tells
 //   `&mut`   to a scalar. Scalars are stored by value, so such a reference needs a cell:
 //              fn f(d: &mut i64) { *d = 0; }   ->  d is a one-element array, `*d` is `d[0]`
 //              f(&mut x)                       ->  { let c = [x]; let r = f(c); x = c[0]; r }
 //            The copy back is exact because a `&mut` borrow is exclusive for the call. Uses that
 //            this cannot express are compile errors (checkMutRefs), never silently dropped writes.
 import { INT_RANGES, baseType, builtinOf, family, typeStr } from "./checker.ts";
+import { common } from "./common.ts";
+import { firstName, tableOf } from "./signatures.ts";
 import { castForm } from "./types.ts";
 
 type Resolve = (t: string) => string;
@@ -123,8 +127,14 @@ interface Info {
   sets: Set<string> | null;
 }
 const NOTHING: Info = { never: false, jumps: 0, acts: false, traps: false, sets: null };
-const PURE_CALLS = new Set(["len", "str", "abs", "min", "max", "sqrt", "float"]);
-const PURE_METHODS = new Set(["len", "is_empty", "abs", "min", "max", "contains", "contains_key", "is_some", "is_none", "is_ok", "is_err", "starts_with", "ends_with", "to_string", "sqrt", "trim"]);
+/** Built-in functions that only compute. */
+const pureCall = (name: string) => `__${name}` in common && !/^(arena|pool)_/.test(name);
+/** Built-in methods that change their receiver; signals, queries and effects do more than their names say. */
+const CHANGES = new Set(["push", "pop", "insert", "remove", "clear", "reverse", "reserve", "shrink_to_fit", "retain", "sort", "sort_by", "sort_by_key", "dedup"]);
+const pureMethod = (e: any): boolean => !!e._on && !/Signal|Query|Effect/.test(e._on) && !CHANGES.has(e.name)
+  && e.args.every((a: any) => (a.k === "closure" ? !info(a.body).acts : a._ty !== "closure"));
+/** Built-in methods that make a Vec nobody else has. */
+const MAKES = new Set(["iter", "clone", "map", "filter", "enumerate", "zip", "repeat", "chars", "split", "split_whitespace", "lines", "bytes", "keys", "values", "to_vec"]);
 
 export const info = (e: any): Info => (!e ? NOTHING : (e._i ??= infoOf(e)));
 function all(list: any[]): Info {
@@ -166,9 +176,9 @@ function infoOf(e: any): Info {
     }
     case "call": {
       const i = all(e._sig || e._builtin ? e.args : [e.f, ...e.args]), own = e._builtin ? e.f.name : null;
-      return { ...i, never: i.never || own === "panic" || own === "exit", acts: i.acts || !own || !PURE_CALLS.has(own), traps: true };
+      return { ...i, never: i.never || own === "panic" || own === "exit", acts: i.acts || !own || !pureCall(own), traps: true };
     }
-    case "method": { const i = all([e.obj, ...e.args]); return { ...i, acts: i.acts || !!e._sig || !PURE_METHODS.has(e.name), traps: true }; }
+    case "method": { const i = all([e.obj, ...e.args]); return { ...i, acts: i.acts || !!e._sig || !!e._dyn || !pureMethod(e), traps: true }; }
     case "macro": { const i = all(e.args); return { ...i, acts: i.acts || e.name !== "format" }; }
     case "binary": {
       const i = all([e.l, e.r]);
@@ -191,7 +201,7 @@ function infoOf(e: any): Info {
 const mayOverflow = (e: any) => !["f64", "f32", "float", "str"].includes(e._ty);
 const inert = (e: any) => { const i = info(e); return !i.acts && !i.traps && !i.never; };
 /** Does `e` mention one of these variables? */
-function mentions(e: any, names: Set<string>): boolean {
+export function mentions(e: any, names: Set<string>): boolean {
   if (e.k === "name") return names.has(e.name);
   let hit = false;
   children(e, (x) => { hit ||= mentions(x, names); });
@@ -208,6 +218,8 @@ const stmt = (expr: any) => ({ k: "exprstmt", expr, sp: expr.sp });
 const block = (stmts: any[], tail: any, from: any) => ({ k: "block", stmts, tail, sp: from.sp, _ty: from._ty });
 const letStmt = (n: string, init: any, sp: any) => ({ k: "let", pat: { k: "pname", name: n, mut: false, sp }, init, sp, _ty: init?._ty ?? "unknown" });
 const call = (fn: string, args: any[], sp: any, ty: string) => ({ k: "call", f: { k: "name", name: fn, sp }, args, sp, _builtin: true, _ty: ty });
+/** A method of integers. */
+const intMethod = (obj: any, fn: string, args: any[], ty: string) => ({ k: "method", obj, name: fn, args, sp: obj.sp, _on: "int", _ty: ty });
 const not = (e: any) => ({ k: "unary", op: "!", expr: e, sp: e.sp, _ty: "bool" });
 /** Keep the value of `x` in a variable: later code cannot change it any more. */
 function keep(x: any, before: any[]): any {
@@ -244,6 +256,9 @@ export const narrowInt = (ty: unknown): string | null => {
 };
 /** Built-ins whose result can leave the integer type they are given. */
 const GROWS = /^(pow|abs|sum|product|fold|reduce|clamp|unwrap_or|unwrap_or_else)$/;
+
+/** The key of a named field in an enum value of the VM and of JavaScript, where `a` holds the values without names. */
+export const fieldKey = (name: string): string => (name === "a" ? "a$" : name);
 
 /** The variables a lowered pattern makes. */
 export function bindings(p: any, found: (name: string, mut: boolean) => void): void {
@@ -379,7 +394,13 @@ class Lowering {
       case "binary": {
         const l = this.go(e.l), r = this.go(e.r);
         if (e.op === "&&" || e.op === "||") return info(l).never ? l : { ...e, l, r };
-        return this.ordered(e, [l, r], ([l, r]) => ({ ...e, l, r }));
+        return this.ordered(e, [l, r], ([l, r]) => {
+          if (e._op !== "bool") return { ...e, l, r };
+          if (e.op === "^") return { ...e, op: "!=", l, r };
+          // `&` and `|` on bools always evaluate both sides
+          const before: any[] = [], [a, b] = inert(r) ? [l, r] : this.kept([l, r], 2, before), out = { ...e, op: e.op + e.op, l: a, r: b };
+          return before.length ? block(before, out, e) : out;
+        });
       }
       case "index": return this.ordered(e, [this.go(e.obj), this.go(e.idx)], ([obj, idx]) => ({ ...e, obj, idx }));
       case "tuple": case "array": return this.ordered(e, e.elems.map((x: any) => this.go(x)), (elems) => ({ ...e, elems }));
@@ -528,7 +549,7 @@ class Lowering {
       case "pname": return p.name === "_" ? { k: "pwild", sp: p.sp } : p;
       case "pname_or_variant":
         if (p._variant) return { k: "pvariant", name: p._variant, args: [], sp: p.sp };
-        return p._struct ? { k: "pwild", sp: p.sp } : { k: "pname", name: p.name, mut: false, sp: p.sp };
+        return p._struct ? { k: "pwild", sp: p.sp } : { k: "pname", name: p.name, mut: false, sp: p.sp, _vt: p._vt };
       case "ptuple": return { ...p, elems: p.elems.map((x: any) => this.pattern(x)) };
       case "pvariant":
         if (p._struct) return { k: "pstruct", variant: null, fields: fields(p.args.map((pat: any, i: number) => ({ name: String(i), pat }))), sp: p.sp };
@@ -561,12 +582,12 @@ class Lowering {
       if (!e._sig && f.k === "path") return this.builtinPath(e, f.parts[f.parts.length - 2], f.parts[f.parts.length - 1]);
       if ((f.name === "int" || f.name === "float") && builtinOf(e) && ["int", "float", "bool"].includes(family(args[0]?._ty ?? "")))
         { const type = f.name === "int" ? "i64" : "f64"; return this.cast({ expr: args[0], sp }, type, castForm(stripRef(args[0]._ty), type)); }
-      if (builtinOf(e)) return this.ordered(e, args.map((a) => this.go(a)), (args) => call(f.name, args, sp, e._ty));
+      if (builtinOf(e)) return this.ordered(e, args.map((a) => this.go(a)), (args) => builtinCall(e, args));
     }
     // What runs before the arguments: the receiver, or the closure that is called.
     const first = e.k === "method" ? e.obj : e._sig ? null : f, ps = paramsOf(e);
     const isCell = args.map((a, i) => isMutScalarParam(ps[i], this.resolve));
-    const put = (vs: any[]) => narrowMethod(e.k === "method" ? { ...e, obj: vs[0], args: vs.slice(1) } : first ? { ...e, f: vs[0], args: vs.slice(1) } : { ...e, args: vs });
+    const put = (vs: any[]) => builtinMethod(e.k === "method" ? { ...e, obj: vs[0], args: vs.slice(1) } : first ? { ...e, f: vs[0], args: vs.slice(1) } : { ...e, args: vs });
     if (!isCell.includes(true)) return this.ordered(e, [...(first ? [first] : []), ...args].map((a) => this.go(a)), put);
 
     // `f(&mut x)`: the parts of each place are computed once, then read before and written after the call.
@@ -598,7 +619,7 @@ class Lowering {
   /** `Vec::new()`, `Box::new(x)`, `str::len(s)`: built-in functions that are written as a path. */
   private builtinPath(e: any, owner: string, fn: string): any {
     const sp = e.sp, ty = e._ty;
-    if (fn !== "new" && fn !== "with_capacity") return this.call({ k: "method", obj: e.args[0], name: fn, args: e.args.slice(1), sp, _ty: ty });
+    if (fn !== "new" && fn !== "with_capacity") return this.call({ k: "method", obj: e.args[0], name: fn, args: e.args.slice(1), sp, _ty: ty, _on: e._on, _to: e._to });
     const args = e.args.map((a: any) => this.go(a));
     if (fn === "new" && args.length) return args[0]; // every value is on the heap already
     if (owner === "Vec" && fn === "new") return { k: "array", elems: [], sp, _ty: ty };
@@ -680,16 +701,42 @@ class Lowering {
   }
 }
 
-/** One name for what has two, and `wrapping_*` / `saturating_*` at the width of the receiver's type: the backends only know i64's. */
-function narrowMethod(e: any): any {
-  const name = e.k === "method" ? builtinOf(e) ?? "" : "";
-  if (name === "to_owned") return { ...e, name: "clone" };
-  if (name === "signum" && family(stripRef(e.obj?._ty ?? "")) === "float") return { ...e, name: "signum_f" };
-  const ty = /^(wrapping|saturating)_/.test(name) ? narrowInt(e.obj?._ty) ?? unsigned64(e.obj?._ty) : null;
-  if (!ty) return e;
-  const op = ({ wrapping_add: "+", wrapping_sub: "-", wrapping_mul: "*" } as Record<string, string>)[name], wide = { ...e, _ty: "i64" };
+/** Built-in functions that are a method of their first argument. */
+const AS_METHOD: Record<string, string> = { len: "len", str: "to_string", abs: "abs", sqrt: "sqrt", min: "min", max: "max", pow: "pow", gcd: "gcd", lcm: "lcm" };
+function builtinCall(e: any, args: any[]): any {
+  const sp = e.sp, method = AS_METHOD[e.f.name], name = firstName("", e.f.name);
+  if (method) {
+    const on = e._on ?? tableOf(args[0]._ty ?? "");
+    const run = (obj: any, rest: any[]) => builtinMethod({ k: "method", obj, name: method, args: rest, sp, _ty: e._ty, _on: on === "any" ? undefined : on });
+    return method === "min" || method === "max" ? args.slice(1).reduce((a, b) => run(a, [b]), args[0]) : run(args[0], args.slice(1));
+  }
+  if (!args.length && name === "exit") args = [{ k: "lit", v: 0, litKind: "int", sp, _ty: "i64" }];
+  if (!args.length && name === "panic") args = [text("explicit panic", sp)];
+  if (args.length === 2 && name === "db_run") args = [...args, { k: "array", elems: [], sp, _ty: "Vec<str>" }];
+  return call(name, args, sp, e._ty);
+}
+
+/**
+ * A built-in method under its first name. `wrapping_*` and `saturating_*` work at the width of the
+ * receiver's type: the backends only know i64's. What would only copy something that cannot change,
+ * or that nobody else has, is left out.
+ */
+function builtinMethod(e: any): any {
+  if (!builtinOf(e)) return e;
+  const on: string[] = e._on?.split("|") ?? [], names = new Set(on.map((t) => firstName(t, e.name)));
+  const name = names.size === 1 ? [...names][0] : e.name;
+  const only = (types: string[]) => on.length > 0 && on.every((t) => types.includes(t));
+  if (name === "sum" && family(e._ty) !== "int") return change(e, { name: family(e._ty) === "float" ? "sum_float" : "sum_any" });
+  if ((name === "clone" && only(["int", "float", "bool", "str", "char"])) || (name === "to_string" && only(["str"]))) return change(e.obj, { _ty: e._ty });
+  if (name === "iter" && only(["Vec"]) && (e.obj.k === "array" || e.obj.k === "range" || (e.obj.k === "method" && !e.obj._sig && MAKES.has(e.obj.name)))) return change(e.obj, { _ty: e._ty });
+  const out = change(e, { name, args: e._to ? [text(e._to, e.sp)] : e.args });
+  // `v.iter().map(f)`: `map` does not change `v`, and `f` does not either
+  if (only(["Vec"]) && e.obj.k === "method" && e.obj.name === "iter" && !e.obj._sig && pureMethod(out)) out.obj = e.obj.obj;
+  const ty = /^(wrapping|saturating)_/.test(name) ? narrowInt(e.obj._ty) ?? unsigned64(e.obj._ty) : null;
+  if (!ty) return out;
+  const op = ({ wrapping_add: "+", wrapping_sub: "-", wrapping_mul: "*" } as Record<string, string>)[name], wide = change(out, { _ty: "i64" });
   if (op && narrowInt(ty)) return { k: "binary", op, l: e.obj, r: e.args[0], sp: e.sp, _ty: ty, _wrap: true };
   if (name.startsWith("wrapping")) return { k: "cast", expr: wide, ty: { k: "tname", name: ty, args: [] }, from: "int", sp: e.sp, _ty: ty };
   const lit = (v: number) => ({ k: "lit", v, litKind: "int", sp: e.sp, _ty: "i64" });
-  return { k: "method", name: "clamp", obj: wide, args: [lit(INT_RANGES[ty].lo), lit(INT_RANGES[ty].hi)], sp: e.sp, _ty: ty };
+  return intMethod(wide, "clamp", [lit(INT_RANGES[ty].lo), lit(INT_RANGES[ty].hi)], ty);
 }

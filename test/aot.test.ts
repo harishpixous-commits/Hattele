@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unl
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
+import { answerCalls, builtinAnswers, builtinCalls, builtinProgram, everyBuiltin } from "./builtins.ts";
 import { fuzzProgram } from "./fuzz_program.ts";
 import { outcome, plain, runSource } from "./helpers.ts";
 
@@ -27,7 +28,7 @@ function buildAot(dir: string, file: string): { exe: string; status: number; std
 }
 
 describe("AOT native backend (rustc)", () => {
-  for (const name of ["native_scalars", "native_maps", "native_arrays", "native_types", "native_names", "native_order", "native_flow"]) {
+  for (const name of ["native_scalars", "native_maps", "native_arrays", "native_types", "native_names", "native_order", "native_flow", "native_values", "native_ui"]) {
     test(`${name}: unboxed native code prints what the VM and JS backend print`, () => {
       const file = join(import.meta.dir, "fixtures", `${name}.ht`);
       const expected = runSource(readFileSync(file, "utf8"), { release: true }).stdout.trim();
@@ -61,13 +62,55 @@ describe("AOT native backend (rustc)", () => {
         const res = compileSource(source);
         for (let i = 0; i < count; i++) {
           const args = count > 1 ? [String(i)] : [], r = spawnSync(exe, args, { encoding: "utf8" });
-          const failed = /error: .*\r?\n$/.test(r.stderr);
+          const failed = /error: [^]*\n$/.test(r.stderr);
           const native = plain(`${r.stdout}${r.stderr}`.replace(/\r\n/g, "\n")) + (r.status && !failed ? `exit ${r.status}` : "");
           expect(`${i} ${native}`).toBe(`${i} ${plain(outcome(res, args))}`);
         }
       } finally { rmSync(dir, { recursive: true, force: true }); }
     }, 300000);
   }
+
+  test("every built-in: native code gives the answer of the VM", async () => {
+    if (!HAS_RUSTC) return;
+    // Not in native code yet: regular expressions and gzip. The last digits of powers, sin … come from the system's library, room from its allocator.
+    const other = /^\.(regex_|gzip|gunzip)|^float\.pow|^Map\.capacity|\.(pow[if]|sin|cos|tan|exp|ln|log2|log10)$/;
+    const calls = [...answerCalls(), ...builtinCalls(1).filter((c) => !other.test(`${c.type}.${c.name}`))], source = `${everyBuiltin()}\n${builtinProgram(calls)}`;
+    const dir = join(tmpdir(), `hattele-aot-builtins-${process.pid}`), file = join(dir, "prog.ht");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, source);
+    try {
+      const { exe, status, stderr } = buildAot(dir, file);
+      expect(status === 0 ? "" : stderr).toBe("");
+      const res = compileSource(source), vm = await builtinAnswers(calls, (args) => plain(outcome(res, args)));
+      const native = await builtinAnswers(calls, (args) => { const r = spawnSync(exe, args, { encoding: "utf8" }); return plain(r.stdout + r.stderr); });
+      expect(calls.map((c, i) => `${c.text} is ${native[i]}`).filter((s, i) => s !== `${calls[i].text} is ${vm[i]}`)).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 300000);
+
+  test("what is denied is an error, and a thread that fails does not end the program", () => {
+    const source = `fn main() {
+      println!("{:?} {:?}", read_file("x"), write_file("x", "y"));
+      println!("{:?} {:?}", run_command("echo hi"), http_get("http://127.0.0.1:1/"));
+      println!("{:?} {}", tcp_connect("127.0.0.1", 1), file_response("x").status);
+      println!("{:?} {:?}", thread_join(spawn(|| { assert!(int("1") > 1, "no luck"); 5 }).unwrap()), thread_join(spawn(|| 5).unwrap()));
+    }`;
+    const dir = join(tmpdir(), `hattele-aot-denied-${process.pid}`), file = join(dir, "prog.ht");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, source);
+    const env = { ...process.env, HATTELE_DENY_FS: "1", HATTELE_DENY_EXEC: "1", HATTELE_DENY_NET: "1" };
+    const want = ["Err(\"capability denied: filesystem access blocked\") Err(\"capability denied: filesystem access blocked\")",
+      "Err(\"capability denied: process execution blocked\") Err(\"capability denied: network access blocked\")",
+      "Err(\"capability denied: network access blocked\") 403", "Err(\"assertion failed: no luck\") Ok(5)", ""].join("\n");
+    try {
+      const js = spawnSync(process.execPath, ["run", CLI, "run", "--native", "--deny-fs", "--deny-exec", "--deny-net", file], { encoding: "utf8" });
+      expect(js.stdout.replace(/\r\n/g, "\n") + js.stderr).toBe(want);
+      if (!HAS_RUSTC) return;
+      const { exe, status, stderr } = buildAot(dir, file);
+      expect(status === 0 ? "" : stderr).toBe("");
+      const native = spawnSync(exe, [], { encoding: "utf8", env });
+      expect(native.stdout + native.stderr).toBe(want);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 180000);
 
   test("combined features program: output parity + file write + native size", () => {
     if (!HAS_RUSTC) return; // rustc not available on this machine — CLI --aot would error clearly

@@ -4,7 +4,8 @@
 // pattern compilation, contract chunks for runtime checking in debug builds.
 
 import { baseType, typeStr } from "./checker.ts";
-import { bindings, fitTarget, lower, methodTable, narrowInt, sharedVars } from "./lower.ts";
+import { common, methodFn } from "./common.ts";
+import { bindings, fieldKey, fitTarget, lower, methodTable, narrowInt, sharedVars } from "./lower.ts";
 export const OP = {
   Const: 0, Load: 1, Store: 2, Pop: 3, Dup: 4,
   Add: 5, Sub: 6, Mul: 7, Div: 8, Mod: 9, Neg: 10, Not: 11,
@@ -20,7 +21,7 @@ export const OP = {
   BitAnd: 50, BitOr: 51, BitXor: 52, Shl: 53, Shr: 54,
   Cast: 55, CheckFit: 90, MethodCall: 56, LoadElem: 57, BuildVariantFields: 58,
   LoadUpCell: 59, StoreUpCell: 60, Dup2: 61, MakeRepeat: 62, MakeCell: 63, Await: 66, MakeFuture: 67,
-  Fit: 68, Iter: 69,
+  Fit: 68, Iter: 69, CallShared: 70,
 } as const;
 export const OP_NAMES: Record<number, string> = Object.fromEntries(Object.entries(OP).map(([k, v]) => [v, k]));
 const BINARY_OPS: Record<string, number> = {
@@ -32,56 +33,6 @@ const FLOAT_OPS: Record<string, number> = { "+": OP.AddF, "-": OP.SubF, "*": OP.
 /** Operators whose result can leave a type narrower than i64. */
 const FITTED = new Set(["+", "-", "*", "/", "<<"]);
 const isFloat = (ty: unknown) => typeof ty === "string" && /^(&(mut\s+)?)*(f32|f64|float)$/.test(ty);
-
-export const NATIVES = [
-  "println_fmt", "print_fmt", "format_fmt", "len", "str", "int", "float", "abs",
-  "min", "max", "sqrt", "pow", "input", "args", "exit", "panic", "eprintln_fmt", "eprint_fmt", "map_new",
-  "env", "env_or", "time_ms", "sleep_ms", "random_i64",
-  "read_file", "write_file", "json_parse", "json_stringify", "serve",
-  "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close",
-  "respond", "html_response", "json_response", "file_response",
-  "with_header", "with_cors", "static_response",
-  "path_exists", "is_dir", "list_dir", "mkdir", "remove_file",
-  "path_join", "path_name", "path_ext", "set_env", "now_iso",
-  "sha256_hex", "base64_encode", "base64_decode",
-  "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "py_call", "py_run", "npm_call",
-  "http_get", "http_post", "sleep_async", "http_get_async", "http_post_async", "serve_ws",
-  "secure_compare", "crypto_random_hex", "keygen_hex", "hmac_sha256_hex", "pbkdf2_hex",
-  "password_hash", "password_verify", "aes_gcm_encrypt", "aes_gcm_decrypt",
-  "pq_keygen", "pq_public", "pq_sign", "pq_verify",
-  "join_all", "ws_connect", "ws_send", "ws_recv_async", "ws_close",
-  "vec_with_capacity", "map_with_capacity",
-  "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free",
-  "pool_new", "pool_get", "pool_put", "pool_size",
-  "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get",
-  "csv_parse", "csv_build",
-  "read_bytes", "write_bytes", "append_file",
-  "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims",
-  "parse_cookies", "make_cookie",
-  "log_debug", "log_info", "log_warn", "log_error",
-  "has_flag", "flag_value", "positionals",
-  "money_parse", "money_format", "date_parse_ms", "date_format_ms",
-  "map_get_or", "uuid_v4", "redirect", "set_new",
-  "tcp_connect", "tcp_listen", "tcp_accept", "tcp_send", "tcp_recv", "tcp_close",
-  "udp_bind", "udp_send", "udp_recv", "udp_recv_from",
-  "pg_connect", "pg_query", "pg_exec", "pg_close",
-  "my_connect", "my_query", "my_exec", "my_close",
-  "multipart_parse",
-  "pg_query_p", "pg_exec_p", "my_query_p", "my_exec_p",
-  "ui_text", "ui_attr", "ui_el", "ui_doc", "ui_fragment", "ui_classes",
-  "dom_mount", "dom_set", "dom_text", "dom_value", "dom_attr", "dom_on", "dom_remove", "dom_append",
-  "web_fetch",
-  "gcd", "lcm", "is_prime", "prime_factors", "binom", "mod_pow",
-  "signal", "state", "computed", "effect", "use_effect", "batch", "untracked",
-  "el", "text", "fragment", "when", "on", "each", "each_keyed",
-  "field", "number_field", "checkbox", "select_field",
-  "ev_value", "ev_checked", "ev_key", "ev_target", "ev_prevent",
-  "style", "scoped",
-  "route", "router", "link", "navigate", "route_path", "router_mode",
-  "query_fetch", "query_json", "mount", "hydrate", "render_to_string",
-  "channel_new", "chan_send", "chan_recv", "chan_try_recv", "chan_recv_timeout", "chan_close", "spawn", "thread_join",
-] as const;
-export const nativeIdx = (name: string) => (NATIVES as readonly string[]).indexOf(name);
 
 export interface CompiledFn {
   name: string; idx: number; params: string[]; locals: number;
@@ -251,8 +202,13 @@ export class Compiler {
       fn.lines.push(sp?.line ?? 1);
     }
   }
+  /** What the code has room for is limited; a program that needs more is refused, never cut. */
+  private room(v: number, most: number, sp: any): void {
+    if (v > most) this.error(`this function is too large for the bytecode VM: it can have ${most} of something here, not ${v}; use \`hattele build\` or split it`, sp);
+  }
   emitU16(op: number, sp: any, v: number) {
     const fn = this.cur!;
+    this.room(v, 0xffff, sp);
     fn.code.push(op, v & 0xff, (v >> 8) & 0xff);
     fn.lines.push(sp?.line ?? 1, sp?.line ?? 1, sp?.line ?? 1);
   }
@@ -351,7 +307,7 @@ export class Compiler {
     this.emitU16(OP.Store, sp, slot);
     return slot;
   }
-  private byte(v: number) { this.cur!.code.push(v & 0xff); this.cur!.lines.push(this.cur!.lines[this.cur!.lines.length - 1]); }
+  private byte(v: number, sp?: any) { if (sp) this.room(v, 0xff, sp); this.cur!.code.push(v & 0xff); this.cur!.lines.push(this.cur!.lines[this.cur!.lines.length - 1]); }
 
   /** A call that can reuse this frame. With `ensures` to check at the end, every call keeps its own. */
   isSelfCall(e: any): boolean {
@@ -389,7 +345,7 @@ export class Compiler {
       case "pvariant": tag(pat.name); pat.args.forEach(part); break;
       case "pstruct":
         if (pat.variant) tag(pat.variant);
-        for (const f of pat.fields) part(f.pat, f.name);
+        for (const f of pat.fields) part(f.pat, pat.variant ? fieldKey(f.name) : f.name);
         break;
       default: throw new Error(`internal: the VM does not know the pattern \`${pat.k}\``);
     }
@@ -451,7 +407,7 @@ export class Compiler {
         break;
       case "assign": this.compileAssign(e); this.emitConst(null, sp); break;
       case "call": {
-        if (e._builtin) { exprs(e.args); this.native(e.f.name, e.args.length, sp); break; }
+        if (e._builtin) { exprs(e.args); this.builtin(e.f.name, e.args.length, sp); break; }
         const idx = this.byNode.get(e._sig?.node);
         if (idx === undefined) this.compileExpr(e.f, false);
         exprs(e.args);
@@ -463,9 +419,10 @@ export class Compiler {
         const idx = this.byNode.get(e._sig?.node);
         exprs([e.obj, ...e.args]);
         if (idx !== undefined) { this.callFn(e, idx, e.args.length + 1, tail); break; }
-        // chosen by the value at run time
-        this.emitU16(OP.MethodCall, sp, this.constIdx(e.name));
-        this.byte(e.args.length);
+        const shared = e._dyn || !e._on ? undefined : methodFn(e._on, e.name);
+        // without one the value tells at run time
+        this.emitU16(shared ? OP.CallShared : OP.MethodCall, sp, this.constIdx(shared ?? e.name));
+        this.byte(e.args.length + (shared ? 1 : 0), sp);
         if ((e._sig ?? e._dyn)?.async) this.emit(OP.MakeFuture, sp);
         break;
       }
@@ -487,12 +444,12 @@ export class Compiler {
       case "variant":
         if (e.fields) {
           exprs(e.fields.map((f: any) => f.value));
-          this.emitU16(OP.BuildVariantFields, sp, this.constIdx([e.name, ...e.fields.map((f: any) => f.name)]));
+          this.emitU16(OP.BuildVariantFields, sp, this.constIdx([e.name, ...e.fields.map((f: any) => fieldKey(f.name))]));
           break;
         }
         exprs(e.args);
         this.emitU16(OP.BuildVariant, sp, this.constIdx(e.name));
-        this.byte(e.args.length);
+        this.byte(e.args.length, sp);
         break;
       case "block": this.compileBlock(e, tail); break;
       case "if": {
@@ -510,9 +467,8 @@ export class Compiler {
       case "for": this.compileFor(e); break;
       case "closure": this.compileClosure(e); break;
       case "macro": {
-        const native = { println: "println_fmt", print: "print_fmt", eprintln: "eprintln_fmt", eprint: "eprint_fmt", format: "format_fmt" }[e.name as "print"];
         exprs(e.args);
-        this.native(native, e.args.length, sp);
+        this.builtin(e.name === "format" ? "fmt" : e.name, e.args.length, sp);
         break;
       }
       case "debug": if (this.release) this.emitConst(null, sp); else this.compileExpr(e.expr, false); break;
@@ -542,16 +498,16 @@ export class Compiler {
     }
   }
 
-  private native(name: string, argc: number, sp: any) {
-    const idx = nativeIdx(name);
-    if (idx < 0) throw new Error(`internal: the VM has no \`${name}\``);
-    this.emitU16(OP.CallNative, sp, idx);
-    this.byte(argc);
+  /** A built-in function: of common.ts, or one that `callNative` in vm.ts runs. */
+  private builtin(name: string, argc: number, sp: any) {
+    const shared = `__${name}` in common;
+    this.emitU16(shared ? OP.CallShared : OP.CallNative, sp, this.constIdx(shared ? `__${name}` : name));
+    this.byte(argc, sp);
   }
   private callFn(e: any, idx: number, argc: number, tail: boolean) {
     const self = tail && this.isSelfCall(e);
     this.emitU16(self ? OP.TailCall : OP.Call, e.sp, idx);
-    this.byte(argc);
+    this.byte(argc, e.sp);
     if (!self && e._sig.async) this.emit(OP.MakeFuture, e.sp);
   }
 
@@ -672,7 +628,7 @@ export class Compiler {
     }
     // the checker proved that one arm matches
     this.emitConst("non-exhaustive match", e.sp);
-    this.native("panic", 1, e.sp);
+    this.builtin("panic", 1, e.sp);
     for (const j of ends) this.patchJump(j);
   }
 
@@ -694,7 +650,7 @@ export class Compiler {
     this.frameStack.pop();
     this.cur = outer;
     this.emitU16(OP.Closure, e.sp, cfn.idx);
-    this.byte(frame.captures.length);
+    this.byte(frame.captures.length, e.sp);
     for (const cap of frame.captures) {
       this.byte(cap.kind === "local" ? 0 : cap.kind === "cell-local" ? 1 : cap.kind === "up" ? 2 : 3);
       this.byte(cap.idx); this.byte(cap.idx >> 8);
@@ -722,8 +678,7 @@ export class Compiler {
           }
           case OP.Jump: case OP.JumpIfFalse: case OP.JumpIfTrue: { extra = `-> ${u32()}`; break; }
           case OP.Call: case OP.TailCall: { const f = u16(); const argc = code[ip++]; extra = `fn ${f} argc ${argc}`; break; }
-          case OP.CallNative: { const n = u16(); const argc = code[ip++]; extra = `${NATIVES[n]} argc ${argc}`; break; }
-          case OP.MethodCall: { const n = u16(); const argc = code[ip++]; extra = `${JSON.stringify(fn.consts[n])} argc ${argc}`; break; }
+          case OP.CallNative: case OP.CallShared: case OP.MethodCall: { const n = u16(); const argc = code[ip++]; extra = `${JSON.stringify(fn.consts[n])} argc ${argc}`; break; }
           case OP.Closure: { const f = u16(); const nc = code[ip++]; extra = `fn ${f} caps ${nc}`; ip += nc * 3; break; }
           case OP.MakeArray: case OP.MakeTuple: { extra = String(u16()); break; }
           case OP.MakeStruct: { const s = u16(); const n = code[ip] | (code[ip + 1] << 8); ip += 2; extra = `struct ${s} fields ${n}`; break; }

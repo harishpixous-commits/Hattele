@@ -9,7 +9,8 @@
 // also when only named after `~`. `Reply` is what a request handler returns: a `Response` or
 // a `str`. `?` marks an optional parameter, `*` any number of further ones, `!` a call that
 // does not return.
-// Every backend implements every line.
+// Every backend implements every line: src/common.ts for the VM and JavaScript, src/native for
+// native code.
 
 const table = (text: string): Map<string, string> => {
   const m = new Map<string, string>();
@@ -26,7 +27,7 @@ export const OPAQUE_TYPES = new Set(["Db", "Ws", "Tcp", "TcpListener", "Udp", "P
 const ROWS = "Result<Vec<Map<str, Json>>, str>";
 
 export const FN_SIGS = table(`
-len(L) usize; str(Z) str; int(W) i64; float(F) f64; abs(N) N; sqrt(N) f64; min(A) A; max(A) A; pow(N, M) N
+len(L) usize; str(Z) str; int(W) i64; float(F) f64; abs(N) N; sqrt(N) f64; min|max(O, O, O*) O; pow(N, M) N
 input() str; read_line() str; args() Vec<str>; exit(?I) !; panic(?Z) !
 env(str) str; env_or(str, str) str; set_env(str, str) (); time_ms() i64; sleep_ms(N) (); now_iso() str
 random_i64(I) i64; uuid_v4() str
@@ -88,7 +89,7 @@ dom_mount|dom_set|dom_text|dom_append(str, A) (); dom_value(str) str; dom_attr(s
 signal|state(T) Signal<T>; computed(fn() -> T) Signal<T>; effect(fn() -> A) Effect; use_effect|batch(fn() -> A) (); untracked(fn() -> T) T
 el(str, Map<str, str>, Vec<View>) View; text(A) View; fragment(Vec<View>) View; when(bool, fn() -> View) View
 on(View, str, fn(Event)) View; each(Vec<T>, fn(T) -> View) View; each_keyed(Vec<T>, fn(T) -> A, fn(T) -> View) View
-field(Signal<str>, Map<str, str>) View; number_field(Signal<I>, Map<str, str>) View; checkbox(Signal<bool>, Map<str, str>) View
+field(Signal<str>, Map<str, str>) View; number_field(Signal<i64>, Map<str, str>) View; checkbox(Signal<bool>, Map<str, str>) View
 select_field(Signal<str>, Vec<str>, Map<str, str>) View; style(str) View; scoped(str, str, Vec<View>) View
 ev_value|ev_key|ev_target(Event) str; ev_checked(Event) bool; ev_prevent(Event) ()
 route(str, fn(Map<str, str>) -> View) Route; router(Vec<Route>) View; link(str, Map<str, str>, Vec<View>) View
@@ -161,10 +162,26 @@ export const TOTAL: Record<string, Set<string>> = Object.fromEntries(Object.entr
   HashSet: "insert remove contains len count is_empty clear iter to_vec clone to_owned union intersection difference",
 }).map(([type, names]) => [type, new Set(names.split(" "))]));
 /** Does the built-in `name` always have an answer? `type` is the type of the value a method is called on, "" for a function. */
-export function isTotal(type: string, name: string): boolean {
+export function isTotal(type: string, name: string): boolean { return !!TOTAL[type && tableOf(type)]?.has(name); }
+
+/** The name under which METHOD_SIGS has the methods of a type; "any" when it has none of its own. */
+export function tableOf(type: string): string {
   const t = type.replace(/^(&mut\s+|&)+/, "").replace(/<.*$/, "");
-  return !!TOTAL[/^([iu](8|16|32|64|size)|int)$/.test(t) ? "int" : /^(f32|f64|float)$/.test(t) ? "float" : t === "Range" || t.startsWith("[") ? "Vec" : t]?.has(name);
+  return /^([iu](8|16|32|64|size)|int)$/.test(t) ? "int" : /^(f32|f64|float)$/.test(t) ? "float" : /^([Rr]ange$|\[)/.test(t) ? "Vec" : METHOD_SIGS.has(t) ? t : "any";
 }
+
+const same = (text: string) => new Map(text.split(" ").map((x) => x.split("=") as [string, string]));
+const SAME_TEXT = same("count=len capacity=len as_str=to_string to_owned=clone");
+/** Built-ins with a second name: what it is the same as. Lowering leaves only the first name for the backends. */
+const SAME = new Map<string, Map<string, string>>([
+  ["", same("read_line=input arena_free=arena_reset ui_attr=ui_text")],
+  ["Vec", same("count=len into_iter=iter as_slice=iter collect=iter to_vec=clone cloned=clone copied=clone")],
+  ["str", SAME_TEXT], ["char", SAME_TEXT],
+  ["int", same("powi=powf")], ["float", same("pow=powf powi=powf")],
+  ["Option", same("cloned=clone copied=clone")], ["HashSet", same("count=len iter=to_vec")],
+]);
+/** The first name of a built-in method, or of a function where `table` is "". */
+export function firstName(table: string, name: string): string { return SAME.get(table)?.get(name) ?? (name === "to_owned" && table ? "clone" : name); }
 
 export const FIELD_SIGS = new Map<string, Map<string, string>>([
   ["Request", new Map([["method", "str"], ["path", "str"], ["query", "str"], ["body", "str"], ["headers", "Map<str, str>"]])],

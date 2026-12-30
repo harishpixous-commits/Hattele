@@ -39,6 +39,6 @@ fn main() {
     let t = (4, 2.5, "x"); println!("{} {}", t.0 + 1, t.1 * 2.0);
     let s = "héllo"; println!("{} {} {}", len(s), s == "héllo", "a" < "b");
     unit(3); unit(1);
-    println!("{} {} {} {} {}", int("5"), int(" -42 "), int("12px"), int(3.9), 'a' as i64);
+    println!("{} {} {} {} {}", int("5"), int(" -42 "), int("+7"), int(3.9), 'a' as i64);
     let big: i64 = 9007199254740991; println!("{} {}", big, (big as i32));
 }
