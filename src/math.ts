@@ -40,9 +40,14 @@ const EXP = (x: string, y: string) => `if (__mE[0] === 0) __mtable("exp");
 
 export const MATH = String.raw`
 // ---- sin, cos, tan, exp, ln, log2, log10 and powers of floats: always the float nearest to the exact value ----
-const __mf = /* @__PURE__ */ new Float64Array(3), __mu = /* @__PURE__ */ new Uint32Array(__mf.buffer), __mc = {};
+const __mf = new Float64Array(3);
+const __mu = new Uint32Array(__mf.buffer);
+const __mc = {};
 // 2^(i - 1074); then sin(j*pi/512), 2^(j/128) and -ln(c) for a c near 1 / (1 + j/128), all in two parts: products with the first one are exact
-const __mP = /* @__PURE__ */ new Float64Array(2098), __mS = /* @__PURE__ */ new Float64Array(514), __mE = /* @__PURE__ */ new Float64Array(256), __mL = /* @__PURE__ */ new Float64Array(384);
+const __mP = new Float64Array(2098);
+const __mS = new Float64Array(514);
+const __mE = new Float64Array(256);
+const __mL = new Float64Array(384);
 /** atanh(a/b), or atan(a/b) with s = -1, in units of 2^-g. */
 function __marc(a, b, g, s = 1n) {
   let t = (a << g) / b, sum = t;

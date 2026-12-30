@@ -12,7 +12,10 @@ import { bindings, fieldKey, fitTarget, info, lower, methodTable, narrowInt, tai
 import { METHOD_SIGS } from "./signatures.ts";
 import { INT_RANGES, typeStr, baseType, family } from "./checker.ts";
 
-/** What only this backend has; the built-ins that just compute are in common.ts. A built-in function is `__<name>`. */
+/**
+ * What only this backend has; the built-ins that just compute are in common.ts. A built-in function is
+ * `__<name>`. Every declaration begins a line and has one name, so that `runtime` can take them apart.
+ */
 const PRELUDE = String.raw`
 const __proc = typeof process !== "undefined" ? process : null;
 const __fs = await import("node:fs").catch(() => null);
@@ -33,7 +36,8 @@ function __fatal(e) {
 function __exit(c) { if (__proc && __proc.exit) __proc.exit(c); throw new Error("exit " + c); }
 const __argv = (__proc && __proc.argv && __proc.argv[1] && /\.(mjs|cjs|js|ts)$/.test(__proc.argv[1])) ? __proc.argv.slice(2) : (__proc && __proc.argv ? __proc.argv.slice(1) : []);
 function __args() { return __argv.slice(); }
-let __inLines = null, __inPos = 0;
+let __inLines = null;
+let __inPos = 0;
 function __input() {
   if (__inLines === null) {
     try { __inLines = (__fs ? __fs.readFileSync(0, "utf8") : "").split(/\r?\n/); if (__inLines.length && __inLines[__inLines.length - 1] === "") __inLines.pop(); }
@@ -1392,7 +1396,7 @@ function __htEffectiveMode() {
 }
 function __route_path() {
   if (typeof document === "undefined") {
-    return __ui.ssrPath ?? globalThis.__hatteleSSRPath ?? (__env("HATTELE_PATH") || "/");
+    return __ui.ssrPath ?? (__env("HATTELE_PATH") || "/");
   }
   if (__htEffectiveMode() === "history" && typeof location !== "undefined") return location.pathname + location.search;
   if (typeof location !== "undefined") {
@@ -1775,7 +1779,8 @@ function __htResolveContainer(sel) {
 function __htStartApp(sel, rootFn, doHydrate) {
   if (typeof rootFn !== "function") throw new Error("mount/hydrate expects a root closure/fn");
   if (typeof document === "undefined") {
-    if (typeof globalThis !== "undefined") globalThis.__hatteleSSRRoot = rootFn;
+    globalThis.__hatteleSSRRoot = rootFn;
+    globalThis.__hatteleSsrRender = __htSsrRender;
     return null;
   }
   __htInitRouterEvents();
@@ -1814,15 +1819,10 @@ function __htStartApp(sel, rootFn, doHydrate) {
 }
 function __mount(sel, rootFn) { return __htStartApp(sel, rootFn, false); }
 function __hydrate(sel, rootFn) { return __htStartApp(sel, rootFn, true); }
-if (typeof document === "undefined" && typeof globalThis !== "undefined") {
-  globalThis.__hatteleSsrRender = function (path) {
-    var root = globalThis.__hatteleSSRRoot;
-    if (typeof root !== "function") return "";
-    return __htRenderToStringWithPath(root, path == null ? "/" : String(path));
-  };
-  globalThis.__hatteleSsrRenderToString = function (path) {
-    return globalThis.__hatteleSsrRender(path);
-  };
+/** For a page server that loads the program: the HTML of what it has mounted. */
+function __htSsrRender(path) {
+  var root = globalThis.__hatteleSSRRoot;
+  return typeof root === "function" ? __htRenderToStringWithPath(root, path == null ? "/" : String(path)) : "";
 }
 
 function __idx(o, i) {
@@ -1905,6 +1905,16 @@ const isVec = (ty: string) => baseType(ty) === "Vec" || ty.startsWith("[");
 const sanitize = (s: string) => s.replace(/[^\p{ID_Continue}$]/gu, "_");
 const ind = (lines: string[]) => lines.map((l) => (l.length ? "  " + l : l));
 const has = (x: any, test: (n: any) => boolean): boolean => !!x && typeof x === "object" && (Array.isArray(x) ? x.some((y) => has(y, test)) : (!!x.k && test(x)) || Object.keys(x).some((k) => k !== "sp" && k.charCodeAt(0) !== 95 && has(x[k], test)));
+
+/** The declarations of the runtime by name. */
+let declarations: Map<string, string> | undefined;
+/** The part of the runtime that a program uses: what it names, what that names, and so on. */
+function runtime(program: string): string {
+  declarations ??= new Map((COMMON + PRELUDE).split(/\n(?=[a-z/])/).filter((js) => /^[a-z]/.test(js)).map((js) => [/__\w+/.exec(js)![0], js.trimEnd()]));
+  const used = new Set<string>(), todo = [program];
+  for (const js of todo) for (const [name] of js.matchAll(/__\w+/g)) if (declarations.has(name) && !used.has(name)) { used.add(name); todo.push(declarations.get(name)!); }
+  return [...declarations].filter(([name]) => used.has(name)).map(([, js]) => js.replace(/^ *\/\/.*\n/gm, "")).join("\n");
+}
 
 export function transpile(program: any, checker: any, opts?: { sourceName?: string; sourceMap?: boolean; library?: boolean }): string {
   return new Transpiler(program, checker, opts).emit();
@@ -1995,7 +2005,7 @@ class Transpiler {
 
   emit(): string {
     lower(this.program, this.checker);
-    const parts: string[] = [COMMON.trim(), PRELUDE.trim()];
+    const parts: string[] = [];
     for (const f of this.fnList) parts.push(this.genFn(f.node, f.jsName));
     const methods = [...methodTable(this.program.items, this.checker)].map(([key, node]) => [...key.split("::"), this.fnByNode.get(node)!]);
     for (const name of this.chosen) parts.push(`const __m$${sanitize(name)} = { ${methods.filter((m) => m[1] === name).map(([type, , js]) => `${JSON.stringify(type)}: ${js}`).join(", ")} };`);
@@ -2013,6 +2023,7 @@ class Transpiler {
       parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { __fatal(__e); }`);
     }
     let out = parts.join("\n\n") + "\n";
+    out = runtime(out) + "\n\n" + out;
     if (this.opts?.sourceMap !== false) {
       out += buildSourceMap(out, this.opts?.sourceName ?? "input.ht") + "\n";
     }

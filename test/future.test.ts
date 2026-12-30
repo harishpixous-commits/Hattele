@@ -94,7 +94,7 @@ fn main() {
 });
 
 describe("browser target + bench json", () => {
-  test("--target browser emits a library module with no static node imports", () => {
+  test("--target browser emits a library module that asks for nothing from Node", () => {
     const dir = tmpDir();
     const file = join(dir, "lib.ht");
     const out = join(dir, "lib.mjs");
@@ -107,9 +107,7 @@ describe("browser target + bench json", () => {
       expect(r.status).toBe(0);
       const js = readFileSync(out, "utf8");
       expect(js).toContain("export {");
-      expect(js).not.toContain('from "node:fs"');
-      expect(js).not.toContain("from 'node:fs'");
-      expect(js).toContain('import("node:fs")');
+      expect(js).not.toContain("node:");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 60000);
 

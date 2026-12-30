@@ -37,8 +37,17 @@ describe("built-ins", () => {
   test("every built-in function can be compiled, and the JavaScript runtime has it", () => {
     const res = compileSource(everyBuiltin() + "\nfn main() {}");
     expect([...res.diagnostics.filter((d) => d.level === "error"), ...res.compilerErrors]).toEqual([]);
-    const js = transpile(res.program!, res.checker!), program = js.slice(js.indexOf(`call_${FN_SIGS.keys().next().value}`)).replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    // Strings are left out: some hold Python. A program takes from the runtime what it names, what that names, and so on.
+    const js = transpile(res.program!, res.checker!, { sourceMap: false }).replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
     const has = new Set([...js.matchAll(/(?:function |class |const |let |var |catch \()(__[\w$]+)/g)].map((m) => m[1]));
-    expect([...new Set([...program.matchAll(/(?<![\w$.])__[\w$]+/g)].map((m) => m[0]))].filter((name) => !has.has(name))).toEqual([]);
+    expect([...new Set([...js.matchAll(/(?<![\w$.])__[\w$]+/g)].map((m) => m[0]))].filter((name) => !has.has(name))).toEqual([]);
+  });
+
+  test("a small program is a small JavaScript file that loads no module", () => {
+    const js = (source: string) => { const res = compileSource(source); return transpile(res.program!, res.checker!, { sourceMap: false }); };
+    const hello = js('fn main() { println!("hi"); }');
+    expect(hello.length).toBeLessThan(6000);
+    expect(hello).not.toContain("import");
+    expect(js("fn main() { println!(\"{}\", read_file(\"x\").is_ok()); }").match(/import\(.*?\)/g)).toEqual(['import("node:fs")']);
   });
 });

@@ -604,6 +604,8 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   `missing-effect` diagnostics in place, reverting if the result won't compile.
 - Browser target: `build --target browser` emits an ES module (library exports,
   lazy host imports, no static Node imports) loadable in browsers/frontends.
+- JavaScript output holds the part of the runtime that the program uses and nothing else:
+  a hello world has 4.5 KB, and no module of Node or Bun is loaded that the program does not need.
 - `debug <file>`: interactive VM debugger — `break <line>`, `step`, `print`/`locals`,
   `continue`, `quit`; pauses at the entry point, prompts per breakpoint.
 - `fuzz <file> [--runs N] [--seed N]`: deterministic mutation fuzzer over
