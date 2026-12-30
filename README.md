@@ -175,7 +175,7 @@ with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
 
 `hattele build --exe` transpiles to JS and bundles it into a standalone Bun-compiled
 binary (JIT speed, process startup included). `hattele build` (default) writes a
-portable `.htb` bytecode bundle. `hattele run --native` executes the transpiled JS
+portable `.htb` bytecode bundle; `hattele run app.htb` runs it. `hattele run --native` executes the transpiled JS
 directly; `hattele build --target js` emits the `.mjs`.
 
 ## Layout

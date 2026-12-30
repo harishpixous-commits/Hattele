@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Lexer } from "../src/lexer.ts";
 import { parseSource } from "../src/parser.ts";
@@ -87,6 +87,27 @@ describe("cli", () => {
     const bundle = JSON.parse(readFileSync(out, "utf8"));
     expect(bundle.main).toBeGreaterThanOrEqual(0);
     unlinkSync(out);
+  });
+
+  test("a built bundle runs without its source, and says so when it is from another version", () => {
+    const src = join(ROOT, "test", "_tmp_bundle.ht"), out = src + "b";
+    writeFileSync(src, `const INF: f64 = 1.0 / 0.0;
+const ZERO: f64 = -0.0;
+fn half(x: i64) -> i64 requires { x >= 0 } ensures { result * 2 <= x } { x / 2 }
+fn main() { let v = vec![1, 2]; println!("{} {} {}", 1.0 / INF, 1.0 / ZERO < 0.0, half(9)); println!("{}", v[args().len()]); }
+`);
+    try {
+      expect(runCli(["build", src, "-o", out]).status).toBe(0);
+      unlinkSync(src);
+      expect(runCli(["run", out, "--", "a"])).toMatchObject({ status: 0, stdout: "0 true 4\n2\n" });
+      const trap = runCli(["run", out, "--", "a", "b", "c"]);
+      expect([trap.status, trap.stdout, trap.stderr]).toEqual([1, "0 true 4\n", expect.stringContaining("the len is 2 but the index is 3")]);
+      expect(runCli(["run", out, "--native"]).status).toBe(2);
+      writeFileSync(out, readFileSync(out, "utf8").replace(/"format":\d+/, '"format":1'));
+      expect(runCli(["run", out])).toMatchObject({ status: 1, stderr: expect.stringContaining("build it again from its source") });
+      writeFileSync(out, "fn main() {}");
+      expect(runCli(["run", out])).toMatchObject({ status: 1, stderr: expect.stringContaining("not a Hattele bytecode bundle") });
+    } finally { rmSync(src, { force: true }); rmSync(out, { force: true }); }
   });
 
   test("--version", () => {

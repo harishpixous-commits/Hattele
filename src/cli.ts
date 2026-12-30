@@ -510,6 +510,11 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
   }
   const file = files[0];
   if (!file) { process.stderr.write("hattele run: missing file (or a hattele.toml project in this directory)\n"); return 2; }
+  if (file.endsWith(".htb")) {
+    if (flags.native) { process.stderr.write("hattele run: a .htb bundle runs on the VM; build with --target js or --aot for the native backends\n"); return 2; }
+    try { return runBundle(deserializeBundle(readFileSync(file, "utf8")), flags); }
+    catch (e: any) { process.stderr.write(`error: ${file}: ${e.message}\n`); return 1; }
+  }
   let res: CompileResult;
   try { res = flags.parallel ? await compileFilesParallel(files, { release: flags.release }) : compileFiles(files, { release: flags.release }); }
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
@@ -535,9 +540,13 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     }
     return runJsFile(file2, flags.args);
   }
+  return runBundle(res.bundle!, flags);
+}
+
+function runBundle(bundle: Bundle, flags: Flags): number {
   const inputText = flags.input ? readFileSync(flags.input, "utf8") : undefined;
   const onOut = (s: string) => { process.stdout.write(s); }, onErr = (s: string) => { process.stderr.write(s); };
-  const vm = new VM(res.bundle!, { args: flags.args, input: inputText, release: flags.release, onOut, onErr, ...vmOptsFromFlags(flags) });
+  const vm = new VM(bundle, { args: flags.args, input: inputText, release: bundle.release, onOut, onErr, ...vmOptsFromFlags(flags) });
   try {
     const r = vm.run();
     if (flags.showMemStats) {

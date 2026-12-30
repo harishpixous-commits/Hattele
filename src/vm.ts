@@ -3383,8 +3383,13 @@ export function wrapToBits(n: number | bigint, typeName: string): number {
   return Number(r);
 }
 
+/** Changes whenever the bytecode does. */
+const BUNDLE_FORMAT = 2;
 export function serializeBundle(bundle: Bundle): string {
+  // JSON has no text for infinities, NaN and -0
+  const pack = (v: any) => typeof v === "number" && (!Number.isFinite(v) || Object.is(v, -0)) ? { $n: Object.is(v, -0) ? "-0" : String(v) } : v;
   const plain = {
+    format: BUNDLE_FORMAT,
     main: bundle.main,
     structs: bundle.structs,
     methods: bundle.methods,
@@ -3392,7 +3397,7 @@ export function serializeBundle(bundle: Bundle): string {
     source: bundle.source,
     functions: bundle.functions.map((f) => ({
       name: f.name, idx: f.idx, params: f.params, locals: f.locals,
-      code: f.code, consts: f.consts, lines: f.lines, upCount: f.upCount,
+      code: f.code, consts: f.consts.map(pack), lines: f.lines, upCount: f.upCount,
       contractRequires: f.contractRequires, contractEnsures: f.contractEnsures,
       isMain: f.isMain,
     })),
@@ -3400,6 +3405,10 @@ export function serializeBundle(bundle: Bundle): string {
   return JSON.stringify(plain);
 }
 export function deserializeBundle(json: string): Bundle {
-  const plain = JSON.parse(json);
+  let plain: any;
+  try { plain = JSON.parse(json); } catch { plain = null; }
+  if (!Array.isArray(plain?.functions)) throw new Error("this is not a Hattele bytecode bundle");
+  if (plain.format !== BUNDLE_FORMAT) throw new Error("this bundle was built by another version of Hattele: build it again from its source");
+  for (const f of plain.functions) f.consts = f.consts.map((v: any) => v && typeof v === "object" && "$n" in v ? Number(v.$n) : v);
   return plain as Bundle;
 }
