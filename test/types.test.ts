@@ -256,11 +256,14 @@ const WRONG_ITEMS: [string, string][] = [
   ["duplicate-definition", `trait Name { fn len2(&self) -> i64 { 1 } }\nimpl P { fn len2(&self) -> i64 { 2 } }\nimpl Name for P { }`],
   ["unknown-function", `mod a { fn f() -> i64 { 1 } }\nmod b { fn f() -> i64 { 2 } }\nfn g() -> i64 { f() }`],
   ["unknown-function", `mod a { fn f() -> i64 { 1 } }\nfn g() -> i64 { c::f() }`],
-  // one code for a function, but the types need two
-  ["unsupported", `fn conv<T>(x: T) -> i64 { x as i64 }\nfn g() -> i64 { conv(2.5) + conv('a') }`],
-  ["unsupported", `fn cut<T>(x: T) -> u8 { x as u8 }\nfn g() -> i64 { let a = cut(300); let b = cut(300.5); 1 }`],
-  ["unsupported", `fn flip<T>(x: T) -> T { !x }\nfn g() -> i64 { if flip(true) { 1 } else { flip(1) } }`],
-  ["unsupported", `fn flip<T>(x: T, y: T) -> T { !x }\nfn g(a: u8) -> i64 { let b = flip(a, a); flip(1, 2) }`],
+  // a function that needs code for one more type each time it runs
+  ["too-many-types", `fn nest<T>(x: T, n: i64) -> i64 { if n == 0 { 0 } else { nest(Some(x), n - 1) } }\nfn g() -> i64 { nest(1, 3) }`],
+  ["too-many-types", `fn grow(x, n: i64) { if n == 0 { 1 } else { grow(vec![x], n - 1) } }\nfn g() -> i64 { grow(1, 3) }`],
+  ["too-many-types", `fn two<T>(x: T, n: i64) -> i64 { if n == 0 { 0 } else if n > 5 { two(Some(x), n - 1) } else { two(vec![x], n - 1) } }\nfn g() -> i64 { two(1, 9) }`],
+  ["too-many-types", `fn ping<T>(x: T, n: i64) -> i64 { if n == 0 { 0 } else { pong(vec![x], n) } }\nfn pong<T>(x: T, n: i64) -> i64 { ping(x, n - 1) }\nfn g() -> i64 { ping(1, 3) }`],
+  // only a struct says at run time which type it is, and there is no code for a type that is not known
+  ["type-mismatch", `impl Show for i64 { fn show(&self) -> str { "" } }\nfn g() -> str { let s: Show = 5; s.show() }`],
+  ["unsupported", `trait Put { fn put<T>(&self, x: T) -> str; }\nstruct S { x: i64 }\nimpl Put for S { fn put<T>(&self, x: T) -> str { format!("{}", x) } }\nfn g(p: Put) -> str { p.put(1) }`],
 ];
 
 const errorsOf = (src: string) => {
@@ -289,6 +292,24 @@ describe("programs that make sense run", () => {
       "2 Some(2.5) 1", "a=3 b=1 c=1 ", "many 2", "none", "few 0", '["fig", "pear", "apple"] Some(5)', "[1, 9, 25] 35", "2.5 over", "42 3.5", "1 in true",
       "3 300", "[[0, 0, 0], [0, 0, 5]]", "10", "é true", "42",
     ]);
+  });
+  test("a generic function has its own code for each set of types", () => {
+    expect(out("native_generics")).toEqual([
+      "2 97 1 7", "44 255 233", "false -2 250", "3 3.5 -3 -1.5", "false 2", "Some(12) Some(1.5) Some(true) None", "3 ab 4 8 xyxy", "18 a!! true", "9 c 1.5", "2 0 1", "6 0.75",
+      "<1> <a> <[Some(1.5)]>", "5 y 2.5", "2 1", "3 3.5", "3 4 6", "odd 1 even z", '3 [1, 2, 3] 2 ["a", "b"]', "4 3 9", "hello int 3, bool!, hello me., hello shape",
+      "W(1), hello W(1); W(a), hello W(a); unit 3, own; 1&2.5, hello 1&2.5; k&true, hello k&true; W(c), hello W(c); ", 'Wrapper { v: 7 } Pair { 0: 1, 1: "z" } true false',
+    ]);
+  });
+  test("messages about a generic function are said once, with the types that they are about", () => {
+    const said = (src: string) => { const r = compileSource(src); return [...r.diagnostics.map((d) => `${d.line} ${d.msg}`), ...r.obligations.map((o) => `${o.line} ${o.status} ${o.kind}: ${o.msg}`)]; };
+    expect(said(`fn dup<T>(x: T) -> Vec<T> { let a = x; let b = x; vec![a, b] }\nfn main() { let v = dup(1); let w = dup("a"); println!("{} {}", len(v), len(w)); }`)).toEqual(["1 use of moved value: x (in `dup` called with `str`)"]);
+    // the same for all of them
+    expect(said(`fn dup<T>(x: T) -> i64 { let unused = 1; let a = x; let b = x; 1 }\nfn main() { println!("{}", dup("a") + dup(vec![1])); }`)).toEqual(["1 use of moved value: x", "1 unused variable unused", "1 unused variable a", "1 unused variable b", "2 unknown overflow: `+` result may overflow i64"]);
+    expect(said(`fn add(a, b) { a + b }\nfn at<T>(v: Vec<T>, i: i64) -> T { v[i] }\nfn main() { println!("{} {} {} {}", add(1, 2), add(1.5, 2.5), at(vec![1], 0), at(vec!["a"], 0)); }`))
+      .toEqual(["1 unknown overflow: `+` result may overflow i64 (in `add` called with `i64`, `i64`)", "2 unknown index: index may be out of bounds"]);
+    // a call that breaks the contract with one type only
+    expect(said(`fn f<T>(x: T) -> i64 requires { x as i64 > 0 } { 10 / (x as i64) }\nfn g<T>(x: T, y: T) -> T { 7 / 2; x / y }\nfn main() { println!("{} {} {} {}", f(5), f(2.5), g(1, 0), g(1.5, 0.0)); }`).filter((s) => !s.includes("proved")))
+      .toEqual(["2 unknown division: divisor may be zero (in `g` called with `i64`, `i64`)"]);
   });
   test("a name means the innermost thing it is bound to", () => {
     expect(out("native_names")).toEqual(["-500 2", "15", "1 6", "0 1 2 ", "7 5 3", "P3P3P3 Q4Q4Q4", "P5Q6", "2", "3 5050", "inner", "3", "1 2 3 10 20 6 301", "5 [3, 4]", "1 2 3 2 3", "ab cd"]);

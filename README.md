@@ -68,7 +68,7 @@ impl Ints {
 
 Hattele is Rust-shaped: `let mut`, structs/enums (tuple, struct and unit variants),
 `impl` blocks, traits with default methods, `match` with guards and range patterns,
-closures, `for`/`while`/`loop`, ranges, `as` casts, `?`, generics (erased),
+closures, `for`/`while`/`loop`, ranges, `as` casts, `?`, generics (each set of types has its own code),
 `Option`/`Result`/`Map`, ownership move-checking (use-after-move is a compile error),
 macros (`println!`, `vec!`, `assert!`, `assert_eq!`, `prove! {}`), module files via
 `mod name;`, project files (`hattele.toml` with `entry`/`deps`), and a system stdlib
@@ -199,8 +199,7 @@ program uses (a hello world is 4.5 KB).
 
 ## Status
 
-Research-grade v1.0: single-file programs and simple `mod` files; generics are erased
-(no monomorphization); integers are exact within ±(2⁵³−1) (overflow traps in debug, and `i8`…`u32` are held to their width);
+Research-grade v1.0: single-file programs and simple `mod` files; integers are exact within ±(2⁵³−1) (overflow traps in debug, and `i8`…`u32` are held to their width);
 strings are UTF-8-ish JS strings with codepoint indexing for `chars()`/indexing;
 async functions/blocks/`.await` work (eager futures on the VM, real Promises on
 the native backend); no unsafe pointers or general FFI. AOT (Rust) has a subset of

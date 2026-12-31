@@ -122,7 +122,11 @@ fn __kind(v: &V) -> &'static str {
         _ => "any",
     }
 }
-fn __type_name(v: &V) -> String { match v { V::Obj(o) => o.borrow().name.clone(), _ => __kind(v).to_string() } }
+fn __type_name(v: &V) -> String { match v { V::Obj(o) => __struct_name(&o.borrow().name).to_string(), _ => __kind(v).to_string() } }
+/// A value of a generic struct can carry its whole type.
+fn __struct_name(name: &str) -> &str { match name.find('<') { Some(i) if i > 0 => &name[..i], _ => name } }
+/// The number of the struct that `v` is, when a method of a `dyn Trait` is called on it.
+fn __which(v: &V, names: &[&str]) -> usize { match v { V::Obj(o) => { let o = o.borrow(); names.iter().position(|n| *n == o.name).unwrap_or(names.len()) } _ => names.len() } }
 fn __is_var(v: &V, name: &str) -> bool { matches!(v, V::Obj(o) if o.borrow().variant && o.borrow().name == name) }
 fn __variant_name(v: &V) -> String { match v { V::Obj(o) if o.borrow().variant => o.borrow().name.clone(), _ => String::new() } }
 fn __variant_arg0(v: &V) -> V { match v { V::Obj(o) => o.borrow().items.first().cloned().unwrap_or(V::Null), _ => V::Null } }

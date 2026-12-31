@@ -63,9 +63,13 @@ Every expression has one type, known before the program runs. What does not fit 
 and so is a type nothing in the program decides (`type-unknown`: write an annotation).
 
 - `let` types, closure types, omitted parameter and return types and the type arguments of
-  generic code are worked out from their use. A function with omitted parameter types, or with
-  generics, is checked once for each set of types it is called with, so
-  `fn add(a, b) { a + b }` works for two numbers and for two strings and is an error for one of each.
+  generic code are worked out from their use.
+- A function with omitted parameter types, or with generics, has its own code for each set of types
+  it is called with, and each is checked, verified and compiled like a function that was written for
+  these types. So `fn add(a, b) { a + b }` works for two numbers and for two strings and is an error
+  for one of each, and a generic function may use its value twice when it is called with `i64`, not
+  when it is called with `str`. A message about such a function that is not the same for all its types
+  names them. A function that calls itself with a new type each time has no end of codes (`too-many-types`).
 - The only conversions without `as` or a call: any integer where another integer type is
   declared (range-checked, section 4) and an integer where a float is declared. In arithmetic
   and comparisons an integer and a float give a float. `str`, `char`, `bool`, `Option` and
@@ -81,10 +85,10 @@ and so is a type nothing in the program decides (`type-unknown`: write an annota
   `char`, and anything printable to `str`. Text becomes a number with `parse`, `int` or `float`.
 - Conditions are `bool`. The branches of an `if` or `match` whose value is used have one type;
   an `if` without `else` has no value.
-- A trait value (`x: Show`, `Vec<Show>`) holds a struct that implements the trait. When a generic
-  function calls a trait method on several types, only structs can be mixed so far
-  (`unsupported` otherwise). The same holds for `as` and `!` in a function that is called with
-  types that need different code, such as `x as i64` for an `f64` and for a `char`.
+- A generic function (`fn say<T: Show>(x: T)`) takes every type that implements the trait. A trait value
+  (`x: Show`, `Vec<Show>`) says at run time which type it is, and only a struct can do that so far: put an
+  enum, a number or a text into one. A trait method with type parameters of its own cannot be called on
+  a trait value (`unsupported`).
 - A name means its innermost binding: a local, then the program's own functions and constants,
   then the built-in functions. Two items of the same kind cannot share a name.
 
@@ -338,7 +342,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
   (`use-after-move`); a move in any branch of `if`/`match` makes later use an error, unless that
   branch leaves by `return`, `break` or `continue`. A variable that is assigned again can be used again.
   `Copy` types: integers, floats, `bool`, `char`, unit, shared references `&T`,
-  tuples/arrays of Copy elements, ranges. Borrowing never moves: `&`-typed parameters,
+  tuples/arrays of Copy elements, an `Option` or `Result` of Copy values (not of arrays), ranges.
+  Borrowing never moves: `&`-typed parameters,
   method receivers, `clone()`, indexing/field reads, and macro arguments.
 - `?` unwraps `Option`/`Result`, returning `None`/`Err` from the enclosing function.
 - An integer may be used where a narrower integer type is declared (an `i64` for a `u8` binding,
@@ -640,7 +645,9 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   `fn fuzz_case(x: str) -> ...` (seeds = program string literals + defaults,
   mutated; contract violations are expected rejections, other traps are crashes).
 - Library mode: `build --target js --library` emits an ES module exporting Hattele
-  functions by name (no `main` invocation) for use from React/Angular/Node frontends.
+  functions by name for use from React/Angular/Node frontends. It needs no `main`. A function that
+  is generic or leaves out types of parameters is not exported (the build says so): only a call in
+  Hattele tells its types.
 - Native `serve`: HTTP/1.1 with keep-alive and chunked request bodies. Handlers run one at a
   time; connections have their own I/O thread, so an idle client blocks nobody. A handler
   that traps answers 500 and the server keeps running. Bodies over `HATTELE_MAX_BODY` bytes
@@ -669,7 +676,7 @@ never run or built. The codes are stable; `hattele schema` lists them too:
 
 - names: `unknown-name unknown-function unknown-field unknown-method unknown-variant unknown-struct unknown-type unknown-trait unknown-macro unknown-edition ambiguous-variant duplicate-definition`
 - types: `type-mismatch return-type branch-type cond-type operand-type arity index-type invalid-cast deref not-callable not-iterable try-type await-non-future break-value builtin-value if-without-else uninitialised format assert-type prove-type contract-type ghost-type`
-- declarations: `type-unknown type-arguments trait-bound trait-signature missing-field missing-trait-method literal-range integer-width unsupported`
+- declarations: `type-unknown type-arguments trait-bound trait-signature missing-field missing-trait-method literal-range integer-width too-many-types unsupported`
 - patterns: `non-exhaustive unreachable-arm empty-match pattern-type constant-pattern refutable-pattern let-else`
 - variables, references, loops: `assign-immutable assign-const const-expr assign-ref-self assign-shared-ref assign-target use-after-move borrow-immutable double-mut-borrow use-while-borrowed mut-ref-unsupported break-outside continue-outside`
 - effects and data flow: `missing-effect tainted-sink secret-print unused-variable`

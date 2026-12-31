@@ -14,7 +14,7 @@
 //              f(&mut x)                       ->  { let c = [x]; let r = f(c); x = c[0]; r }
 //            The copy back is exact because a `&mut` borrow is exclusive for the call. Uses that
 //            this cannot express are compile errors (checkMutRefs), never silently dropped writes.
-import { INT_RANGES, baseType, builtinOf, family, typeStr } from "./checker.ts";
+import { type Code, INT_RANGES, builtinOf, collectCheckableFns, family, typeStr } from "./checker.ts";
 import { common } from "./common.ts";
 import { firstName, tableOf } from "./signatures.ts";
 import { castForm } from "./types.ts";
@@ -63,7 +63,7 @@ function children(e: any, f: (x: any) => void) {
 }
 
 /** Reject `&mut` uses the lowering cannot represent. Runs after inference. */
-export function checkMutRefs(node: any, resolve: Resolve, takesMutScalar: (name: string) => boolean, report: Report): void {
+export function checkMutRefs(node: any, resolve: Resolve, report: Report): void {
   const no = (why: string, sp: any) => report(why, sp, "mut-ref-unsupported");
   if (node.ret?.k === "tref" && node.ret.mut && isScalarTy(resolve(typeStr(node.ret.inner)))) no("returning `&mut` to a scalar is not supported; return the value instead", node.sp);
   if (node.async && (node.params ?? []).some((p: any) => isMutScalarParam(p, resolve))) no("`async fn` cannot take `&mut` to a scalar; return the new value instead", node.sp);
@@ -106,7 +106,7 @@ export function checkMutRefs(node: any, resolve: Resolve, takesMutScalar: (name:
       else if (ty === "unknown" || (ty.startsWith("&mut") && !isScalarTy(ty))) no("replacing a whole value through `&mut` is only supported for scalar types; change its fields or elements instead", e.target.sp ?? e.sp);
     }
     if (e.k === "closure") for (const p of e.params ?? []) if (p.ty && isMutScalarParam(p, resolve)) no("closures cannot take `&mut` to a scalar; capture the variable instead", e.sp);
-    if ((e.k === "name" || e.k === "path") && e._ty === "closure" && takesMutScalar(e.k === "name" ? e.name : e.parts.join("::"))) no("a function that takes `&mut` to a scalar cannot be used as a value", e.sp);
+    if (e._fn?.params.some((p: any) => isMutScalarParam(p, resolve))) no("a function that takes `&mut` to a scalar cannot be used as a value", e.sp);
     children(e, walk);
   };
   walk(node.body);
@@ -306,37 +306,16 @@ export function unique(name: string, taken: Set<string>): string {
   return `${name}${n}`;
 }
 
-/** What `value.name(..)` runs when only the value tells the type: `Type::name` and its function. */
-export function methodTable(items: any[], checker: any): Map<string, any> {
-  const table = new Map<string, any>(), traits = new Map<string, any>(), impls: any[] = [];
-  for (const x of items) {
-    if (x.k === "trait") traits.set(x.name, x);
-    else if (x.k === "impl") impls.push(x);
-  }
-  const add = (impl: any, fns: any[]) => {
-    const type = baseType(checker.resolveAlias(typeStr(impl.forType)));
-    for (const f of fns) if (f.k === "fn" && f.body && !table.has(`${type}::${f.name}`)) table.set(`${type}::${f.name}`, f);
-  };
-  for (const i of impls) add(i, i.items);
-  // what a type does not define itself comes from the trait
-  for (const i of impls) if (i.traitName) add(i, traits.get(baseType(i.traitName).split("::").pop()!)?.items ?? []);
-  return table;
-}
-
 const lowered = new WeakSet<any>();
 
 /** Rewrite the program in place. Idempotent; call before generating code. */
 export function lower(program: any, checker: any): void {
   if (!program || lowered.has(program)) return;
   lowered.add(program);
-  const visit = (items: any[]) => {
-    for (const item of items ?? []) {
-      if (item.k === "fn") new Lowering(checker).fn(item);
-      else if (item.k === "impl" || item.k === "trait") visit(item.items);
-    }
-  };
-  visit(program.items);
+  for (const { node } of compiledFns(program)) new Lowering(checker).fn(node);
 }
+/** The functions that have to be compiled. */
+export const compiledFns = (program: any): Code[] => collectCheckableFns(program).filter((f) => !f.dead);
 
 class Lowering {
   /** Parameters `&mut` to a scalar: they hold a cell. */
@@ -515,7 +494,7 @@ class Lowering {
       return v;
     }
     if (e._variant) return { k: "variant", name: e._variant, args: [], sp: e.sp, _ty: e._ty };
-    if (e._struct) return { k: "struct", name: e._struct, fields: [], sp: e.sp, _ty: e._ty };
+    if (e._struct) return { k: "struct", name: e._tag ?? e._struct, fields: [], sp: e.sp, _ty: e._ty };
     if (e._fn) return this.functionValue(e);
     return this.cells.has(e._vn) ? this.cellRead(e._vn, e.sp, e._ty ?? "unknown") : e;
   }
@@ -567,7 +546,7 @@ class Lowering {
     const sorted = given.every((f, i) => f.name === order[i]);
     const put = (vs: any[]) => {
       const fields = order.map((n) => { const i = given.findIndex((f) => f.name === n); return { name: n, value: i < 0 ? unit(e.sp) : vs[i] }; });
-      return e._variant ? { k: "variant", name: e._variant, args: [], fields, sp: e.sp, _ty: e._ty } : { k: "struct", name: e._struct, fields, sp: e.sp, _ty: e._ty };
+      return e._variant ? { k: "variant", name: e._variant, args: [], fields, sp: e.sp, _ty: e._ty } : { k: "struct", name: e._tag ?? e._struct, fields, sp: e.sp, _ty: e._ty };
     };
     return this.ordered(e, values, put, !sorted && (does.acts || does.traps) ? values.length : 0);
   }
@@ -578,7 +557,7 @@ class Lowering {
     const f = e.f, sp = e.sp, args: any[] = e.args ?? [];
     if (e.k === "call") {
       if (e._variant) return this.ordered(e, args.map((a) => this.go(a)), (args) => ({ k: "variant", name: e._variant, args, sp, _ty: e._ty }));
-      if (e._struct) return this.ordered(e, args.map((a) => this.go(a)), (vs) => ({ k: "struct", name: e._struct, fields: vs.map((value, i) => ({ name: String(i), value })), sp, _ty: e._ty }));
+      if (e._struct) return this.ordered(e, args.map((a) => this.go(a)), (vs) => ({ k: "struct", name: e._tag ?? e._struct, fields: vs.map((value, i) => ({ name: String(i), value })), sp, _ty: e._ty }));
       if (!e._sig && f.k === "path") return this.builtinPath(e, f.parts[f.parts.length - 2], f.parts[f.parts.length - 1]);
       if ((f.name === "int" || f.name === "float") && builtinOf(e) && ["int", "float", "bool"].includes(family(args[0]?._ty ?? "")))
         { const type = f.name === "int" ? "i64" : "f64"; return this.cast({ expr: args[0], sp }, type, castForm(stripRef(args[0]._ty), type)); }

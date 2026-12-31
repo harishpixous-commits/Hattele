@@ -3,9 +3,9 @@
 // arithmetic selection, tail calls for self-recursion, closure captures via values-or-cells,
 // pattern compilation, contract chunks for runtime checking in debug builds.
 
-import { baseType, typeStr } from "./checker.ts";
+import { typeStr } from "./checker.ts";
 import { common, methodFn } from "./common.ts";
-import { bindings, fieldKey, fitTarget, lower, methodTable, narrowInt, sharedVars } from "./lower.ts";
+import { bindings, compiledFns, fieldKey, fitTarget, lower, narrowInt, sharedVars } from "./lower.ts";
 export const OP = {
   Const: 0, Load: 1, Store: 2, Pop: 3, Dup: 4,
   Add: 5, Sub: 6, Mul: 7, Div: 8, Mod: 9, Neg: 10, Not: 11,
@@ -42,7 +42,7 @@ export interface CompiledFn {
 }
 export interface Bundle {
   functions: CompiledFn[]; main: number;
-  structs: { name: string; fields: string[]; tuple: boolean }[];
+  structs: { name: string; fields: string[] }[];
   /** `Type::name` and the function a call by name runs. */
   methods: Record<string, number>;
   source?: string;
@@ -82,40 +82,23 @@ class Frame {
 export class Compiler {
   functions: CompiledFn[] = [];
   byNode = new Map<any, number>();
-  structIdx = new Map<string, number>();
   errors: { msg: string; line: number; col: number; pos: number }[] = [];
   release: boolean;
   cur: CompiledFn | null = null;
   frameStack: Frame[] = [];
 
-  constructor(public program: any, public checker: any, opts: { release?: boolean } = {}) {
+  constructor(public program: any, public checker: any, private opts: { release?: boolean; library?: boolean } = {}) {
     this.release = !!opts.release;
-    // register structs
-    for (const [name, def] of checker.structs) {
-      const fields = def.tupleFields ? def.tupleFields.map((_: any, i: number) => String(i))
-        : [...def.fields.keys()];
-      this.structIdx.set(name, this.bundleStructs().length);
-      this.bundleStructs().push({ name, fields, tuple: !!def.tupleFields });
-    }
   }
 
-  private _structs: Bundle["structs"] = [];
-  bundleStructs(): Bundle["structs"] { return this._structs; }
+  private structs: Bundle["structs"] = [];
+  private structIdx = new Map<string, number>();
 
   error(msg: string, sp: any) {
     this.errors.push({ msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0 });
   }
 
-  private addFns(items: any[]) {
-    for (const item of items) {
-      if (item.k === "fn") this.addFn(item, item._ns ?? "");
-      else if (item.k === "impl") for (const sub of item.items) this.addFn(sub, baseType(typeStr(item.forType)));
-      // the body of a trait's method runs for the types that do not have their own
-      else if (item.k === "trait") for (const sub of item.items) this.addFn(sub, item.name);
-    }
-  }
   private addFn(node: any, owner: string) {
-    if (node.k !== "fn" || !node.body) return;
     const fn: CompiledFn = {
       name: owner ? `${owner}::${node.name}` : node.name, idx: this.functions.length,
       params: node.params.map((p: any) => (p.selfKind ? "self" : p.name)),
@@ -128,14 +111,14 @@ export class Compiler {
 
   compile(): Bundle {
     lower(this.program, this.checker);
-    this.addFns(this.program.items);
+    for (const { node, owner } of compiledFns(this.program)) this.addFn(node, owner || (node._ns ?? ""));
     const mainIdx = this.functions.findIndex((f) => f.isMain);
     for (const fn of [...this.functions]) this.compileFn(fn);
-    if (mainIdx < 0) this.error("no `main` function found (a program needs `fn main() { ... }`)", { line: 1, col: 1, s: 0 });
+    if (mainIdx < 0 && !this.opts.library) this.error("no `main` function found (a program needs `fn main() { ... }`)", { line: 1, col: 1, s: 0 });
     return {
       functions: this.functions, main: mainIdx,
-      structs: this._structs, release: this.release,
-      methods: Object.fromEntries([...methodTable(this.program.items, this.checker)].map(([key, node]) => [key, this.byNode.get(node)!])),
+      structs: this.structs, release: this.release,
+      methods: Object.fromEntries([...this.program.dynMethods].map(([key, node]) => [key, this.byNode.get(node)!])),
     };
   }
 
@@ -438,11 +421,14 @@ export class Compiler {
         this.emit(OP.Range, sp);
         this.byte(e.incl ? 1 : 0);
         break;
-      case "struct":
+      case "struct": {
         exprs(e.fields.map((f: any) => f.value));
-        this.emitU16(OP.MakeStruct, sp, this.structIdx.get(e.name)!);
+        let i = this.structIdx.get(e.name);
+        if (i === undefined) this.structIdx.set(e.name, (i = this.structs.push({ name: e.name, fields: e.fields.map((f: any) => f.name) }) - 1));
+        this.emitU16(OP.MakeStruct, sp, i);
         this.byte(e.fields.length); this.byte(e.fields.length >> 8);
         break;
+      }
       case "variant":
         if (e.fields) {
           exprs(e.fields.map((f: any) => f.value));

@@ -58,8 +58,8 @@ fn __disp_into(out: &mut String, v: &V, debug: bool) {
         }
         V::Obj(o) => {
             let o = o.borrow();
-            out.push_str(&o.name);
-            if __opaque(&o) { return; }
+            if __opaque(&o) { return out.push_str(&o.name); }
+            out.push_str(__struct_name(&o.name));
             if !o.fields.is_empty() {
                 out.push_str(" { ");
                 for (i, (k, x)) in o.fields.iter().enumerate() {
@@ -194,7 +194,7 @@ fn __eq(a: &V, b: &V) -> bool {
         (V::Obj(x), V::Obj(y)) if __opaque(&x.borrow()) => Rc::ptr_eq(x, y) || matches!((x.borrow().fields.first(), y.borrow().fields.first()), (Some((k, a)), Some((_, b))) if k == "id" && __eq(a, b)),
         (V::Obj(x), V::Obj(y)) => {
             let x = x.borrow(); let y = y.borrow();
-            x.name == y.name && x.variant == y.variant && x.items.len() == y.items.len()
+            (x.name == y.name || __struct_name(&x.name) == __struct_name(&y.name)) && x.variant == y.variant && x.items.len() == y.items.len()
                 && x.items.iter().zip(y.items.iter()).all(|(p, q)| __eq(p, q))
                 && x.fields.len() == y.fields.len()
                 && x.fields.iter().all(|(k, v)| match y.fields.iter().find(|(k2, _)| k2 == k) { Some((_, v2)) => __eq(v, v2), None => false })

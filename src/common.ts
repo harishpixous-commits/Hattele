@@ -55,8 +55,10 @@ function __disp(v) {
   if (opaque) return "<" + opaque + ">";
   const named = __fieldsOf(v).map((k) => k.replace("$", "") + ": " + __dbgVal(v[k])).join(", ");
   if ("$v" in v) return v.$v + (named ? " { " + named + " }" : v.a.length ? "(" + v.a.map(__dbgVal).join(", ") + ")" : "");
-  return (v.$t ?? "value") + (named ? " { " + named + " }" : " {}");
+  return __structName(v) + (named ? " { " + named + " }" : " {}");
 }
+/** A value of a generic struct can carry its whole type. */
+function __structName(v) { return v.$t === undefined ? "value" : v.$t.split("<", 1)[0]; }
 function __fmt(fmt, ...args) {
   let out = "", ai = 0, i = 0;
   while (i < fmt.length) {
@@ -161,7 +163,7 @@ function __eq(a, b) {
   }
   if (__opaque(a)) return a === b;
   const keys = Object.keys(a);
-  return keys.length === Object.keys(b).length && keys.every((k) => k in b && __eq(a[k], b[k]));
+  return keys.length === Object.keys(b).length && keys.every((k) => k in b && (__eq(a[k], b[k]) || (k === "$t" && __structName(a) === __structName(b))));
 }
 /** What a comparison closure says: a number, or "a comes before b" as a bool. */
 function __order(f, a, b) { const c = f(a, b); return typeof c === "number" ? c : f(b, a) - c; }

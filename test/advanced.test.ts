@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -88,6 +88,19 @@ describe("library mode transpilation", () => {
       expect(mod.greet("agent")).toBe("hello agent");
     } finally { if (existsSync(file)) unlinkSync(file); }
   });
+  test("a function whose types depend on the call is not exported, and the build says so", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hattele-lib-")), out = join(dir, "lib.mjs");
+    try {
+      writeFileSync(join(dir, "lib.ht"), "fn id<T>(x: T) -> T { x }\nfn add(a, b) { a + b }\nfn both(a: i64, s: str) -> str { format!(\"{}{}\", id(add(a, 1)), id(add(s, \"!\"))) }\n");
+      const r = spawnSync(process.execPath, ["run", join(import.meta.dir, "..", "src", "cli.ts"), "build", "lib.ht", "--target", "js", "--library", "--out", out], { encoding: "utf8", cwd: dir });
+      expect(r.stderr.trim().split("\n")).toEqual([
+        "lib.ht:1:1: note: `id` is not exported: it is generic, and a module of JavaScript has no types; write a function for the types that you need",
+        "lib.ht:2:1: note: `add` is not exported: write the types of its parameters to export it",
+      ]);
+      const mod: any = await import(pathToFileURL(out).href);
+      expect([Object.keys(mod), mod.both(4, "z")]).toEqual([["both"], "5z!"]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60000);
 });
 
 describe("WebSocket client (native)", () => {

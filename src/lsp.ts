@@ -5,7 +5,7 @@
 
 import { Lexer } from "./lexer.ts";
 import { parseSource } from "./parser.ts";
-import { Checker, typeStr } from "./checker.ts";
+import { Checker, collectCheckableFns, typeStr } from "./checker.ts";
 
 interface DiagOut { range: { start: { line: number; character: number }; end: { line: number; character: number } }; severity: number; code?: string; source: string; message: string }
 
@@ -90,8 +90,8 @@ function wordAt(text: string, offset: number): string {
 function hoverFor(text: string, offset: number): { contents: { kind: string; value: string }; range: any } | null {
   const { program, checker } = compileText(text);
   if (!program) return null;
-  let best: any = null;
-  let bestSize = Infinity;
+  // the smallest one around the place; in a generic function there is one for each set of its types
+  let best: any[] = [], bestSize = Infinity;
   const visit = (x: any): void => {
     if (!x || typeof x !== "object") return;
     if (Array.isArray(x)) { x.forEach(visit); return; }
@@ -99,7 +99,7 @@ function hoverFor(text: string, offset: number): { contents: { kind: string; val
     if (sp && typeof sp.s === "number" && offset >= sp.s && offset <= sp.e) {
       const size = sp.e - sp.s;
       const interesting = ["name", "path", "field", "method", "call", "lit"].includes(x.k) && (x._ty || x.name || x.parts);
-      if (interesting && size < bestSize) { best = x; bestSize = size; }
+      if (interesting && size < bestSize) { best = [x]; bestSize = size; } else if (interesting && size === bestSize && x.k === best[0].k) best.push(x);
     }
     for (const k in x) {
       if (k === "sp" || k.charCodeAt(0) === 95) continue;
@@ -108,21 +108,19 @@ function hoverFor(text: string, offset: number): { contents: { kind: string; val
       else if (v && typeof v === "object") visit(v);
     }
   };
-  visit(program);
+  for (const { node } of collectCheckableFns(program)) visit(node);
+  for (const item of program.items) if (item.k !== "fn" && item.k !== "impl" && item.k !== "trait") visit(item);
   void checker;
-  if (!best) return null;
-  let value = "";
-  if (best.k === "name") value = `${best.name}: ${best._ty ?? "unknown"}`;
-  else if (best.k === "path") value = `${best.parts.join("::")}: ${best._ty ?? "unknown"}`;
-  else if (best.k === "field" || best.k === "method") value = `${best.name}: ${best._ty ?? "unknown"}`;
-  else if ((best.k === "call" || best.k === "method") && best._sig) {
-    const sig = best._sig;
-    const params = (sig.params ?? []).map((p: any) => p.name + (p.ty ? `: ${typeStr(p.ty)}` : "")).join(", ");
-    value = `fn ${sig.name}(${params}) -> ${sig.ret}`;
-  } else if (best.k === "lit") value = `${String(best.v)}: ${best._ty ?? "unknown"}`;
-  else if (best._ty) value = `${best.k}: ${best._ty}`;
-  else return null;
-  return { contents: { kind: "plaintext", value }, range: spanRange(text, best.sp) };
+  const values = new Set(best.map((x) => {
+    const ty = x._ty ?? "unknown";
+    if ((x.k === "call" || x.k === "method") && x._sig) {
+      const params = x._sig.params.map((p: any) => (p.selfKind ? "self" : p.name + (p.ty ? `: ${typeStr(p.ty)}` : ""))).join(", ");
+      return `fn ${x._sig.name}(${params}) -> ${x._sig.ret}`;
+    }
+    return x.k === "path" ? `${x.parts.join("::")}: ${ty}` : x.k === "lit" ? `${String(x.v)}: ${ty}` : x.k === "call" ? (x._ty ? `call: ${ty}` : "") : `${x.name}: ${ty}`;
+  }));
+  values.delete("");
+  return values.size ? { contents: { kind: "plaintext", value: [...values].join("\n") }, range: spanRange(text, best[0].sp) } : null;
 }
 
 export async function runLsp(): Promise<number> {

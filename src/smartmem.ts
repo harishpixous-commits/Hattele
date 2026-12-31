@@ -3,6 +3,7 @@
 // actionable recommendations: capacity hints (Vec::with_capacity / reserve),
 // arena bulk allocation (arena_alloc / arena_vec / arena_string), buffer
 // pooling (pool_get / pool_put), clone elimination, and string-concat-in-loop.
+import { collectCheckableFns } from "./checker.ts";
 
 export interface MemFnReport {
   name: string;
@@ -68,7 +69,7 @@ export function analyzeMemory(program: any): MemReport {
     const inLoop = loopDepth > 0;
     if (k === "macro" && x.name === "vec") { rep.allocations++; if (inLoop) rep.loopAllocations++; }
     if (k === "array") { rep.allocations++; if (inLoop) rep.loopAllocations++; }
-    if (k === "binop" && x.op === "+" && (x._ty === "str" || x._ty === "String")) {
+    if (x.op === (k === "assign" ? "+=" : "+") && (k === "binary" || k === "assign") && (k === "assign" ? x.target : x)._ty === "str") {
       rep.stringConcats++; if (inLoop) rep.loopStringConcats++;
     }
     if (k === "call") {
@@ -91,16 +92,13 @@ export function analyzeMemory(program: any): MemReport {
     }
   };
 
-  const items: any[] = program?.items ?? [];
-  for (const item of items) {
-    if (item?.k === "fn") {
-      current(item.name);
-      walk(item.body, item.name, 0);
-    } else if (item?.k === "impl") {
-      for (const m of item.methods ?? []) {
-        if (m?.k === "fn") { current(m.name); walk(m.body, m.name, 0); }
-      }
-    }
+  const seen = new Set<any>();
+  for (const { node, owner } of collectCheckableFns(program)) {
+    if (seen.has(node._decl ?? node)) continue; // the code of a generic function is there for each set of its types
+    seen.add(node._decl ?? node);
+    const name = owner ? `${owner}::${node.name}` : node.name;
+    current(name);
+    walk(node.body, name, 0);
   }
 
   const totals = { allocations: 0, loopAllocations: 0, clones: 0, pushes: 0, capacityHints: 0, arenaUses: 0, poolUses: 0, stringConcats: 0, loopStringConcats: 0 };

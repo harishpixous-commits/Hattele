@@ -16,7 +16,7 @@ export { I64_MAX, I64_MIN, INT_RANGES, type Interval };
 export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
 // version so a verifier fix is never masked by stale "proved" entries.
-export const VERIFY_CACHE_VERSION = 8;
+export const VERIFY_CACHE_VERSION = 9;
 
 /** Answers of the verifier for functions that come up again; a `Map` will do. `ms` is what the answer took. */
 export interface Proofs { get(key: string): Obligation[] | undefined; set(key: string, answers: Obligation[], ms: number): unknown }
@@ -106,8 +106,10 @@ export function substType(t: string, map: Map<string, string>): string {
 }
 
 interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string; async?: boolean }
+/** A type of this pass that leaves a part open. */
+const OPEN = /\bunknown\b|\b(?:Option|Result|Vec|Map|HashSet|Chan|Thread)\b(?!<)/;
 /** The type of the variable that `at` makes: what this pass found, or else what the type engine wrote on `at`. */
-const known = (ty: string, at: any): string => /\bunknown\b/.test(ty) && at._vt && at._vt !== "unknown" ? at._vt : ty;
+const known = (ty: string, at: any): string => OPEN.test(ty) && at._vt && at._vt !== "unknown" ? at._vt : ty;
 interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any; tainted?: boolean; secret?: boolean }
 
 /** The type engine decides these. The older pass below stays for moves, borrows, effects, taint and integer ranges. */
@@ -141,8 +143,19 @@ export class Checker {
   }
   verifyAllDeferred() {
     this._verifyOnly = true;
-    for (const f of collectCheckableFns(this.program)) this.verifyFnCached(f.node, f.owner);
+    this.answer((f) => this.verifyFnCached(f.node, f.owner));
     this._verifyOnly = false;
+  }
+  /** Runs `ask` for every function and keeps what comes out. */
+  private answer(ask: (f: Code) => void) {
+    const { obligations, diags } = this, code = collectCheckableFns(this.program), proofs: Obligation[][] = [], said: Diag[][] = [];
+    for (const f of code) {
+      proofs.push((this.obligations = []));
+      said.push((this.diags = []));
+      ask(f);
+    }
+    this.obligations = [...obligations, ...oneAnswerEach(code, proofs)];
+    this.diags = [...diags, ...oneEach(code, said, (d) => `${d.level} ${d.line}:${d.col} ${d.msg}`, () => false)];
   }
   /** Hash of everything outside a function's own body that its proofs may rely on:
    *  signatures, contracts, type definitions, ghost invariants, constants, and which
@@ -175,13 +188,11 @@ export class Checker {
     this.verifyCache.set(key, this.obligations.slice(before).map((o) => ({ ...o, line: o.line - line })), performance.now() - t0);
   }
 
-  error(msg: string, sp: any, code?: string) {
+  error(msg: string, sp: any, code?: string) { this.say("error", msg, sp, code); }
+  warn(msg: string, sp: any, code?: string) { this.say("warning", msg, sp, code); }
+  private say(level: Diag["level"], msg: string, sp: any, code?: string) {
     if (this.typed && TYPE_CODES.has(code ?? "")) return;
-    this.diags.push({ level: "error", msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0, code });
-  }
-  warn(msg: string, sp: any, code?: string) {
-    if (this.typed && TYPE_CODES.has(code ?? "")) return;
-    this.diags.push({ level: "warning", msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0, code });
+    this.diags.push({ level, msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0, code });
   }
 
   private sigs = new Map<any, Sig>();
@@ -363,7 +374,7 @@ export class Checker {
       // `1 / 0` is wrong even if nothing uses the constant
       if (item.value.k !== "lit") this.verifyFn({ k: "fn", name: item.name, params: [], body: item.value, sp: item.sp }, "");
     }
-    for (const { node, owner } of collectCheckableFns(this.program)) this.checkFn(node, owner);
+    this.answer((f) => this.checkFn(f.node, f.owner));
     if (!this._deferVerify) this.verifyNeverPanics();
     this.computeEffects();
     this.enforceEffects();
@@ -416,16 +427,15 @@ export class Checker {
   }
 
   enforceEffects() {
-    for (const { node } of collectCheckableFns(this.program)) {
+    this.answer(({ node }) => {
       const declared = parseEffectsAttr(node.attrs ?? []);
-      if (!declared) continue;
-      if ((node.attrs ?? []).some((a: string) => a.startsWith("unconfined"))) continue;
+      if (!declared || (node.attrs ?? []).some((a: string) => a.startsWith("unconfined"))) return;
       const computed = this.fnEffects.get(node) ?? new Set<string>();
       const missing = [...computed].filter((e) => !declared.includes(e));
       if (missing.length) {
         this.error("missing effect(s) " + missing.join(", ") + " — declare #[effects(" + missing.map((m) => '"' + m + '"').join(", ") + ")] or add #[unconfined]", node.sp, "missing-effect");
       }
-    }
+    });
   }
 
   fnCtx(node: any, retTy: string, owner = ""): any {
@@ -436,7 +446,7 @@ export class Checker {
     const ctx = this.fnCtx(node, node.ret ? this.resolveAlias(typeStr(node.ret)) : "unknown", owner);
     const env = new Map<string, VarInfo>();
     for (const p of node.params) {
-      if (p.selfKind) env.set("self", { ty: owner || "unknown", mut: p.selfKind === "mutref", sp: p.sp });
+      if (p.selfKind) env.set("self", { ty: node._self ?? (owner || "unknown"), mut: p.selfKind === "mutref", sp: p.sp });
       else if (p.name !== "_") env.set(p.name, { ty: this.paramType(p, new Set(node.generics ?? [])), mut: !!p.mut, sp: p.sp, secret: !!p.secret });
     }
     // contracts scope
@@ -467,10 +477,7 @@ export class Checker {
         break;
       }
     }
-    checkMutRefs(node, (t) => this.resolveAlias(t), (n) => {
-      const fn = this.fns.get(n)?.node;
-      return !!fn && (fn.params ?? []).some((p: any) => p.ty?.k === "tref" && p.ty.mut && !["other", "unknown"].includes(family(this.resolveAlias(typeStr(p.ty.inner)))));
-    }, (msg, sp, code) => this.error(msg, sp, code));
+    checkMutRefs(node, (t) => this.resolveAlias(t), (msg, sp, code) => this.error(msg, sp, code));
     this.warnUnused(env);
     // verification pass for this function (per-function obligation cache)
     this.verifyFnCached(node, owner);
@@ -580,6 +587,8 @@ export class Checker {
     if (f === "int" || f === "float" || f === "bool" || f === "char" || f === "unit") return true;
     if (t === "range") return true;
     if (t.startsWith("(")) return this.splitTuple(t).every((x) => this.isCopyType(x));
+    // An option or a result never changes in place, so two places can share one. A list inside can.
+    if (bt0 === "Option" || bt0 === "Result") { const parts = typeArgsOf(t); return parts.length === (bt0 === "Option" ? 1 : 2) && parts.every((x) => !x.startsWith("[") && this.isCopyType(x)); }
     if (t.startsWith("[")) return true;
     return false;
   }
@@ -903,7 +912,7 @@ export class Checker {
       default: ty = "unknown";
     }
     // the type engine knows more, also what a type parameter stands for
-    e._ty = (ty === "unknown" || ctx.generics?.includes(ty) ? foundType(e) : null) ?? ty;
+    e._ty = (OPEN.test(ty) || ctx.generics?.includes(ty) ? foundType(e) : null) ?? ty;
     return ty;
   }
 
@@ -2069,15 +2078,9 @@ export class Checker {
     if (node.body) verifyFlow(this, node, { total, add });
   }
 
-  private traitBodies: Map<string, any[]> | undefined;
-  /** The bodies that a call of the trait method `name` may run. */
+  /** The bodies that a call of the trait method `name` on a `dyn` value may run. */
   implementations(name: string): any[] {
-    if (!this.traitBodies) {
-      this.traitBodies = new Map();
-      for (const i of this.program.items) if (i.k === "trait" || (i.k === "impl" && i.traitName))
-        for (const f of i.items) if (f.k === "fn" && f.body) { const all = this.traitBodies.get(f.name); if (all) all.push(f); else this.traitBodies.set(f.name, [f]); }
-    }
-    return this.traitBodies.get(name) ?? [];
+    return [...(this.program.dynMethods as Map<string, any>)].flatMap(([key, node]) => (key.endsWith(`::${name}`) ? [node] : []));
   }
 
   /**
@@ -2098,8 +2101,8 @@ export class Checker {
       if (node.body) verifyFlow(this, node, { total: false, add, stops: { may, calls: (f) => own.calls.add(f) } });
       return own;
     };
-    for (const { node } of collectCheckableFns(this.program)) {
-      if (!every && !(node.attrs ?? []).some((a: string) => a.startsWith("never_panics"))) continue;
+    this.answer(({ node }) => {
+      if (!every && !(node.attrs ?? []).some((a: string) => a.startsWith("never_panics"))) return;
       let why: string | null = null;
       const runs = new Set([node]); // grows while it is walked: the nearest reason comes first
       for (const f of runs) {
@@ -2108,7 +2111,7 @@ export class Checker {
         for (const g of own.calls) runs.add(g);
       }
       this.obligations.push({ kind: "never-panics", fn: node.name, msg: why ? `may panic: ${why}` : "function provably does not panic", line: node.sp?.line ?? 1, col: node.sp?.col ?? 1, status: why ? "unknown" : "proved" });
-    }
+    });
   }
 
   /** Interval of `e`; a value of an integer type is one that the type has. */
@@ -2465,9 +2468,36 @@ function flatten(items: any[], ns = ""): any[] {
     return [it];
   });
 }
-/** Every function that has a body, with the type or trait it belongs to. */
-export function collectCheckableFns(program: any): { node: any; owner: string }[] {
-  const out: { node: any; owner: string }[] = [];
+const WORSE: Obligation["status"][] = ["proved", "unknown", "failed"];
+/**
+ * The answers for all functions, in one list. A generic function is asked for each set of its types, and an answer that is not
+ * the same for all of them says which types it is about. `at`: which answers of one copy and of another speak of the same thing.
+ */
+function oneEach<T extends { msg: string }>(code: Code[], answers: T[][], at: (x: T) => string, worse: (x: T, y: T) => boolean): T[] {
+  const copies = new Map<any, number[]>(), out: T[] = [];
+  code.forEach(({ node }, i) => { const decl = node._decl ?? node, all = copies.get(decl); if (all) all.push(i); else copies.set(decl, [i]); });
+  for (const all of copies.values()) {
+    if (all.length === 1) { for (const x of answers[all[0]]) out.push(x); continue; }
+    const places = new Map<string, { x: T; copy: number; same: number }>();
+    for (const copy of all) {
+      const nth = new Map<string, number>();
+      for (const x of answers[copy]) {
+        const n = (nth.get(at(x)) ?? 0) + 1, place = `${at(x)} ${n}`, old = places.get(place);
+        nth.set(at(x), n);
+        if (!old || worse(x, old.x)) places.set(place, { x, copy, same: 1 }); else if (!worse(old.x, x) && x.msg === old.x.msg) old.same++;
+      }
+    }
+    for (const { x, copy, same } of places.values()) out.push(same === all.length ? x : { ...x, msg: `${x.msg} (${code[copy].node._label})` });
+  }
+  return out;
+}
+/** Of the answers for one place the worst one counts. */
+export const oneAnswerEach = (code: Code[], answers: Obligation[][]): Obligation[] => oneEach(code, answers, (o) => `${o.kind} ${o.line}:${o.col}`, (x, y) => WORSE.indexOf(x.status) > WORSE.indexOf(y.status));
+export interface Code { node: any; /** The type or trait that it belongs to. */ owner: string; /** Nothing calls it, so nobody has to compile it. */ dead?: boolean }
+/** Every function that has a body. When the type engine has run, a generic one is there once for each set of types. */
+export function collectCheckableFns(program: any): Code[] {
+  if (program?.code) return program.code;
+  const out: Code[] = [];
   for (const item of program?.items ?? []) {
     const owner = item.k === "impl" ? baseType(typeStr(item.forType)) : item.k === "trait" ? item.name : "";
     for (const node of item.k === "fn" ? [item] : owner ? item.items : []) if (node.k === "fn" && node.body) out.push({ node, owner });
@@ -2613,6 +2643,7 @@ function proofText(fn: any): string {
       // a note (`_..`) that is a node belongs to a declaration, and those are in the fingerprint
       if (k !== "sp" && (k.charCodeAt(0) !== 95 || typeof x[k] !== "object")) s += `${k}=${build(x[k])},`;
     }
+    if (x._sig?.node._types) s += `for ${x._sig.node._types}`;
     return s + "}";
   };
   return build(fn);

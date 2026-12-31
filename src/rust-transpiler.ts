@@ -9,7 +9,7 @@
 // Its signature says how the arguments are passed and what comes back.
 import { INT_RANGES, baseType, family, typeStr } from "./checker.ts";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
-import { bindings, fitTarget, info, lower, mentions, methodTable, narrowInt, sharedVars, tailCalls, unique } from "./lower.ts";
+import { bindings, compiledFns, fitTarget, info, lower, mentions, narrowInt, sharedVars, tailCalls, unique } from "./lower.ts";
 import { RUST_PRELUDE } from "./native/prelude.ts";
 import { METHOD_SIGS, firstName } from "./signatures.ts";
 
@@ -158,13 +158,9 @@ class RustTranspiler {
   private choices = new Map<string, { rust: string; name: string; args: number; of: Map<string, string> }>();
 
   constructor(private program: any, private checker: any, private opts: RustTranspileOptions) {
-    for (const item of program.items ?? []) {
-      if (item.k === "fn") this.addFn(item, item._ns ?? "");
-      else if (item.k === "impl" || item.k === "trait") for (const sub of item.items) if (sub.k === "fn") this.addFn(sub, item.k === "impl" ? baseType(typeStr(item.forType)) : item.name);
-    }
+    for (const { node, owner } of compiledFns(program)) this.addFn(node, owner || (node._ns ?? ""));
   }
   private addFn(node: any, owner: string) {
-    if (!node.body) return;
     const name = unique(owner ? `h_${sanitize(owner)}_${sanitize(node.name)}` : `h_${sanitize(node.name)}`, this.names);
     this.names.add(name);
     this.fnByNode.set(node, name);
@@ -184,13 +180,12 @@ class RustTranspiler {
   }
   /** One function for each method that is chosen by the value, with every type that has it. */
   private genChosen(): string[] {
-    const table = [...methodTable(this.program.items, this.checker)];
+    const table: [string, any][] = [...this.program.dynMethods];
     return [...this.chosen].map(([name, rust]) => {
       const of = table.filter(([key]) => key.split("::")[1] === name);
       return [
         `fn ${rust}(args: &mut [V]) -> V {`,
-        `  let which = match &args[0] { V::Obj(o) => match o.borrow().name.as_str() { ${of.map(([key], i) => `${rustStr(key.split("::")[0])} => ${i}, `).join("")}_ => -1 }, _ => -1 };`,
-        `  match which {`,
+        `  match __which(&args[0], &[${of.map(([key]) => rustStr(key.split("::")[0])).join(", ")}]) {`,
         ...of.map(([, node], i) => `    ${i} => ${node.async ? `__future(${this.uniformFn(node)}(args, &[]))` : `${this.uniformFn(node)}(args, &[])`},`),
         `    _ => __trap(&format!("no method named ${name} found for type {}", __type_name(&args[0])), 0),`, `  }`, `}`].join("\n");
     });
@@ -296,8 +291,7 @@ class RustTranspiler {
   private nativeSig(node: any): { params: (Rep | null)[]; ret: Rep | null } {
     let sig = this.sigs.get(node);
     if (!sig) {
-      const generic = new Set<string>((node.generics ?? []).map((g: any) => (typeof g === "string" ? g : g.name)));
-      const of = (ty: any) => (ty && !generic.has(typeStr(ty)) ? scalarRep(this.checker.resolveAlias(typeStr(ty))) : null);
+      const of = (ty: any) => (ty ? scalarRep(this.checker.resolveAlias(typeStr(ty))) : null);
       this.sigs.set(node, (sig = { params: node.params.map((p: any) => (p.selfKind ? null : of(p.ty))), ret: of(node.ret) }));
     }
     return sig;

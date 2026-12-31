@@ -6,12 +6,12 @@
 //     states a `narrowing` obligation and the value is range-checked),
 //   - an integer can go where a float is expected,
 //   - an omitted parameter or return type is inferred, per call for parameters,
-//   - a generic body is checked once for each set of types it is used with.
+//   - a generic function has its own copy of the code for each set of types it is used with.
 // References are transparent: `&T` has the type `T`.
 //
 // What the engine cannot decide is an error that asks for an annotation, never silently
 // accepted.
-import type { Checker } from "./checker.ts";
+import { type Checker, collectCheckableFns, typeStr } from "./checker.ts";
 import { methodFn } from "./common.ts";
 import { FN_SIGS, METHOD_SIGS, FIELD_SIGS, OPAQUE_TYPES, tableOf } from "./signatures.ts";
 import { checkMatch, irrefutable } from "./patterns.ts";
@@ -94,18 +94,31 @@ function complete(t0: Ty): boolean {
   const t = prune(t0);
   return t.v ? t.lit : t.n !== "?" && t.a.every(complete);
 }
-/** Every type that `e` has: a body that is used with several types is checked once for each. */
-function noteFound(e: any, t: Ty) { if (!e._t) e._t = t; else if (e._t !== t) e._t = [e._t, t].flat(); }
-/** The type of an expression in every use of its function, if it is known; "int" or "f64" for several of integers or floats. */
+/** The type as it is in the end: a literal that nothing else decided is an `i64`. */
+function decided(t0: Ty): Ty {
+  const t = settled(t0);
+  return !t ? t0 : t.a.length ? { ...t, a: t.a.map(decided) } : t;
+}
+/** The type that the engine has found for an expression, if it is known in full. */
 export function foundType(e: any): string | null {
-  let out: string | null = null;
-  for (const t of [e._t ?? []].flat() as Ty[]) {
-    const p = settled(t);
-    if (!p || !complete(p)) return null;
-    const s = p.n === "fn" ? "closure" : show(p);
-    out = out === null || out === s ? s : isFloat(out) && isFloat(s) ? "f64" : (isInt(out) || out === "int") && isInt(s) ? "int" : "";
-  }
-  return out || null;
+  const p = e._t && settled(e._t);
+  return p && complete(p) ? (p.n === "fn" ? "closure" : show(decided(p))) : null;
+}
+/** A type as it stands in the text of a program. */
+function written(t0: Ty): any {
+  const t = settled(t0), name = (n: string, args: any[] = []) => ({ k: "tname", name: n, args });
+  if (!t || t.n === "?" || t.n === "!") return name("unknown");
+  if (t.n === "(") return { k: "ttuple", elems: t.a.map(written) };
+  if (t.n.startsWith("dyn ")) return { k: "tdyn", inner: name(t.n.slice(4)) };
+  return t.n === "fn" ? name("closure") : t.n === "Range" ? name("range") : name(t.n, t.a.map(written));
+}
+/** A copy of code that nobody has looked at yet. */
+function copyCode(x: any): any {
+  if (!x || typeof x !== "object") return x;
+  if (Array.isArray(x)) return x.map(copyCode);
+  const out: any = {};
+  for (const k in x) out[k] = k === "sp" ? x[k] : copyCode(x[k]);
+  return out;
 }
 function occurs(v: TVar, t0: Ty): boolean {
   const t = prune(t0);
@@ -196,22 +209,30 @@ interface FnDecl {
   /** the module it is in, or "" */
   ns: string;
   node: any; owner: string; ownerTy: any | null; implGenerics: string[]; trait: string | null;
-  /** Its types can differ from call to call. */
+  /** Its types can differ from call to call. Its declaration stays as it was written: every set of types gets a copy. */
   open: boolean;
-  /** For a closed function: types that hold for every call. */
-  params?: Ty[]; ret?: Ty; busy?: boolean; used?: boolean;
+  used?: boolean; endless?: boolean;
   insts: Map<string, Inst>;
 }
-interface Inst { decl: FnDecl; gens: Map<string, Ty>; self: Ty | null; params: Ty[]; ret: Ty; busy: boolean; done: boolean; label: string }
+/** The code of a function for one set of types. */
+interface Inst {
+  decl: FnDecl; node: any; gens: Map<string, Ty>; self: Ty | null; params: Ty[]; ret: Ty; busy: boolean; done: boolean; label: string;
+  /** The code that has asked for this one first. */
+  by: Inst | null;
+  /** Another one that has turned out to have the same types: that one is used. */
+  same?: Inst;
+}
+/** What a call or a function value runs, and the code in which it stands; null for that of a constant. */
+interface Use { by: Inst | null; decl: FnDecl; inst: Inst | null; dyn: boolean }
 interface Env { name: string; /** the verifier's name: no two variables of a function share it */ id: string; ty: Ty; /** false: certainly not a reference */ ref: boolean | null; up: Env | null }
 interface Pending { run: (final: boolean) => boolean }
 /** One function body being checked. Closures inside it share it. */
 interface Body {
-  pend: Pending[]; late: (() => void)[]; note: string; quiet: boolean; live: Inst[];
+  pend: Pending[]; late: (() => void)[]; note: string; quiet: boolean; live: Inst[]; /** how many copies with open types it has asked for */ loose: number;
   /** The code that is being checked has left already: what comes next in it never runs. */
   gone: boolean;
 }
-interface Cx { /** the module of the function */ ns: string; b: Body; gens: Map<string, Ty>; self: Ty | null; owner: string; ret: Ty; declared: boolean; rets: { at: any; ty: Ty; early?: boolean }[]; loops: { ty: Ty | null; broke: boolean; k: string }[]; contract: boolean; /** how many variables have this name so far */ names: Map<string, number> }
+interface Cx { /** the module of the function */ ns: string; /** the code that is checked */ inst: Inst | null; b: Body; gens: Map<string, Ty>; self: Ty | null; owner: string; ret: Ty; declared: boolean; rets: { at: any; ty: Ty; early?: boolean }[]; loops: { ty: Ty | null; broke: boolean; k: string }[]; contract: boolean; /** how many variables have this name so far */ names: Map<string, number> }
 
 const BUILTIN_VARIANTS: Record<string, string> = { Some: "Option", None: "Option", Ok: "Result", Err: "Result" };
 const KNOWN_TRAITS = new Set(["Clone", "Copy", "Debug", "Display", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default", "Send", "Sync", "Sized", "Fn", "FnMut", "FnOnce", "Iterator", "IntoIterator", "ToString", "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "AddAssign", "SubAssign", "MulAssign", "DivAssign", "From", "Into", "Drop", "Error"]);
@@ -220,7 +241,8 @@ const PRIMITIVE: Record<string, Ty> = { bool: BOOL, char: CHAR, str: STR, String
 for (const n of Object.keys(INT_RANGES)) PRIMITIVE[n] ??= con(n);
 const BUILTIN_ARGS: Record<string, number> = { Vec: 1, Option: 1, Result: 2, Map: 2, HashSet: 1, Future: 1, Signal: 1, Query: 1, Chan: 1, Thread: 1 };
 const TRANSPARENT = new Set(["Box", "Rc", "Arc"]);
-const MAX_INSTANCES = 200, MAX_LIVE = 3000;
+/** A function that calls itself with a new type each time has no end of copies: so many in all, so many that ask for one another, so many with open types in one body. */
+const MAX_COPIES = 1000, MAX_CHAIN = 30, MAX_LOOSE = 3000;
 
 export class TypeEngine {
   structs = new Map<string, Decl>();
@@ -236,19 +258,24 @@ export class TypeEngine {
   variantOwner = new Map<string, string[]>();
   /** Patterns that name a variant, not a new variable. */
   variants = new Set<any>();
-  /** The functions a call runs: one, or one for each type a generic body is used with. */
-  private calls = new Map<any, { fns: Set<FnDecl>; heads: Set<string> }>();
+  private uses = new Map<any, Use>();
+  /** Code whose types were not known when a call has asked for it. */
+  private loose: Inst[] = [];
+  /** The methods that are called on values of `dyn Trait`, with the types of their calls. */
+  private dynCalls = new Map<FnDecl, { params: Ty[]; ret: Ty }>();
+  /** Where the values of generic structs are made. */
+  private made = new Map<string, { at: any; type: Ty }[]>();
+  /** `Type::method` for the methods that only a value can tell. */
+  readonly dynMethods = new Map<string, any>();
   /** Calls through a local variable, and its name. */
   private localCalls = new Map<any, string>();
   /** Branches whose type was already compared with the expected one. */
   private joined = new Set<any>();
   /** The first alternative of `A(x) | B(x)` while the others are checked: they name the same variables. */
   private sameAs: Env | null = null;
-  private forms = new Map<any, { form: string; type: string }>();
   private all: FnDecl[] = [];
   private queue: Inst[] = [];
   private reported = new Set<string>();
-  private liveCount = 0;
   private errors = 0;
   private why = "";
 
@@ -564,7 +591,7 @@ export class TypeEngine {
     for (const d of [...this.structs.values(), ...this.enums.values()]) this.checkDecl(d);
     for (const [, a] of this.aliases) this.type(a.node.aliased, new Map(a.generics.map((g) => [g, ANY])), null, a.node.sp);
     for (const d of this.all) d.open = this.isOpen(d);
-    for (const [name, t] of this.traits) for (const d of t.fns.values()) { d.open = true; this.signatureTypes(d, new Map(t.generics.map((g) => [g, ANY])), con("dyn " + name)); }
+    for (const [name, t] of this.traits) for (const d of t.fns.values()) { d.open = true; this.signatureTypes(d, new Map([...t.generics, ...(d.node.generics ?? [])].map((g) => [g, ANY])), con("dyn " + name)); }
     for (const d of this.all) if (d.trait) this.checkImplSig(d);
     for (const [name, c] of this.consts) this.constType(name, c);
     this.constValues();
@@ -573,25 +600,124 @@ export class TypeEngine {
     this.drain();
     // Bodies nothing calls: check what does not depend on the missing types.
     for (const d of this.all) if (d.open && !d.insts.size && !d.used && d.node.body) this.solo(d);
-    for (const [name, t] of this.traits) for (const d of t.fns.values()) if (d.node.body && !d.insts.size) { d.owner = "dyn " + name; this.solo(d, con("dyn " + name)); }
+    for (const [name, t] of this.traits) for (const d of t.fns.values()) if (d.node.body && !d.insts.size) this.solo(d, con("dyn " + name));
     this.drain();
-    this.bindCalls();
+    const chosen = this.chosenByValue();
+    this.bindUses();
+    for (const [key, i] of chosen) this.dynMethods.set(key, meant(i).node);
+    this.nameCode([...chosen.values()]);
   }
-  /** Tie every call to the function its types were checked against, for the verifier and the backends. */
-  private bindCalls() {
-    for (const [e, c] of this.calls) {
-      if (c.fns.size === 1 && ![...c.heads].some((h) => h.startsWith("dyn "))) { e._sig = this.checker.sigFor([...c.fns][0].node, [...c.fns][0].owner); continue; }
-      // Several functions, chosen by the value at run time: only a struct carries its name.
-      const loose = [...c.heads].filter((h) => !this.structs.has(h) && !h.startsWith("dyn "));
-      if (loose.length) this.error(`which \`${e.name}\` runs here depends on the type of the value (${[...c.heads].map((h) => `\`${h}\``).join(", ")}); choosing at run time works for structs only so far`, e.sp, "unsupported");
-      const d = [...c.fns][0];
-      if (e.k === "call") { Object.assign(e, { k: "method", obj: e.args[0], name: d.node.name, args: e.args.slice(1) }); delete e.f; } // `Trait::name(x)`
-      e._dyn = this.checker.sigFor(d.node, d.owner);
+  /** Tie every call and function value to the code that it runs, for the verifier and the backends. */
+  private bindUses() {
+    for (const i of this.loose) {
+      const key = this.keyOf(i.gens, i.self, i.params), hit = i.decl.insts.get(key), other = hit && show(freeze(hit.ret)) !== show(freeze(i.ret)) ? `${key} ${show(freeze(i.ret))}` : "";
+      const same = other ? i.decl.insts.get(other) : hit;
+      if (same) i.same = same; else i.decl.insts.set(other || key, i);
+    }
+    for (const [at, u] of this.uses) {
+      const sig = this.sigOf(u);
+      if (at.k !== "call" && at.k !== "method") at._fn = sig.node;
+      else if (!u.dyn) at._sig = sig;
+      else {
+        if (at.k === "call") { Object.assign(at, { k: "method", obj: at.args[0], name: sig.name, args: at.args.slice(1) }); delete at.f; } // `Trait::name(x)`
+        at._dyn = sig;
+      }
     }
     for (const [e, name] of this.localCalls) if (this.fns.has(name) || this.inModules.has(name) || FN_SIGS.has(name)) e.f = { k: "block", stmts: [], tail: e.f, sp: e.f.sp };
   }
+  private sigOf({ decl, inst }: Use) {
+    const i = inst && meant(inst);
+    if (i) this.spell(i);
+    return this.checker.sigFor(i ? i.node : decl.node, i ? ownerOf(i) : decl.owner);
+  }
+  /**
+   * Notes on the program which functions it has: each with one set of types, written into its code. Those that
+   * nothing calls are `dead`: they are checked, but nobody has to compile them.
+   */
+  private nameCode(chosen: Inst[]) {
+    const calls = new Map<Inst | null, Inst[]>(), live = new Set<Inst>();
+    for (const { by, inst } of this.uses.values()) if (inst) { const from = by && meant(by), all = calls.get(from); if (all) all.push(meant(inst)); else calls.set(from, [meant(inst)]); }
+    const next = [...chosen.map(meant), ...(calls.get(null) ?? []), ...this.all.flatMap((d) => (d.open ? [] : [...d.insts.values()]))];
+    for (let i; (i = next.pop()); ) if (!live.has(i)) { live.add(i); next.push(...(calls.get(i) ?? [])); }
+    const decls = new Map([...this.all, ...[...this.traits.values()].flatMap((t) => [...t.fns.values()])].map((d) => [d.node, d])), { program } = this.checker;
+    program.code = collectCheckableFns(program).flatMap(({ node, owner }) => {
+      const d = decls.get(node), all = d ? [...d.insts.values()].slice(0, d.endless ? 1 : undefined) : [], used = all.filter((i) => live.has(i));
+      for (const i of all) if (i.self) i.node._self = typeStr(written(i.self));
+      if (!d?.open) return [{ node, owner, dead: false }];
+      return (used.length ? used : all).map((i) => {
+        this.spell(i);
+        if (used.length > 1) i.node._label = calledWith(i.node.name, i.params.map(freeze));
+        return { node: i.node, owner: ownerOf(i), dead: !used.length };
+      });
+    });
+    program.dynMethods = this.dynMethods;
+  }
+  /** Writes the types of a copy into its code: nothing after the type engine has to know that it was generic. */
+  private spell(i: Inst) {
+    const { node, gens, self } = i;
+    if (!i.decl.open || node._types) return;
+    const type = (ty: any): any => {
+      if (ty.k === "tname" && ty.name === "Self" && self) return written(self);
+      if (ty.k === "tname" && gens.has(ty.name)) return written(gens.get(ty.name)!);
+      return walk(ty);
+    };
+    const walk = (x: any): any => {
+      for (const k in x) {
+        const y = x[k];
+        if (k === "sp" || k.charCodeAt(0) === 95 || !y || typeof y !== "object") continue;
+        x[k] = Array.isArray(y) ? y.map((z) => (z && typeof z === "object" ? (isType(z) ? type(z) : walk(z)) : z)) : isType(y) ? type(y) : walk(y);
+      }
+      return x;
+    };
+    walk(node);
+    node.generics = [];
+    node.bounds = [];
+    node.params.forEach((p: any, k: number) => { if (!p.selfKind) p.ty ??= written(i.params[k]); });
+    node.ret ??= written(i.ret);
+    node._types = `${this.keyOf(gens, self, i.params)} -> ${show(i.ret)}`;
+  }
+  /** The code for the methods that are called on values of `dyn Trait`: that of every struct which has the trait, by `Type::method`. */
+  private chosenByValue(): Map<string, Inst> {
+    const out = new Map<string, Inst>();
+    for (let known = -1; known !== out.size; ) {
+      known = out.size;
+      for (const [f, call] of [...this.dynCalls]) for (const [base, traits] of this.impls) {
+        const name = f.node.name, d = this.methods.get(base)?.get(name) ?? this.traitDefault(base, name);
+        if (!d || !this.structs.has(base) || ![...traits].some((t) => t === f.trait || this.supers(t).has(f.trait!))) continue;
+        for (const self of this.typesOf(base)) {
+          const key = `${show(self)}::${name}`, i = out.has(key) ? null : this.forValue(d, self, call);
+          if (i) out.set(key, i);
+        }
+      }
+      this.drain();
+    }
+    return out;
+  }
+  /** The types that values of a struct have; those of a generic one carry them from now on. */
+  private typesOf(struct: string): Ty[] {
+    if (!this.structs.get(struct)!.generics.length) return [con(struct)];
+    const all = new Map<string, Ty>();
+    for (const { at, type } of [...(this.made.get(struct) ?? [])]) { const t = freeze(type); all.set((at._tag = show(t)), t); }
+    return [...all.values()];
+  }
+  private noteMade(at: any, type: TCon, cx: Cx) {
+    if (!type.a.length || cx.b.quiet) return;
+    const all = this.made.get(type.n);
+    if (all) all.push({ at, type }); else this.made.set(type.n, [{ at, type }]);
+  }
+  private forValue(d: FnDecl, self: Ty, call: { params: Ty[] }): Inst | null {
+    if (!d.open) return this.closed(d);
+    const gens = this.instGens([...d.implGenerics, ...(d.node.generics ?? [])]), own = d.ownerTy ? this.type(d.ownerTy, gens, null, d.node.sp) : self;
+    this.unify(own, self);
+    const { params, ret } = this.signatureTypes(d, gens, own), b = this.newBody("");
+    params.forEach((p, i) => { if (i) this.unify(p, call.params[i]); });
+    const use: Use = { by: null, decl: d, inst: null, dyn: true };
+    this.instance(use, gens, own, params, ret, this.context(b, gens, own, d.owner, ret, true), d.node.name);
+    this.finish(b);
+    return use.inst;
+  }
   private drain() {
-    for (let i; (i = this.queue.pop()); ) if (!i.done && !i.busy) this.body(i);
+    for (let i; (i = this.queue.pop()); ) if (!i.done && !i.busy && !i.decl.endless) this.body(i);
   }
 
   private checkDecl(d: Decl) {
@@ -696,9 +822,9 @@ export class TypeEngine {
     return this.unify(a, b);
   }
 
-  private newBody(note: string, quiet = false): Body { return { pend: [], late: [], note, quiet, live: [], gone: false }; }
-  private context(b: Body, gens: Map<string, Ty>, self: Ty | null, owner: string, ret: Ty, declared: boolean): Cx {
-    return { ns: "", b, gens, self, owner, ret, declared, rets: [], loops: [], contract: false, names: new Map([["result", 1]]) };
+  private newBody(note: string, quiet = false): Body { return { pend: [], late: [], note, quiet, live: [], loose: 0, gone: false }; }
+  private context(b: Body, gens: Map<string, Ty>, self: Ty | null, owner: string, ret: Ty, declared: boolean, inst: Inst | null = null): Cx {
+    return { ns: "", inst, b, gens, self, owner, ret, declared, rets: [], loops: [], contract: false, names: new Map([["result", 1]]) };
   }
 
   /** The one signature of a function whose types never depend on the call. */
@@ -714,7 +840,7 @@ export class TypeEngine {
     if (i) return i;
     const gens = new Map<string, Ty>(), self = d.ownerTy ? this.type(d.ownerTy, gens, null, d.node.sp) : null;
     const s = this.signatureTypes(d, gens, self);
-    i = { decl: d, gens, self, params: s.params, ret: s.ret, busy: false, done: false, label: "" };
+    i = { decl: d, node: d.node, gens, self, params: s.params, ret: s.ret, busy: false, done: false, label: "", by: null };
     d.insts.set("", i);
     return i;
   }
@@ -722,19 +848,19 @@ export class TypeEngine {
     const gens = new Map<string, Ty>([...d.implGenerics, ...(d.node.generics ?? [])].map((g) => [g, fresh()]));
     const self = self0 ?? (d.ownerTy ? this.type(d.ownerTy, gens, null, d.node.sp) : null);
     const s = this.signatureTypes(d, gens, self);
-    const i: Inst = { decl: d, gens, self, params: s.params, ret: s.ret, busy: false, done: false, label: "" };
+    const i: Inst = { decl: d, node: copyOf(d), gens, self, params: s.params, ret: s.ret, busy: false, done: false, label: "", by: null };
     d.insts.set("solo", i);
     this.body(i, this.newBody("", true));
   }
 
   /** Check a function body with the types of one instance. */
   private body(i: Inst, shared?: Body) {
-    const d = i.decl, n = d.node;
+    const d = i.decl, n = i.node;
     if (!n.body || i.busy) { i.done = true; return; }
     i.busy = true;
     const b = shared ?? this.newBody(i.label);
     const inferred = !n.ret || this.hasHole(n.ret);
-    const cx = this.context(b, i.gens, i.self, d.owner, i.ret, !inferred);
+    const cx = this.context(b, i.gens, i.self, d.owner, i.ret, !inferred, i);
     cx.ns = d.ns;
     let env: Env | null = null;
     const seen = new Set<string>();
@@ -834,7 +960,7 @@ export class TypeEngine {
     if (!e) return UNIT;
     const t = this.node(e, env, cx, exp);
     if (isNever(t)) cx.b.gone = true;
-    if (!cx.b.quiet) noteFound(e, t);
+    if (!cx.b.quiet) e._t = t;
     if (cx.b.pend.length) this.solve(cx.b);
     return t;
   }
@@ -955,13 +1081,15 @@ export class TypeEngine {
    *   _vn       the variable (see `declare`)      _const    declaration of a constant
    *   _variant  name of an enum variant           _enum     name of its enum
    *   _struct   name of a struct                  _fields   all fields of a literal, as declared
+   *   _tag      what a value of a generic struct is called when it can be a `dyn Trait`: its whole type
    *   _fn       declaration of the function used as a value
    *   _to _from the type that a cast converts to and how (`castForm`)
    *   _not      what `!` and `~` do (`notForm`)
    *   _op       on `/`, `%`, `&`, `|` and `^`: "int", "float" or "bool"
-   *   _on       the type whose built-in method runs, as signatures.ts names it, or several with `|` between them
-   *   _vt       on the pattern or parameter that makes a variable: its type, if it is the same in every use of the function;
-   *             on a function: the type it returns
+   *   _on       the type whose built-in method runs, as signatures.ts names it
+   *   _vt       on the pattern or parameter that makes a variable: its type; on a function: the type it returns
+   * and on a function: _self the type of `self`; on the code of a generic one: _decl its declaration, _types the types
+   * it is for, and, when there are several, _label the same in words
    */
   /** A new variable. `at` (a pattern or parameter) and every use of it carry the same `_vn`. */
   private declare(at: any, name: string, ty: Ty, ref: boolean | null, up: Env | null, cx: Cx): Env {
@@ -973,20 +1101,7 @@ export class TypeEngine {
   }
   /** Once everything about this body is known, `_vt` of `at` says the type of the variable it makes. */
   private noteType(at: any, ty: Ty, b: Body) {
-    b.late.push(() => {
-      const t = complete(ty) ? show(ty) : "unknown";
-      at._vt = at._vt === undefined || at._vt === t ? t : "unknown";
-    });
-  }
-  /**
-   * The code for `e` is made once, also when its function is used with several types: they have to need the same code.
-   * `form` says which code `type` needs; `join` finds the code that serves two of them.
-   */
-  private sameCode(e: any, what: string, form: string, type: string, cx: Cx, join: (a: string, b: string) => string | null = () => null): string {
-    const old = this.forms.get(e), both = !old || old.form === form ? form : join(old.form, form);
-    if (both === null) this.error(`${what} works on \`${old!.type}\` in one use of this function and on \`${type}\` in another, which is not supported yet; write a function for each type`, e.sp, "unsupported", cx.b);
-    this.forms.set(e, { form: both ?? form, type });
-    return both ?? form;
+    b.late.push(() => { at._vt = complete(ty) ? show(decided(ty)) : "unknown"; });
   }
   private name(e: any, env: Env | null, cx: Cx, exp?: Ty): Ty {
     const v = this.lookup(env, e.name);
@@ -1047,8 +1162,9 @@ export class TypeEngine {
     };
   }
   private structValue(e: any, name: string, d: Decl, cx: Cx): Ty {
-    const t = con(name, d.generics.map(() => fresh()));
+    const t = con(name, d.generics.map(() => fresh())) as TCon;
     e._struct = name;
+    this.noteMade(e, t, cx);
     if (d.node.tupleFields) this.error(`struct \`${name}\` holds ${plural(d.node.tupleFields.length, "value")}: write \`${name}(${d.node.tupleFields.map(() => "..").join(", ")})\``, e.sp, "arity", cx.b);
     else if (d.node.fields?.length) this.error(`\`${name}\` is a struct: write \`${name} { ${d.node.fields.filter((f: any) => !f.ghost).map((f: any) => f.name + ": ..").join(", ")} }\``, e.sp, "missing-field", cx.b);
     return t;
@@ -1093,7 +1209,7 @@ export class TypeEngine {
       if (this.notRef(e.expr, env, t)) this.error(`type \`${show(t)}\` cannot be dereferenced: remove the \`*\``, e.sp, "deref", cx.b);
       return t;
     }
-    const bits = () => cx.b.late.push(() => { const p = settled(t); if (p && (isInt(p.n) || p.n === "bool")) e._not = this.sameCode(e, `\`${e.op}\``, notForm(p.n), p.n, cx); });
+    const bits = () => cx.b.late.push(() => { const p = settled(t); if (p && (isInt(p.n) || p.n === "bool")) e._not = notForm(p.n); });
     if (e.op === "!") {
       bits();
       this.later(cx, (final) => {
@@ -1120,15 +1236,7 @@ export class TypeEngine {
     this.later(cx, (final) => {
       const p = settled(t);
       if (!p && !final) return false;
-      if (!to.v) {
-        // a value that is an integer in one use and a float in another becomes a float the same way
-        const number = (a: string, b: string) => (/^(same int|int same)$/.test(`${a} ${b}`) ? "int" : /^(same other|other same)$/.test(`${a} ${b}`) ? "other" : null);
-        const [target, form] = this.sameCode(e, "this cast", `${to.n} ${castForm(p?.n ?? to.n, to.n)}`, `${p ? show(p) : to.n} as ${to.n}`, cx, (a, b) => {
-          const [x, f] = a.split(" "), [y, g] = b.split(" "), both = x === y ? number(f, g) : null;
-          return both && `${x} ${both}`;
-        }).split(" ");
-        e._to = target; e._from = form;
-      }
+      if (!to.v) { e._to = to.n; e._from = castForm(p?.n ?? to.n, to.n); }
       if (!p) { this.unify(t, to); return true; }
       if (to.v || to.n === "?" || p.n === "?" || p.n === "!" || p.n === to.n) return true;
       const ok = isInt(to.n) ? isNum(p.n) || p.n === "bool" || p.n === "char"
@@ -1216,7 +1324,7 @@ export class TypeEngine {
     if (!/^[\/%&|^]$/.test(op)) return;
     cx.b.late.push(() => {
       const p = settled(t);
-      if (p && p.n !== "?" && p.n !== "!") e._op = this.sameCode(e, `\`${op}\``, p.n === "bool" ? "bool" : isFloat(p.n) ? "float" : "int", show(p), cx);
+      if (p && p.n !== "?" && p.n !== "!") e._op = p.n === "bool" ? "bool" : isFloat(p.n) ? "float" : "int";
     });
   }
   /** Nothing else decides an operand: both sides have the same type. */
@@ -1383,6 +1491,7 @@ export class TypeEngine {
       const h = headArgs(exp, sname), args = d.generics.map((_, i) => h?.[i] ?? fresh()), gens = new Map(d.generics.map((g, i) => [g, args[i]]));
       e._struct = sname;
       ty = con(sname, args); label = sname;
+      this.noteMade(e, ty as TCon, cx);
       fields = new Map(d.node.tupleFields ? d.node.tupleFields.map((t: any, i: number) => [String(i), this.type(t, gens, ty, d.node.sp)]) : (d.node.fields ?? []).filter((f: any) => !f.ghost).map((f: any) => [f.name, this.type(f.ty, gens, ty, f.sp)]));
     }
     e._fields = [...fields.keys()];
@@ -1823,6 +1932,7 @@ export class TypeEngine {
     const name = d.node.name, h = headArgs(exp, name), args = d.generics.map((_, i) => h?.[i] ?? fresh()), ty = con(name, args), gens = new Map(d.generics.map((g, i) => [g, args[i]]));
     if (!d.node.tupleFields) { this.structValue(e, name, d, cx); for (const a of e.args) this.infer(a, env, cx); return ty; }
     e._struct = name;
+    this.noteMade(e, ty as TCon, cx);
     const fs = d.node.tupleFields.map((t: any) => this.type(t, gens, ty, e.sp));
     if (fs.length !== e.args.length) this.error(`struct \`${name}\` holds ${plural(fs.length, "value")} but ${e.args.length} supplied`, e.sp, "arity", cx.b);
     this.args(e.args, fs, env, cx, () => `\`${name}\``);
@@ -1867,17 +1977,14 @@ export class TypeEngine {
   /** Call a declared function; `recv` is the value before the dot. */
   private callFn(d: FnDecl, e: any, recv: { self: Ty; value?: boolean } | null, args: any[], env: Env | null, cx: Cx, name: string): Ty {
     d.used = true;
-    this.runs(d, e, recv?.value ? recv.self : null);
+    const use = this.use(e.call ?? e, d, cx);
     const ps = d.node.params as any[], hasSelf = !!ps[0]?.selfKind, skip = hasSelf && recv?.value ? 1 : 0;
     const wantN = ps.length - skip;
     const kind = recv?.value ? "method" : "function";
     if (hasSelf === false && recv?.value) { this.error(`\`${name}\` has no \`self\` parameter: call it as \`${d.owner}::${name}(...)\``, e.sp, "arity", cx.b); for (const a of args) this.infer(a, env, cx); return ANY; }
     let gens: Map<string, Ty>, self: Ty | null, params: Ty[], ret: Ty, inst: Inst | null = null;
-    if (!d.open && !d.trait) {
-      inst = this.closedInst(d);
-      ({ params, self, gens, ret } = inst);
-    } else if (!d.open) {
-      inst = this.closedInst(d);
+    if (!d.open) {
+      inst = use.inst = this.closedInst(d);
       ({ params, self, gens, ret } = inst);
     } else {
       const traitDefault = !d.ownerTy && !!d.trait;
@@ -1895,17 +2002,16 @@ export class TypeEngine {
     this.args(args, params.slice(skip), env, cx, (i) => `parameter \`${ps[i + skip].name}\` of \`${name}\``);
     if (d.open) {
       this.bounds(d, gens, e, cx, name);
-      inst = this.instance(d, gens, self, params, ret, cx, name);
+      inst = this.instance(use, gens, self, params, ret, cx, name);
       if (inst) ret = inst.ret;
     } else if (!d.node.ret && inst && !inst.done && !inst.busy) this.body(inst);
     return d.node.async ? con("Future", [ret]) : ret;
   }
-  private runs(d: FnDecl, e: any, recv: Ty | null) {
-    const at = e.call ?? e, t = recv && prune(recv);
-    let c = this.calls.get(at);
-    if (!c) this.calls.set(at, (c = { fns: new Set(), heads: new Set() }));
-    c.fns.add(d);
-    if (t) c.heads.add(t.v ? "i64" : t.n);
+  /** `at` runs a function; the code for its types comes later. */
+  private use(at: any, decl: FnDecl, cx: Cx, dyn = false): Use {
+    const u: Use = { by: cx.inst, decl, inst: null, dyn };
+    this.uses.set(at, u);
+    return u;
   }
   private bounds(d: FnDecl, gens: Map<string, Ty>, e: any, cx: Cx, name: string) {
     const list = [...(d.node.bounds ?? [])];
@@ -1922,33 +2028,39 @@ export class TypeEngine {
       }
     }
   }
-  /** The body of an open function, for the types of this call. */
-  private instance(d: FnDecl, gens: Map<string, Ty>, self: Ty | null, params: Ty[], ret: Ty, cx: Cx, name: string): Inst | null {
-    if (!d.node.body) return null;
+  /** The types that decide which code of an open function is meant. */
+  private keyOf(gens: Map<string, Ty>, self: Ty | null, params: Ty[]): string { return [...gens.values(), ...(self ? [self] : []), ...params].map((t) => show(freeze(t))).join("|"); }
+  /** The code of an open function for the types of this call; null when they are known only later. */
+  private instance(use: Use, gens: Map<string, Ty>, self: Ty | null, params: Ty[], ret: Ty, cx: Cx, name: string): Inst | null {
+    const d = use.decl;
+    if (!d.node.body || d.endless) return null;
     const inferred = !d.node.ret || this.hasHole(d.node.ret);
-    const all = [...gens.values(), ...params];
-    const make = (): Inst => ({ decl: d, gens, self, params, ret, busy: false, done: false, label: `in \`${name}\` called with ${params.length ? params.map((p) => `\`${show(p)}\``).join(", ") : "no arguments"}` });
-    if (all.every(ground)) {
-      const key = all.map((t) => show(freeze(t))).join("|");
+    const make = (): Inst => ({ decl: d, node: copyOf(d), gens, self, params, ret, busy: false, done: false, label: calledWith(name, params), by: cx.inst });
+    if ([...gens.values(), ...(self ? [self] : []), ...params].every(ground)) {
+      const key = this.keyOf(gens, self, params);
       const hit = d.insts.get(key);
-      if (hit) { if (inferred && !hit.done && !hit.busy) this.body(hit); return hit; }
-      if (d.insts.size >= MAX_INSTANCES) return null;
+      if (hit) { use.inst = hit; if (inferred && !hit.done && !hit.busy) this.body(hit); return hit; }
+      let chain = 0;
+      for (let i = cx.inst; i; i = i.by) if (i.decl === d) chain++;
+      if (d.insts.size >= MAX_COPIES || chain > MAX_CHAIN) return this.tooMany(name, d);
       const fz = new Map([...gens].map(([k, t]) => [k, freeze(t)]));
       const fs = self && freeze(self), s = this.signatureTypes(d, fz, d.ownerTy ? this.type(d.ownerTy, fz, null, d.node.sp) : fs);
       const i: Inst = { ...make(), gens: fz, self: fs, params: s.params.map((p, k) => (ground(p) ? p : freeze(params[k]))), ret: s.ret };
       d.insts.set(key, i);
+      use.inst = i;
       if (inferred) this.body(i); else this.queue.push(i);
       return i;
     }
     // Recursion inside an unfinished call shares its types.
     const open = cx.b.live.find((x) => x.decl === d);
-    if (open) { all.length === open.gens.size + open.params.length && params.forEach((p, k) => this.unify(p, open.params[k])); return open; }
+    if (open) { params.forEach((p, k) => this.unify(p, open.params[k])); return (use.inst = open); }
     if (!inferred && !params.some((p) => hasOpenFn(p)) && !d.node.params.some((p: any) => !p.selfKind && !p.ty)) {
-      cx.b.late.push(() => { this.instanceLate(d, gens, self, params, ret, cx, name); });
+      cx.b.late.push(() => { this.instanceLate(use, gens, self, params, ret, cx, name); });
       return null;
     }
-    if (this.liveCount++ > MAX_LIVE) return null;
-    const i = make();
+    if (++cx.b.loose > MAX_LOOSE) return this.tooMany(name, d);
+    const i = (use.inst = make());
+    this.loose.push(i);
     cx.b.live.push(i);
     const note = cx.b.note;
     cx.b.note = i.label;
@@ -1957,24 +2069,29 @@ export class TypeEngine {
     cx.b.live.pop();
     return i;
   }
-  private instanceLate(d: FnDecl, gens: Map<string, Ty>, self: Ty | null, params: Ty[], ret: Ty, cx: Cx, name: string) {
+  private instanceLate(use: Use, gens: Map<string, Ty>, self: Ty | null, params: Ty[], ret: Ty, cx: Cx, name: string) {
     const fz = new Map([...gens].map(([k, t]) => [k, freeze(t)]));
-    this.instance(d, fz, self && freeze(self), params.map(freeze), freeze(ret), cx, name);
+    this.instance(use, fz, self && freeze(self), params.map(freeze), freeze(ret), cx, name);
+  }
+  private tooMany(name: string, d: FnDecl): null {
+    d.endless = true;
+    this.error(`\`${name}\` is used with too many different types: does it call itself with a new type each time?`, d.node.sp, "too-many-types");
+    return null;
   }
   private fnValue(d: FnDecl, e: any, cx: Cx, exp?: Ty): Ty {
     d.used = true;
-    e._fn = d.node;
+    const use = this.use(e, d, cx);
     const gens = this.instGens([...d.implGenerics, ...(d.node.generics ?? [])]);
     const self = d.ownerTy ? this.type(d.ownerTy, gens, null, d.node.sp) : null;
     if (!d.open) {
-      const i = this.closedInst(d);
+      const i = (use.inst = this.closedInst(d));
       if (!d.node.ret && !i.done && !i.busy) this.body(i);
       return con("fn", [...i.params, d.node.async ? con("Future", [i.ret]) : i.ret]);
     }
     const s = this.signatureTypes(d, gens, self);
     const h = headArgs(exp, "fn");
     if (h && h.length === s.params.length + 1) s.params.forEach((p, i) => this.unify(p, h[i]));
-    const i = this.instance(d, gens, self, s.params, s.ret, cx, d.node.name), ret = i ? i.ret : s.ret;
+    const i = this.instance(use, gens, self, s.params, s.ret, cx, d.node.name), ret = i ? i.ret : s.ret;
     return con("fn", [...s.params, d.node.async ? con("Future", [ret]) : ret]);
   }
 
@@ -2053,22 +2170,18 @@ export class TypeEngine {
     else this.error(`no method named \`${name}\` found for type \`${show(t.v ? I64 : t)}\`${METHOD_HINT[`${table}.${name}`] ?? this.near(name, [...(this.methods.get(head)?.keys() ?? []), ...(METHOD_SIGS.get(table)?.keys() ?? [])])}`, e.sp, "unknown-method", cx.b);
     return ANY;
   }
-  /** Which type's built-in method `e` runs. In a function that is used with several types the value tells, but not whether a number is a float. */
+  /** Which type's built-in method `e` runs. */
   private noteOn(e: any, t: Ty, cx: Cx) {
-    const at = e.call ?? e, name: string = e.name ?? e.f.name;
-    cx.b.late.push(() => {
-      const p = settled(t);
-      if (!p || p.n === "?" || p.n === "!") return;
-      at._on = this.sameCode(at, `\`${name}\``, tableOf(p.n), show(p), cx, (a, b) => {
-        const all = [...new Set([...a.split("|"), b])].sort();
-        return all.includes("int") && all.includes("float") && methodFn("int", name) !== methodFn("float", name) ? null : all.join("|");
-      });
-    });
+    const at = e.call ?? e;
+    cx.b.late.push(() => { const p = settled(t); if (p && p.n !== "?" && p.n !== "!") at._on = tableOf(p.n); });
   }
+  /** The value tells which method runs, so all calls have the same types. */
   private dynCall(d: FnDecl, e: any, self: Ty, args: any[], env: Env | null, cx: Cx): Ty {
-    this.runs(d, e, self);
-    const trait = this.traits.get(d.trait!)!, gens = new Map<string, Ty>([...trait.generics, ...(d.node.generics ?? [])].map((g: string) => [g, fresh()]));
-    const s = this.signatureTypes(d, gens, self), ps = d.node.params.filter((p: any) => !p.selfKind);
+    this.use(e.call ?? e, d, cx, true);
+    if (d.node.generics?.length) this.error(`\`${e.name}\` has type parameters, so it cannot be called on \`${show(self)}\`: only the value knows which code runs, and there is one for each type`, e.sp, "unsupported", cx.b);
+    let s = this.dynCalls.get(d);
+    if (!s) this.dynCalls.set(d, (s = this.signatureTypes(d, this.instGens([...this.traits.get(d.trait!)!.generics, ...(d.node.generics ?? [])]), self)));
+    const ps = d.node.params.filter((p: any) => !p.selfKind);
     if (args.length !== ps.length) this.error(`method \`${e.name}\` takes ${plural(ps.length, "argument")} but ${args.length} supplied`, e.sp, "arity", cx.b);
     this.args(args, s.params.slice(d.node.params.length - ps.length), env, cx, (i) => `parameter \`${ps[i]?.name}\` of \`${e.name}\``);
     const ret = d.node.ret ? s.ret : UNIT;
@@ -2107,7 +2220,7 @@ export class TypeEngine {
       this.later(cx, check);
       const at = e.call ?? e;
       at._on = "str";
-      cx.b.late.push(() => { const p = settled(r); if (p) at._to = this.sameCode(at, "`parse`", p.n, show(p), cx); });
+      cx.b.late.push(() => { const p = settled(r); if (p) at._to = p.n; });
       return con("Result", [r, STR]);
     }
     if (name === "sum" && seq) {
@@ -2234,7 +2347,17 @@ const METHOD_HINT: Record<string, string> = {
   "Map.set": "; did you mean `insert`?", "Map.has": "; did you mean `contains_key`?", "Map.put": "; did you mean `insert`?", "HashSet.add": "; did you mean `insert`?", "HashSet.has": "; did you mean `contains`?",
 };
 
+const copyOf = (d: FnDecl) => Object.assign(copyCode(d.node), { _decl: d.node });
 const last = (n: string) => (n.includes("::") ? n.slice(n.lastIndexOf("::") + 2) : n);
+const calledWith = (name: string, params: Ty[]): string => `in \`${name}\` called with ${params.map((p) => `\`${show(p)}\``).join(", ") || "no arguments"}`;
+/** The code that is used for these types. */
+const meant = (i: Inst): Inst => i.same ?? i;
+/** The type whose method it is; the methods that a trait gives belong to the type that uses them. */
+function ownerOf({ decl, self }: Inst): string {
+  const t = decl.ownerTy || !decl.trait || !self ? null : prune(self);
+  return t ? (t.v ? "" : t.n.replace("dyn ", "")) : decl.owner;
+}
+const isType = (x: any): boolean => /^t(name|ref|array|slice|tuple|fn|dyn|impl)$/.test(x.k);
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const isSimple = (p: any): boolean => p.k === "pname" || p.k === "pwild" || (p.k === "pname_or_variant" && !/^[A-Z]/.test(p.name)) || (p.k === "pref" && isSimple(p.inner)) || (p.k === "ptuple" && p.elems.every(isSimple));
 /** The arguments of `t` when its head is `name`. */

@@ -353,7 +353,14 @@ describe("LSP server", () => {
       const yPos = posOf(text, "y)", 0);
       await send({ jsonrpc: "2.0", id: 2, method: "textDocument/hover", params: { textDocument: { uri }, position: yPos } });
       const hover = await nextWithId(2);
-      expect(hover.result.contents.value).toContain("y");
+      expect(hover.result.contents.value).toBe("y: i64");
+
+      // in a generic function there is an answer for each set of its types
+      const generic = `fn two<T>(x: T) -> Vec<T> { vec![x] }\nfn main() { println!("{:?} {:?}", two(1), two("a")); }`, uri2 = "file:///tmp/lsp-test-2.ht";
+      await send({ jsonrpc: "2.0", method: "textDocument/didOpen", params: { textDocument: { uri: uri2, languageId: "hattele", version: 1, text: generic } } });
+      expect((await readMsg()).params.diagnostics).toEqual([]);
+      const ask = async (id: number, needle: string) => { await send({ jsonrpc: "2.0", id, method: "textDocument/hover", params: { textDocument: { uri: uri2 }, position: posOf(generic, needle) } }); return (await nextWithId(id)).result.contents.value; };
+      expect([await ask(21, "x]"), await ask(22, "two(1)")]).toEqual(["x: i64\nx: str", "fn two(x: i64) -> Vec<i64>"]);
 
       const addPos = posOf(text, "add(2)");
       await send({ jsonrpc: "2.0", id: 3, method: "textDocument/definition", params: { textDocument: { uri }, position: addPos } });

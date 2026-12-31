@@ -16,7 +16,7 @@
 
 import { Lexer, LexError } from "./lexer.ts";
 import { ParseError, parseSource } from "./parser.ts";
-import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation, type Proofs } from "./checker.ts";
+import { Checker, collectCheckableFns, oneAnswerEach, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation, type Proofs } from "./checker.ts";
 import { ProofFile } from "./proofs.ts";
 import { analyzeMemory } from "./smartmem.ts";
 import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
@@ -81,13 +81,13 @@ function syntaxError(e: any, source: string, release: boolean, t0: number): Comp
 }
 
 /** The result of compiling a checked program. Code is generated only when it has no errors. */
-function generate(program: any, checker: Checker, source: string, release: boolean, t0: number): CompileResult {
+function generate(program: any, checker: Checker, source: string, release: boolean, t0: number, library = false): CompileResult {
   const result = (compilerErrors: CompileResult["compilerErrors"], bundle?: Bundle): CompileResult => ({
-    ok: !!bundle && !compilerErrors.length && bundle.main >= 0, diagnostics: checker.diags, obligations: checker.obligations,
+    ok: !!bundle && !compilerErrors.length && (library || bundle.main >= 0), diagnostics: checker.diags, obligations: checker.obligations,
     compilerErrors, bundle, program, checker, source, hash: sourceHash(source, release), ms: performance.now() - t0,
   });
   if (checker.diags.some((d) => d.level === "error")) return result([]);
-  const compiler = new Compiler(program, checker, { release });
+  const compiler = new Compiler(program, checker, { release, library });
   try {
     const bundle = compiler.compile();
     bundle.source = source;
@@ -149,7 +149,8 @@ export function loadProgramFromFiles(paths: string[]): { source: string; program
   return { source: combinedSource, program: { k: "program", items, imports, crateAttrs, files: [...visited] } };
 }
 
-export function compileFiles(paths: string[], opts: { release?: boolean; verifyCache?: Proofs } = {}): CompileResult {
+/** `library`: other programs call its functions, so it needs no `main`. */
+export function compileFiles(paths: string[], opts: { release?: boolean; library?: boolean; verifyCache?: Proofs } = {}): CompileResult {
   const t0 = performance.now();
   let loaded: { source: string; program: any };
   try { loaded = loadProgramFromFiles(paths); }
@@ -158,7 +159,7 @@ export function compileFiles(paths: string[], opts: { release?: boolean; verifyC
   const checker = new Checker(program, { verifyCache: opts.verifyCache ?? kept });
   checker.check();
   kept?.save();
-  return generate(program, checker, source, !!opts.release, t0);
+  return generate(program, checker, source, !!opts.release, t0, opts.library);
 }
 
 function obligationSummary(obs: Obligation[]) {
@@ -314,11 +315,9 @@ async function parallelVerify(program: any, checker: Checker): Promise<Obligatio
       wk.postMessage({ program, indices });
     }));
     const results = await Promise.all(pending);
-    const byIndex = new Map<number, Obligation[]>();
-    for (const res of results) for (const r of res) byIndex.set(r.index, r.obligations);
-    const out: Obligation[] = [];
-    for (let i = 0; i < fns.length; i++) out.push(...(byIndex.get(i) ?? []));
-    return out;
+    const answers: Obligation[][] = fns.map(() => []);
+    for (const res of results) for (const r of res) answers[r.index] = r.obligations;
+    return oneAnswerEach(fns, answers);
   } catch {
     checker.obligations.length = 0;
     checker.verifyAllDeferred();
@@ -873,11 +872,18 @@ async function cmdDev(flags: Flags, files: string[]): Promise<number> {
   return await new Promise<number>(() => { /* runs until killed */ });
 }
 
+/** Writes the program as a module that exports its functions. JavaScript has no types to choose the code of a generic one by. */
+async function writeLibrary(res: CompileResult, file: string, out: string) {
+  writeFileSync(out, (await loadTranspile())(res.program, res.checker!, { sourceName: basename(file), library: true }));
+  const typed = new Set(collectCheckableFns(res.program).map((f) => f.node));
+  for (const f of res.program.items) if (f.k === "fn" && !f._ns && !typed.has(f)) process.stderr.write(`${file}:${f.sp.line}:${f.sp.col}: note: \`${f.name}\` is not exported: ${f.generics?.length ? "it is generic, and a module of JavaScript has no types; write a function for the types that you need" : "write the types of its parameters to export it"}\n`);
+}
+
 async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   const file = files[0];
   if (!file) { process.stderr.write("hattele build: missing file\n"); return 2; }
   let res: CompileResult;
-  try { res = compileFiles([file], { release: flags.release }); }
+  try { res = compileFiles([file], { release: flags.release, library: flags.target === "browser" || (flags.library && flags.target === "js") }); }
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
   printDiagnostics(res, file);
   if (!gate(res, flags, file)) return 1;
@@ -924,15 +930,14 @@ async function cmdBuild(flags: Flags, files: string[]): Promise<number> {
   }
   if (flags.target === "browser") {
     const out = flags.out ?? file.replace(/\.ht$/, ".mjs");
-    const transpile = await loadTranspile();
-    writeFileSync(out, transpile(res.program, res.checker!, { sourceName: basename(file), library: true }));
+    await writeLibrary(res, file, out);
     console.log(`built ${out} (browser-ready JS module, ${res.hash})`);
     return 0;
   }
   if (flags.target === "js") {
     const out = flags.out ?? file.replace(/\.ht$/, ".mjs");
-    const transpile = await loadTranspile();
-    writeFileSync(out, transpile(res.program, res.checker!, { sourceName: basename(file), library: flags.library }));
+    if (flags.library) await writeLibrary(res, file, out);
+    else writeFileSync(out, (await loadTranspile())(res.program, res.checker!, { sourceName: basename(file) }));
     console.log(`built ${out} (native JS backend, ${res.hash})`);
     return 0;
   }
@@ -1697,13 +1702,13 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
       const syntheticMain = {
         k: "fn", name: "main", generics: [], params: [], ret: null,
         contracts: { requires: [], ensures: [], decreases: null, invariant: null },
-        body: { k: "block", stmts: [{ k: "exprstmt", expr: { k: "call", f: { k: "name", name: node.name, sp: node.sp }, args: [], sp: node.sp }, sp: node.sp }], tail: null, sp: node.sp },
+        body: { k: "block", stmts: [{ k: "exprstmt", expr: { k: "call", f: { k: "name", name: node.name, sp: node.sp }, args: [], sp: node.sp, _sig: res.checker!.sigFor(node) }, sp: node.sp }], tail: null, sp: node.sp },
         attrs: [], pub: false, unsafe: false, sp: node.sp,
       };
       const prog2 = {
         k: "program",
-        items: [...(res.program.items ?? []).filter((i: any) => !(i.k === "fn" && i.name === "main")), syntheticMain],
-        imports: res.program.imports ?? [], crateAttrs: [],
+        code: [...collectCheckableFns(res.program).filter((f) => f.owner || f.node.name !== "main"), { node: syntheticMain, owner: "" }],
+        dynMethods: res.program.dynMethods,
       };
       const f = join(dir, `${sha256(node.name + res.hash)}.mjs`);
       writeFileSync(f, transpile(prog2, res.checker!));
@@ -1877,7 +1882,7 @@ function cmdFuzz(flags: Flags, files: string[]): number {
   }
   const target = targets[0].node;
   const idx = res.bundle.functions.findIndex((fn) => fn.node === target);
-  if (idx < 0) { process.stderr.write("hattele fuzz: target was not compiled\n"); return 1; }
+  if (idx < 0) { process.stderr.write("hattele fuzz: write the type of the parameter: `fn fuzz_case(x: str)`\n"); return 2; }
   const paramTy = target.params?.[0]?.ty ? typeStr(target.params[0].ty) : "str";
   const isIntParam = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"].includes(paramTy);
   // seed corpus: string literals from the program + defaults
@@ -2467,8 +2472,7 @@ async function cmdPackage(flags: Flags, files: string[]): Promise<number> {
     writeFileSync(join(outDir, ".nojekyll"), "");
     const indexHtml = join(outDir, "index.html");
     if (existsSync(indexHtml)) writeFileSync(join(outDir, "404.html"), readFileSync(indexHtml, "utf8"));
-    const transpileLib = await loadTranspile();
-    writeFileSync(join(outDir, "hattele-lib.mjs"), transpileLib(res.program, res.checker!, { sourceName: basename(file), library: true }));
+    await writeLibrary(res, file, join(outDir, "hattele-lib.mjs"));
   }
 
   writeFileSync(join(outDir, "DEPLOY.md"), [

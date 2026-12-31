@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { transpile } from "../src/transpiler.ts";
+import { analyzeMemory } from "../src/smartmem.ts";
 import { runSource } from "./helpers.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -184,6 +185,15 @@ fn main() {
       expect(work.recommendations.some((s: string) => s.includes("with_capacity"))).toBe(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 60000);
+
+  test("methods and generic functions are looked at, each once, and text that grows in a loop is found", () => {
+    const res = compileSource(`struct P { s: str }
+      impl P { fn grow(&mut self) { for i in 0..9 { self.s += "x"; let t = self.s + "y"; } } }
+      fn join<T>(v: Vec<T>) -> str { let mut out = ""; for x in v { out = out + format!("{}", x); } out }
+      fn main() { let mut p = P { s: "" }; p.grow(); println!("{} {} {}", p.s, join(vec![1]), join(vec!["a"])); }`);
+    const { functions } = analyzeMemory(res.program);
+    expect(functions.map((f) => `${f.name} ${f.allocations} ${f.stringConcats} ${f.loopStringConcats}`)).toEqual(["P::grow 0 2 2", "join 0 1 1", "main 2 0 0"]);
+  });
 
   test("clean program using hints reports no hot spots", () => {
     const dir = tmpDir();

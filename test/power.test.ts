@@ -52,6 +52,20 @@ describe("ownership (move checking)", () => {
     expect(runSource(src).stdout).toContain("42 41");
   });
 
+  test("an option or a result of plain values can be used again, one of a list cannot", () => {
+    const program = (body: string) => `
+      fn show(a: Option<i64>, b: Result<i64, bool>) { println!("{:?} {:?}", a, b); }
+      fn total(v: Option<Vec<i64>>) -> i64 { len(v.unwrap_or(vec![])) }
+      fn main() { ${body} }`;
+    const twice = "fn twice<T>(x: T) -> (T, T) { (x, x) }";
+    expect(runSource(twice + program("let a = Some(4); let b: Result<i64, bool> = Err(true); show(a, b); show(a, b); let c = None; let d = c; println!(\"{:?} {:?} {:?}\", c.unwrap_or(1), d, twice(a));")).stdout).toBe("Some(4) Err(true)\nSome(4) Err(true)\n1 None [Some(4), Some(4)]\n");
+    for (const list of ["Some(vec![1])", "Some([1])"]) {
+      const res = checkSource(program(`let v = ${list}; println!("{}", total(v)); println!("{}", total(v));`));
+      expect(res.diagnostics.map((d) => d.code)).toEqual(["use-after-move"]);
+    }
+    expect(checkSource(twice + program("println!(\"{:?} {:?}\", twice(Some(1)), twice(vec![1]));")).diagnostics.map((d) => d.msg)).toEqual(["use of moved value: x (in `twice` called with `Vec<i64>`)"]);
+  });
+
   test("let-binding moves the source", () => {
     const res = checkSource(`
       fn main() {

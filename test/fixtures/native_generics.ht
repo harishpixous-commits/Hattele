@@ -1,0 +1,79 @@
+// One generic function, many types: each set of them has its own code.
+fn conv<T>(x: T) -> i64 { x as i64 }
+fn cut<T>(x: T) -> u8 { x as u8 }
+fn flip<T>(x: T) -> T { !x }
+fn half<T>(x: T, y: T) -> T { x / y }
+fn rem<T>(x: T, y: T) -> T { x % y }
+fn both<T>(x: T, y: T) -> T { x & y }
+fn read<T>(s: str) -> Option<T> { match s.parse() { Ok(v) => Some(v), Err(_) => None } }
+fn add(a, b) { a + b }
+fn again(x) { x + x }
+fn twice(f, x) { f(f(x)) }
+fn largest<T: Ord>(v: Vec<T>) -> T { let mut m = v[0]; for x in v { if x > m { m = x; } } m }
+fn count<T>(v: Vec<T>, want: T) -> i64 { let mut n = 0; for x in v { if x == want { n += 1; } } n }
+fn total<T>(v: Vec<T>) -> T { v.iter().sum() }
+fn show<T>(x: T) -> str { format!("<{}>", x) }
+fn set<T>(r: &mut T, v: T) { *r = v; }
+fn swap<T>(a: &mut T, b: &mut T) { let t = *a; *a = *b; *b = t; }
+fn size<T>(x: T) -> T { x.abs() }
+fn depth<T>(x: T, n: i64) -> i64 { if n == 0 { 0 } else { 1 + depth(x, n - 1) } }
+fn even<T>(x: T, n: i64) -> str { if n == 0 { format!("even {}", x) } else { odd(x, n - 1) } }
+fn odd<T>(x: T, n: i64) -> str { if n == 0 { format!("odd {}", x) } else { even(x, n - 1) } }
+fn grow<T>(x: T) -> i64 { let v = vec![x]; len(v) + depth(v, 2) }
+
+struct Tree<T> { v: T, kids: Vec<Tree<T>> }
+impl<T> Tree<T> {
+    fn leaf(v: T) -> Tree<T> { Tree { v: v, kids: vec![] } }
+    fn add(&mut self, k: Tree<T>) { self.kids.push(k); }
+    fn size(&self) -> i64 { let mut n = 1; for k in self.kids { n += k.size(); } n }
+    fn all(&self) -> Vec<T> { let mut out = vec![self.v]; for k in self.kids { for x in k.all() { out.push(x); } } out }
+}
+enum Shape<T> { Dot, Line(T), Box { w: T, h: T } }
+impl<T> Shape<T> { fn area(&self, zero: T) -> T { match self { Shape::Dot => zero, Shape::Line(n) => n, Shape::Box { w, h } => w * h } } }
+
+// a trait on numbers, text, enums and structs
+trait Name { fn name(&self) -> str; fn hello(&self) -> str { format!("hello {}", self.name()) } }
+impl Name for i64 { fn name(&self) -> str { format!("int {}", self) } }
+impl Name for bool { fn name(&self) -> str { if self { "yes" } else { "no" } } fn hello(&self) -> str { "bool!" } }
+impl Name for str { fn name(&self) -> str { self + "." } }
+impl<T> Name for Shape<T> { fn name(&self) -> str { match self { Shape::Dot => "dot", _ => "shape" } } }
+fn greet<T: Name>(x: T) -> str { x.hello() }
+
+// values of `dyn Name`: also of one generic struct with several types
+struct Wrapper<T> { v: T }
+impl<T> Name for Wrapper<T> { fn name(&self) -> str { format!("W({})", self.v) } }
+struct Pair<A, B>(A, B);
+impl<A, B> Name for Pair<A, B> { fn name(&self) -> str { format!("{}&{}", self.0, self.1) } }
+struct Unit { x: i64 }
+impl Name for Unit { fn name(&self) -> str { format!("unit {}", self.x) } fn hello(&self) -> str { "own" } }
+fn wrap<T>(x: T) -> Wrapper<T> { Wrapper { v: x } }
+fn all(items: Vec<Name>) { for i in items { print!("{}, {}; ", i.name(), i.hello()); } println!(""); }
+
+fn main() {
+    println!("{} {} {} {}", conv(2.5), conv('a'), conv(true), conv(7u8));
+    println!("{} {} {}", cut(300), cut(300.5), cut('é'));
+    println!("{} {} {}", flip(true), flip(1), flip(5u8));
+    println!("{} {} {} {}", half(7, 2), half(7.0, 2.0), half(-7, 2), rem(-7.5, 2.0));
+    println!("{} {}", both(true, false), both(6, 3));
+    let i: Option<i64> = read("12"); let f: Option<f64> = read("1.5"); let b: Option<bool> = read("true"); let n: Option<u8> = read("300");
+    println!("{:?} {:?} {:?} {:?}", i, f, b, n);
+    println!("{} {} {} {} {}", add(1, 2), add("a", "b"), add(1.5, 2.5), again(4), again("xy"));
+    println!("{} {} {}", twice(|x| x * 3, 2), twice(|s| s + "!", "a"), twice(|b| !b, true));
+    println!("{} {} {}", largest(vec![3, 9, 2]), largest(vec!["b", "c", "a"]), largest(vec![1.5, 0.5]));
+    println!("{} {} {}", count(vec![1, 2, 1], 1), count(vec!["a"], "b"), count(vec![Some(1), None], None));
+    println!("{} {}", total(vec![1, 2, 3]), total(vec![0.5, 0.25]));
+    println!("{} {} {}", show(1), show("a"), show(vec![Some(1.5)]));
+    let mut p = 1; set(&mut p, 5); let mut q = "x"; set(&mut q, "y"); let mut r = 1.5; set(&mut r, 2.5);
+    println!("{} {} {}", p, q, r);
+    let mut a = 1; let mut z = 2; swap(&mut a, &mut z); println!("{} {}", a, z);
+    println!("{} {}", size(-3), size(-3.5));
+    println!("{} {} {}", depth("a", 3), depth(1, 4), grow("a") + grow(1));
+    println!("{} {}", even(1, 3), even("z", 4));
+    let mut t = Tree::leaf(1); t.add(Tree::leaf(2)); t.add(Tree::leaf(3));
+    let mut s = Tree::leaf("a"); s.add(Tree::leaf("b"));
+    println!("{} {:?} {} {:?}", t.size(), t.all(), s.size(), s.all());
+    println!("{} {} {}", Shape::Line(4).area(0), Shape::Box { w: 1.5, h: 2.0 }.area(0.0), Shape::Dot.area(9));
+    println!("{}, {}, {}, {}", greet(3), greet(true), greet("me"), greet(Shape::Line(1)));
+    all(vec![Wrapper { v: 1 }, Wrapper { v: "a" }, Unit { x: 3 }, Pair(1, 2.5), Pair("k", true), wrap('c')]);
+    println!("{:?} {:?} {} {}", wrap(7), Pair(1, "z"), wrap(7) == Wrapper { v: 7 }, wrap("a") == wrap("b"));
+}

@@ -35,6 +35,8 @@ const NO_EXCL: Map<string, Set<number>> = new Map();
 const CMP = new Set(["<", "<=", ">", ">=", "==", "!="]);
 const NEG: Record<string, string> = { "<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "==" };
 const FLIP: Record<string, string> = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!=" };
+/** Is it one function, for the same or for other types? */
+const sameFn = (a: any, b: any): boolean => (a._decl ?? a) === (b._decl ?? b);
 const ASSIGN_OPS: Record<string, string> = { "+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%", "<<=": "<<", ">>=": ">>" };
 
 // Native methods that never change their receiver. Anything not listed is
@@ -697,7 +699,7 @@ export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; 
     for (const a of e.args ?? []) {
       if (a?.k === "ref" && a.mut) walk(a.expr, s); else walk(a, s);
     }
-    if (e.k === "call" && e._sig?.node === node && !inClosure) recursionObligation(e, s);
+    if (e.k === "call" && e._sig && sameFn(e._sig.node, node) && !inClosure) recursionObligation(e, s);
     callObligations(e, s);
     callStops(e, s);
     const divides = e.k === "method" && isInt(e.obj) ? DIVIDES[builtinOf(e) ?? ""] : undefined;

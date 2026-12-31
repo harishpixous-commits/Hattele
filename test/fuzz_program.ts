@@ -3,6 +3,8 @@
 // Control flow (`return`, `break`, `continue`, `?`, blocks, `if`, `match`, loops, assignments) stands
 // wherever an expression may stand, names are shadowed, variables are shared with closures. Every step
 // prints a number, so that the output shows the order of evaluation and not only the final values.
+// Generic functions do the same with values of a type `T`, and are called with numbers, truth values,
+// options, tuples and floats.
 //
 // The programs always end: each loop has a counter, a function calls itself only while `n > 0`, and
 // numbers stay small. With `traps` they also divide, index and unwrap without looking first.
@@ -34,20 +36,24 @@ fn ix(v: i64) -> i64 { v.rem_euclid(3) }
 fn lo(v: i64) -> i64 { v.rem_euclid(3) }
 fn m(a: i64, b: i64, c: i64) -> i64 { (a + b * 3 - c) % 1000 }
 fn set(p: &mut i64, k: i64) -> i64 { *p = k % 1000; *p + 1 }
+struct Two<T> { l: T, r: T }
+impl<T: Copy> Two<T> { fn one(&self, c: bool) -> T { if c { self.l } else { self.r } } }
+fn two<T: Copy>(l: T, r: T) -> Two<T> { Two { l: l, r: r } }
 `;
 
-const inRust = (text: string) => `#![allow(warnings)]\n${text}`.replace(/\bstr\b/g, "String").replace("fn ix(v: i64) -> i64 { v.rem_euclid(3) }", `fn ix(v: i64) -> usize { v.rem_euclid(3) as usize }
+const inRust = (text: string) => `#![allow(warnings)]\nuse std::fmt::Debug;\n${text}`.replace(/\bstr\b/g, "String").replace("fn ix(v: i64) -> i64 { v.rem_euclid(3) }", `fn ix(v: i64) -> usize { v.rem_euclid(3) as usize }
 fn len(s: String) -> usize { s.chars().count() }
 fn min(a: i64, b: i64) -> i64 { a.min(b) }
 fn max(a: i64, b: i64) -> i64 { a.max(b) }`);
 
-type Kind = "int" | "bool";
-type Ret = "i64" | "Option<i64>" | "Result<i64, str>" | "closure";
-interface Scope { ints: string[]; bools: string[]; muts: string[]; fns: string[] }
+type Kind = "int" | "bool" | "any";
+type Ret = "i64" | "Option<i64>" | "Result<i64, str>" | "closure" | "T";
+interface Scope { ints: string[]; bools: string[]; /** variables of the type `T` */ anys: string[]; muts: string[]; fns: string[] }
+const LISTS = ["ints", "bools", "anys", "muts"] as const;
 interface Ctx {
   ret: Ret;
-  /** what the innermost loop's `break` carries; null = there is no loop to leave */
-  loop: null | "unit" | "value";
+  /** writes what the innermost loop's `break` carries; null = there is no loop to leave */
+  loop: null | "unit" | ((c: Ctx, d: number) => string);
   /** how many loops are around this place */
   loops: number;
 }
@@ -62,7 +68,9 @@ class Gen {
   private self = "";
   /** > 0 inside the head of an `if`, `while` or `match`, where a struct literal may not stand */
   private head = 0;
-  private scope: Scope = { ints: [], bools: [], muts: [], fns: [] };
+  /** so many generic functions can be called: one calls only those before it */
+  private known = 0;
+  private scope: Scope = { ints: [], bools: [], anys: [], muts: [], fns: [] };
 
   constructor(seed: number, private opts: FuzzOptions) { this.state = seed >>> 0; }
 
@@ -80,19 +88,19 @@ class Gen {
   // ---- names ----
   private scoped<T>(make: () => T): T {
     const old = this.scope;
-    this.scope = { ints: [...old.ints], bools: [...old.bools], muts: [...old.muts], fns: [...old.fns] };
+    this.scope = { ints: [...old.ints], bools: [...old.bools], anys: [...old.anys], muts: [...old.muts], fns: [...old.fns] };
     try { return make(); } finally { this.scope = old; }
   }
   /** `name` now means a new variable; whatever it meant before is hidden. */
   private bind(name: string, kind: Kind, mut = false): string {
     const sc = this.scope;
-    for (const k of ["ints", "bools", "muts"] as const) sc[k] = sc[k].filter((n) => n !== name);
-    sc[kind === "int" ? "ints" : "bools"].push(name);
+    for (const k of LISTS) sc[k] = sc[k].filter((n) => n !== name);
+    sc[`${kind}s`].push(name);
     if (mut) sc.muts.push(name);
     return name;
   }
   private target(kind: Kind): string | null {
-    const all = this.scope.muts.filter((n) => (kind === "int" ? this.scope.ints : this.scope.bools).includes(n));
+    const all = this.scope.muts.filter((n) => this.scope[`${kind}s`].includes(n));
     return all.length ? this.pick(all) : null;
   }
   private inHead<T>(make: () => T): T { this.head++; try { return make(); } finally { this.head--; } }
@@ -120,8 +128,10 @@ class Gen {
         default: return `r(${k}, ${sub()}).expect("r${k}")`;
       }
     }
-    switch (this.rnd(30)) {
+    switch (this.rnd(33)) {
       case 0: case 1: return `t(${k}, ${sub()})`;
+      case 30: case 31: return this.ask(c, d, sub) ?? sub();
+      case 32: { const x = this.ask(c, d, () => this.pick(["1.5", "0.25", "-2.75"])); return x ? `((${x} * 4.0) as i64)` : sub(); }
       case 2: case 3: return `((${sub()} ${this.pick(["+", "-", "*"])} ${sub()}) % 1000)`;
       case 4: return `(${sub()} ${this.pick(["/", "%"])} ${1 + this.rnd(9)})`;
       case 5: case 6: return `(${this.ifElse(c, d, (c2, d2) => this.int(c2, d2))})`;
@@ -147,18 +157,46 @@ class Gen {
       default: return `(len(s(${k}, ${sub()})) as i64)`;
     }
   }
+  /** A generic function, called with two values that `make` writes. */
+  private ask(c: Ctx, d: number, make: () => string): string | null {
+    if (!this.known) return null;
+    return `q${this.rnd(this.known)}(${this.rnd(3)}, ${make()}, ${make()}, ${this.bool(c, d - 1)})`;
+  }
+  /** A value of the type `T` of the generic function. */
+  private any(c: Ctx, d: number): string {
+    if (d <= 0 || --this.budget < 0) return this.pick(this.scope.anys);
+    const sub = () => this.any(c, d - 1), flag = () => this.bool(c, d - 1), num = () => this.int(c, d - 1), k = this.step();
+    switch (this.rnd(18)) {
+      case 0: case 1: return `(${this.ifElse(c, d, (c2, d2) => this.any(c2, d2))})`;
+      case 2: case 3: return `(${this.match(c, d, (c2, d2) => this.any(c2, d2))})`;
+      case 4: return this.block(c, d, () => this.any(c, d - 1));
+      case 5: return c.loops < 2 ? this.loop(c, d, (c2, d2) => this.any(c2, d2)) : sub();
+      case 6: return `(${num()}, ${sub()}, ${flag()}).1`;
+      case 7: return this.opts.rust ? `vec![${sub()}, ${sub()}][(ix(${num()}) % 2) as usize]` : `vec![${sub()}, ${sub()}][ix(${num()}) % 2]`;
+      case 8: return `Some(${sub()}).unwrap_or(${sub()})`;
+      case 9: return `o(${k}, ${num()}).map(|_| ${this.pick(this.scope.anys)}).unwrap_or(${sub()})`;
+      case 10: { const x = this.target("any"); return x ? `{ ${x} = ${sub()}; ${x} }` : sub(); }
+      case 11: return this.head ? sub() : `Two { r: ${sub()}, l: ${sub()} }.${this.pick(["l", "r", `one(${flag()})`])}`;
+      case 12: return `two(${sub()}, ${sub()}).one(${flag()})`;
+      case 13: return this.ask(c, d, sub) ?? sub();
+      case 14: { const x = this.ask(c, d, () => this.pick([() => `Some(${sub()})`, () => "None"])()); return x ? `${x}.unwrap_or(${sub()})` : sub(); }
+      case 15: { const x = this.ask(c, d, () => `(${sub()}, ${num()})`); return x ? `${x}.0` : sub(); }
+      case 16: return c.loops || c.ret === "closure" ? sub() : `(if n > 0 { ${this.self}(n - 1, ${sub()}, ${sub()}, ${flag()}) } else { ${sub()} })`;
+      default: return `{ if ${this.inHead(flag)} { ${this.leave(c, d)}; } ${sub()} }`;
+    }
+  }
   /** A number that neither changes nor leaves anything. */
   private plain(): string { return this.chance(50) ? String(this.rnd(10)) : this.pick(this.scope.ints); }
   /** `name` is lent out: nothing in this scope may use it. */
   private hide(name: string) {
     const sc = this.scope;
-    for (const k of ["ints", "bools", "muts"] as const) sc[k] = sc[k].filter((n) => n !== name);
+    for (const k of LISTS) sc[k] = sc[k].filter((n) => n !== name);
     sc.fns = [];
     if (!sc.ints.length) sc.ints.push("n");
   }
   /** The function calls itself. */
   private again(c: Ctx, d: number): string {
-    if (c.loops || c.ret === "closure") return this.leaf();
+    if (c.loops || c.ret === "closure" || c.ret === "T") return this.leaf();
     const call = `${this.self}(n - 1, ${this.int(c, d - 1)}, ${this.int(c, d - 1)}, ${this.bool(c, d - 1)})`;
     return `(if n > 0 { ${call}${c.ret === "i64" ? "" : this.chance(50) ? "?" : ".unwrap_or(4)"} } else { ${this.int(c, d - 1)} })`;
   }
@@ -167,8 +205,10 @@ class Gen {
   private bool(c: Ctx, d: number): string {
     if (d <= 0 || --this.budget < 0) return this.scope.bools.length && this.chance(60) ? this.pick(this.scope.bools) : `${this.pick(this.scope.ints)} ${this.pick(["<", ">", "==", "!="])} ${this.rnd(6)}`;
     const sub = () => this.bool(c, d - 1), num = () => this.int(c, d - 1), k = this.step();
-    switch (this.rnd(15)) {
+    switch (this.rnd(17)) {
       case 0: case 1: case 2: return `(${num()} ${this.pick(["<", "<=", ">", ">=", "==", "!="])} ${num()})`;
+      case 15: return this.ask(c, d, sub) ?? sub();
+      case 16: return this.scope.anys.length ? `(${this.any(c, d - 1)} ${this.pick(["==", "!="])} ${this.any(c, d - 1)})` : sub();
       case 3: case 4: return `(${sub()} && ${sub()})`;
       case 5: case 6: return `(${sub()} || ${sub()})`;
       case 7: return `!(${sub()})`;
@@ -187,13 +227,14 @@ class Gen {
   private leave(c: Ctx, d: number): string {
     if (c.loop && this.chance(70)) {
       if (this.chance(50)) return "continue";
-      return c.loop === "value" ? `break ${this.int(c, d - 1)}` : "break";
+      return c.loop === "unit" ? "break" : `break ${c.loop(c, d - 1)}`;
     }
     return `return ${this.answer(c, d - 1)}`;
   }
   /** A value of the function's own result type. */
   private answer(c: Ctx, d: number): string {
     const num = () => this.int(c, d - 1), k = this.step();
+    if (c.ret === "T") return this.any(c, d - 1);
     if (!c.loops && c.ret !== "closure" && this.chance(25)) return `if n > 0 { ${this.self}(n - 1, ${num()}, ${num()}, ${this.bool(c, d - 1)}) } else { ${this.answer(c, d - 1)} }`;
     switch (c.ret) {
       case "Option<i64>": return this.pick([() => `Some(${num()})`, () => `o(${k}, ${num()})`, () => "None"])();
@@ -236,7 +277,7 @@ class Gen {
         rest();
         break;
       case 2:
-        on = `o(${k}, ${this.inHead(() => this.int(c, d - 1))})`;
+        { const make = () => `o(${this.step()}, ${this.inHead(() => this.int(c, d - 1))})`; on = (this.chance(30) && this.inHead(() => this.ask(c, d, make))) || make(); }
         some([() => arm(`Some(${x})`, [[x, "int"]]), () => arm(`Some(${this.rnd(5)})`), () => arm("None"), () => arm(`Some(1) | Some(2)`), () => arm(`Some(3..=9) | None`)], this.rnd(3));
         arm(`Some(${x})`, [[x, "int"]], true); arm("None", [], true);
         break;
@@ -246,7 +287,7 @@ class Gen {
         arm(`Ok(${x})`, [[x, "int"]], true); arm("Err(_)", [], true);
         break;
       default:
-        on = `(${this.inHead(() => this.int(c, d - 1))} % 4, ${this.inHead(() => this.bool(c, d - 1))})`;
+        { const make = () => `(${this.inHead(() => this.int(c, d - 1))} % 4, ${this.inHead(() => this.bool(c, d - 1))})`; on = (this.chance(30) && this.inHead(() => this.ask(c, d, make))) || make(); }
         some([() => arm(`(${this.rnd(3)}, true)`), () => arm(`(${x}, false)`, [[x, "int"]]), () => arm(`(${x}, ${y})`, [[x, "int"], [y, "bool"]]), () => arm(`(1, _) | (2, true)`)], 1 + this.rnd(3));
         if (this.chance(50)) arm("_", [], true); else arm(`(${x}, ${y})`, [[x, "int"], [y, "bool"]], true);
     }
@@ -254,12 +295,14 @@ class Gen {
   }
   /** A `loop` that gives a value. The counter ends it even if every other way out is skipped. */
   private loop(c: Ctx, d: number, value: (c: Ctx, d: number) => string): string {
-    const g = `g${++this.uid}`, inner: Ctx = { ...c, loop: "value", loops: c.loops + 1 };
-    return this.scoped(() => `{ let mut ${g} = 0; loop { ${g} += 1; if ${g} > 9 { break ${this.rnd(9)}; } if ${g} > ${this.rnd(4)} { break ${value(inner, d - 1)}; } ${this.stmts(inner, d - 1, 3)} } }`);
+    const g = `g${++this.uid}`, inner: Ctx = { ...c, loop: value, loops: c.loops + 1 };
+    return this.scoped(() => `{ let mut ${g} = 0; loop { ${g} += 1; if ${g} > 9 { break ${value(inner, 0)}; } if ${g} > ${this.rnd(4)} { break ${value(inner, d - 1)}; } ${this.stmts(inner, d - 1, 3)} } }`);
   }
 
   // ---- statements ----
   private assign(c: Ctx, d: number): string {
+    const q = this.chance(40) && this.target("any");
+    if (q) return `${q} = ${this.any(c, d - 1)}`;
     const num = () => this.int(c, d - 1), x = this.target("int"), op = this.pick(["+=", "-="]);
     switch (this.rnd(x ? 11 : 6)) {
       case 0: return `v[ix(${num()})] = ${num()}`;
@@ -284,6 +327,11 @@ class Gen {
     if (d <= 0 || --this.budget < 0) return `t(${this.step()}, ${this.pick(this.scope.ints)});`;
     const num = () => this.int(c, d - 1), flag = () => this.bool(c, d - 1), k = this.step();
     const inner: Ctx = { ...c, loop: "unit", loops: c.loops + 1 };
+    if (this.scope.anys.length && this.chance(20)) {
+      if (this.chance(40)) return `print!("[{:?}] ", ${this.any(c, d - 1)});`;
+      const v = this.any(c, d - 1), mut = this.chance(60);
+      return `let ${mut ? "mut " : ""}${this.bind(this.pick(NAMES), "any", mut)} = ${v};`;
+    }
     const pick = this.rnd(24);
     if (pick >= 14 && pick <= 18 && c.loops >= 2) return `${this.assign(c, d)};`;
     switch (pick) {
@@ -318,7 +366,7 @@ class Gen {
     const ret = this.pick<Ret>(["i64", "i64", "Option<i64>", "Result<i64, str>"]), c: Ctx = { ret, loop: null, loops: 0 };
     this.self = `h${i}`;
     this.budget = this.opts.size ?? 45;
-    this.scope = { ints: ["n", "a", "c"], bools: ["p"], muts: ["a", "c", "p"], fns: [] };
+    this.scope = { ints: ["n", "a", "c"], bools: ["p"], anys: [], muts: ["a", "c", "p"], fns: [] };
     const lines: string[] = [];
     for (let k = 2 + this.rnd(4); k > 0; k--) lines.push(this.stmt(c, 4));
     const tail = this.answer(c, 4);
@@ -330,11 +378,29 @@ class Gen {
 }`;
   }
 
+  private generic(i: number): string {
+    const c: Ctx = { ret: "T", loop: null, loops: 0 }, lines: string[] = [];
+    this.self = `q${i}`;
+    this.known = i;
+    this.budget = (this.opts.size ?? 45) >> 1;
+    this.scope = { ints: ["n"], bools: ["p"], anys: ["q", "u"], muts: ["q", "u", "p"], fns: [] };
+    for (let k = 1 + this.rnd(3); k > 0; k--) lines.push(this.stmt(c, 3));
+    const tail = this.any(c, 4);
+    this.known = i + 1;
+    return `fn ${this.self}<T: Copy + PartialEq + Debug>(n: i64, mut q: T, mut u: T, mut p: bool) -> T {
+    let mut v = vec![n, 2, 3]; let mut w = P { a: n, b: p, v: vec![4, 5] }; let mut z = ${this.opts.rust ? "String::new()" : '""'};
+    ${lines.join("\n    ")}
+    print!("| {:?} {:?} {:?} {} {} ", q, u, v, w.a, z);
+    ${tail}
+}`;
+  }
+
   program(): string {
-    const n = this.opts.functions ?? 12, { rust, skip } = this.opts, fns = Array.from({ length: n }, (_, i) => this.fn(i));
+    const n = this.opts.functions ?? 12, { rust, skip } = this.opts, helpers = Array.from({ length: Math.ceil(n / 3) }, (_, i) => this.generic(i)), fns = Array.from({ length: n }, (_, i) => this.fn(i));
     const runs = fns.map((_, i) => `        ${i} => { ${[`${this.rnd(3)}, ${this.rnd(20)}, ${this.rnd(9)}, true`, `2, -${1 + this.rnd(9)}, ${this.rnd(30)}, false`, `1, 0, 1, true`].map((a) => `println!("{:?}", h${i}(${a}));`).join(" ")} }`);
     const kept = (_: string, i: number) => !skip?.has(i);
-    return `${rust ? inRust(PRELUDE) : PRELUDE}${fns.filter(kept).join("\n")}
+    return `${rust ? inRust(PRELUDE) : PRELUDE}${helpers.join("\n")}
+${fns.filter(kept).join("\n")}
 fn run(k: i64) {
     match k {
 ${runs.filter(kept).join("\n")}

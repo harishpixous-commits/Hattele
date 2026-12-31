@@ -10,7 +10,7 @@ import { COMMON, kindOf, methodFn } from "./common.ts";
 import { HOST } from "./host.ts";
 import { UI } from "./ui.ts";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
-import { bindings, fieldKey, fitTarget, info, lower, methodTable, narrowInt, tailCalls, unique } from "./lower.ts";
+import { bindings, compiledFns, fieldKey, fitTarget, info, lower, narrowInt, tailCalls, unique } from "./lower.ts";
 import { METHOD_SIGS } from "./signatures.ts";
 import { INT_RANGES, typeStr, baseType, family } from "./checker.ts";
 import { closureArgs } from "./types.ts";
@@ -437,17 +437,7 @@ class Transpiler {
   private places = 0;
 
   constructor(public program: any, public checker: any, public opts?: Options) {
-    this.collectFns(program.items ?? []);
-  }
-
-  collectFns(items: any[]) {
-    for (const item of items) {
-      if (item.k === "fn" && item.body) this.regFn(item, item._ns ?? "");
-      else if (item.k === "impl" || item.k === "trait") {
-        const owner = item.k === "impl" ? baseType(typeStr(item.forType)) : item.name;
-        for (const sub of item.items) if (sub.k === "fn" && sub.body) this.regFn(sub, owner);
-      }
-    }
+    for (const { node, owner } of compiledFns(program)) this.regFn(node, owner || (node._ns ?? ""));
   }
 
   regFn(node: any, owner: string) {
@@ -463,13 +453,13 @@ class Transpiler {
     this.keeps = keeping(this.fnList);
     const parts: string[] = [];
     for (const f of this.fnList) parts.push(this.genFn(f.node, f.jsName));
-    const methods = [...methodTable(this.program.items, this.checker)].map(([key, node]) => [...key.split("::"), this.fnByNode.get(node)!]);
+    const methods = [...this.program.dynMethods].map(([key, node]) => [...key.split("::"), this.fnByNode.get(node)!]);
     for (const name of this.chosen) parts.push(`const __m$${sanitize(name)} = { ${methods.filter((m) => m[1] === name).map(([type, , js]) => `${JSON.stringify(type)}: ${js}`).join(", ")} };`);
     for (const [name, table] of this.chosenBuiltins) parts.push(`const __b$${name} = { ${[...table].map(([kind, fn]) => `${kind}: ${fn}`).join(", ")} };`);
     if (this.opts?.library) {
       const reserved = new Set(["new", "class", "function", "return", "delete", "typeof", "instanceof", "void", "yield", "await", "enum", "export", "import", "default", "extends", "super"]);
       for (const f of this.fnList) {
-        if (f.owner) continue;
+        if (f.owner || f.node._decl) continue; // a generic function is several ones, for the types of this program
         let alias = sanitize(f.node.name);
         if (reserved.has(alias) || !alias) alias = alias + "Hattele";
         parts.push(`export { ${f.jsName} as ${alias} };`);
