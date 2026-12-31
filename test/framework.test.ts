@@ -382,7 +382,7 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
     }
   }, 300000);
 
-  test("web build emits the reactive runtime into a single-file app", () => {
+  test("web build emits the reactive runtime the app uses into a single-file app", () => {
     const dir = mkdtempSync(join(tmpdir(), "hattele-fw-build-"));
     try {
       const out = join(dir, "ui_framework.html");
@@ -390,7 +390,7 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
       expect(r.status, r.stderr + r.stdout).toBe(0);
       const html = readFileSync(out, "utf8");
       expect(html).toContain('<div id="app"></div>');
-      for (const sym of ["__signal", "__each_keyed", "__router", "__scoped", "__query_json", "__hydrate", "data-ht-style"]) {
+      for (const sym of ["__state", "__each_keyed", "__router", "__scoped", "__query_json", "__hydrate", "data-ht-style"]) {
         expect(html).toContain(sym);
       }
     } finally { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
