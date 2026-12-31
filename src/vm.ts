@@ -13,6 +13,7 @@ import { createRequire } from "node:module";
 import * as childProcess from "node:child_process";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { INT_RANGES } from "./checker.ts";
+import { lineText } from "./parser.ts";
 import { closureArgs } from "./types.ts";
 
 /** Why a program has stopped, and where. */
@@ -30,7 +31,7 @@ export interface RunOptions {
   maxSteps?: number;
   onOut?: (s: string) => void;
   onErr?: (s: string) => void;
-  onStep?: (info: { fn: string; line: number; frame: any }) => void;
+  onStep?: (info: { fn: string; line: number; file?: string; frame: any }) => void;
   denyNet?: boolean;
   denyFs?: boolean;
   denyFsWrite?: boolean;
@@ -440,7 +441,7 @@ export class VM {
 
   trap(msg: string, fn: CompiledFn, ip: number): never {
     const line = fn.lines?.[ip];
-    const where = line ? ` (in ${fn.name}, line ${line})` : ` (in ${fn.name})`;
+    const where = line ? ` (in ${fn.name}, ${lineText({ line, file: fn.file })})` : ` (in ${fn.name})`;
     throw new VmTrap(msg, line, where);
   }
 
@@ -466,7 +467,7 @@ export class VM {
             const ln = fn.lines?.[ip] ?? 0;
             if (ln !== this._dbgLine) {
               this._dbgLine = ln;
-              this.opts.onStep({ fn: fn.name, line: ln, frame });
+              this.opts.onStep({ fn: fn.name, line: ln, file: fn.file, frame });
             }
           }
           const op = code[ip++];
@@ -1194,7 +1195,7 @@ export function serializeBundle(bundle: Bundle): string {
     release: bundle.release,
     source: bundle.source,
     functions: bundle.functions.map((f) => ({
-      name: f.name, idx: f.idx, params: f.params, locals: f.locals,
+      name: f.name, file: f.file, idx: f.idx, params: f.params, locals: f.locals,
       code: f.code, consts: f.consts.map(pack), lines: f.lines, upCount: f.upCount,
       contractRequires: f.contractRequires, contractEnsures: f.contractEnsures,
       isMain: f.isMain,

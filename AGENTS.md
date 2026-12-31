@@ -134,6 +134,7 @@ Agent programmatic access (prefer these over scraping stderr):
 |---|---|
 | `src/lexer.ts` | single-pass lexer, interned symbols |
 | `src/parser.ts` | recursive-descent + Pratt parser, contracts syntax |
+| `src/load.ts` | reads the files of a program and their modules into one tree |
 | `src/types.ts` | type engine: infers and checks every type, binds each call to its function |
 | `src/signatures.ts`, `src/patterns.ts` | types of all built-ins; exhaustiveness of `match` |
 | `src/codes.ts` | the stable diagnostic codes |
@@ -154,6 +155,7 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/formatter.ts` | idempotent AST printer |
 | `src/cli.ts` | CLI + `serve` daemon + MCP tools, resources and prompts |
 | `src/mcp.ts` | MCP protocol: versions, stdio and HTTP transports |
+| `src/lsp.ts` | the server for editors: messages, hover, definitions and completion for all files of a program |
 | `examples/*.ht` | runnable examples (keep VM/native parity for all examples; ui_framework runs headless on VM/native/AOT, ui_app needs `--target web`) |
 | `test/*.test.ts` | suites incl. native parity + MCP protocol; `rust.test.ts` runs random programs against `rustc` |
 | `docs/SPEC.md`, `docs/AGENT.md` | language spec, daemon protocol |

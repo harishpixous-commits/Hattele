@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { DIAGNOSTIC_CODES } from "../src/codes.ts";
@@ -303,6 +301,10 @@ describe("programs that make sense run", () => {
   test("messages about a generic function are said once, with the types that they are about", () => {
     const said = (src: string) => { const r = compileSource(src); return [...r.diagnostics.map((d) => `${d.line} ${d.msg}`), ...r.obligations.map((o) => `${o.line} ${o.status} ${o.kind}: ${o.msg}`)]; };
     expect(said(`fn dup<T>(x: T) -> Vec<T> { let a = x; let b = x; vec![a, b] }\nfn main() { let v = dup(1); let w = dup("a"); println!("{} {}", len(v), len(w)); }`)).toEqual(["1 use of moved value: x (in `dup` called with `str`)"]);
+    // what nobody calls can still be called with a number
+    expect(said(`fn dup<T: Copy>(x: T) -> (T, Option<T>) { (x, Some(x)) }\nfn pair(x) { let y = x; (x, y) }\nfn eat<T>(v: Vec<T>) { let _a = v; let _b = v; }\nfn main() { }`)).toEqual(["3 use of moved value: v"]);
+    // also when nobody calls the function that calls it
+    expect(said(`fn dup<T>(x: T) -> (T, T) { (x, x) }\nfn unused<T>(_x: T) { dup(1); dup("a"); }\nfn main() { }`)).toEqual(["1 use of moved value: x (in `dup` called with `str`)"]);
     // the same for all of them
     expect(said(`fn dup<T>(x: T) -> i64 { let unused = 1; let a = x; let b = x; 1 }\nfn main() { println!("{}", dup("a") + dup(vec![1])); }`)).toEqual(["1 use of moved value: x", "1 unused variable unused", "1 unused variable a", "1 unused variable b", "2 unknown overflow: `+` result may overflow i64"]);
     expect(said(`fn add(a, b) { a + b }\nfn at<T>(v: Vec<T>, i: i64) -> T { v[i] }\nfn main() { println!("{} {} {} {}", add(1, 2), add(1.5, 2.5), at(vec![1], 0), at(vec!["a"], 0)); }`))
@@ -321,18 +323,6 @@ describe("programs that make sense run", () => {
     ]);
   });
 });
-
-test("a syntax error names the file, the line and the column", () => {
-  const dir = mkdtempSync(join(tmpdir(), "hattele-syntax-"));
-  try {
-    writeFileSync(join(dir, "a.ht"), "mod b;\nfn main() { }\n");
-    writeFileSync(join(dir, "b.ht"), "fn f() {\n    let x = (1;\n}\n");
-    const run = (...args: string[]) => spawnSync(process.execPath, ["run", join(import.meta.dir, "..", "src", "cli.ts"), ...args, "a.ht"], { encoding: "utf8", cwd: dir });
-    const r = run("run");
-    expect([r.status, r.stderr.trim()]).toEqual([1, "b.ht:2:15: error: expected ')' but found ';'"]);
-    expect(JSON.parse(run("check", "--json").stdout).parseError).toEqual({ msg: "expected ')' but found ';'", line: 2, col: 15, file: "b.ht" });
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-}, 30000);
 
 test("every diagnostic code is listed and documented", () => {
   const root = join(import.meta.dir, ".."), read = (f: string) => readFileSync(join(root, f), "utf8");

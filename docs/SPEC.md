@@ -327,8 +327,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
   a `Bool` as 0 or 1. An integer outside ±(2⁵³−1) in a column is an `Err`: it is never rounded.
   Native programs (`--aot`) have no SQLite and trap with a clear error.
 - AOT native backend: `hattele build --target rust` emits a single-file Rust program
-  (erased-value runtime + one Rust fn per Hattele fn; `serve` implemented with
-  std networking, single-threaded accept loop). `hattele build --aot` compiles it
+  (a runtime + one Rust fn per Hattele fn and set of types it is called with;
+  `serve` uses the networking of `std`). `hattele build --aot` compiles it
   with `rustc` (auto-detects the GNU toolchain on Windows) to a small native binary
   (measured ~5 MB, ms startup). The Rust prelude is compiled once into a cached
   rlib (`~/.hattele/cache/aot`, override with `HATTELE_CACHE` or `HATTELE_AOT_CACHE`) and programs
@@ -435,7 +435,9 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   subprocesses, `--json` for structured results); exit 1 if any fail.
 - `doc <file> [-o out.html]`: generates HTML API documentation from signatures/contracts.
 - `lsp`: Language Server (diagnostics incl. failed obligations, hover types,
-  go-to-definition, document symbols, completion) over stdio Content-Length framing.
+  go-to-definition, document symbols, completion) over stdio Content-Length framing. It sees
+  the whole program that a document belongs to: the project around it, or its own modules, with
+  the text that is not saved yet.
 - Sandbox & limits: `--sandbox` denies network, process execution, and filesystem
   writes; granular `--deny-net/--deny-fs/--deny-fs-write/--deny-exec`;
   `--max-steps N`, `--timeout-ms N`, `--max-memory <bytes|KB|MB>` bound VM execution
@@ -593,7 +595,7 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     under WASI as the host allows. Browser JS library builds
     (`--target browser`) remain the frontend path.
   - `hattele test --coverage [--json]`: VM line coverage from executed
-    bytecode lines (percent + covered/total + uncovered `fn:line` list;
+    bytecode lines (percent + covered/total + the uncovered lines with their function and module;
     `--native` coverage is reported as unsupported and falls back to VM
     accounting).
   - Packages: deps may be version-pinned (`path@x.y.z`, validated by
@@ -633,13 +635,14 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     (proved/failed/unknown), not machine-code proof.
 - `schema`: prints the machine-readable language schema (commands, builtins,
   types, effects, smart-memory APIs, harness, diagnostic codes) as JSON for agent tooling.
-- `fix <file>`: auto-fixes `unused-variable` (rename to `_name`) and
-  `missing-effect` diagnostics in place, reverting if the result won't compile.
+- `fix <file>`: auto-fixes `unused-variable` (rename to `_name`, in the pattern of a struct
+  `name: _name`) and `missing-effect` where they are, also in modules. When the program would have
+  more errors than before, nothing is changed.
 - Browser target: `build --target browser` emits an ES module (library exports,
   lazy host imports, no static Node imports) loadable in browsers/frontends.
 - JavaScript output holds the part of the runtime that the program uses and nothing else:
   a hello world has 4.5 KB, and no module of Node or Bun is loaded that the program does not need.
-- `debug <file>`: interactive VM debugger — `break <line>`, `step`, `print`/`locals`,
+- `debug <file>`: interactive VM debugger — `break [file:]<line>`, `step`, `print`/`locals`,
   `continue`, `quit`; pauses at the entry point, prompts per breakpoint.
 - `fuzz <file> [--runs N] [--seed N]`: deterministic mutation fuzzer over
   `fn fuzz_case(x: str) -> ...` (seeds = program string literals + defaults,
@@ -672,7 +675,9 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 ## 7. Diagnostics
 
 `file:line:col: error[code]: message`, or `diagnostics` in `--json`. A program with an error is
-never run or built. The codes are stable; `hattele schema` lists them too:
+never run or built. A mistake in a module is shown with the file of the module, seen from the current
+directory, and so are proofs, run-time errors (`in f, line 4 of b.ht`), coverage and source maps.
+The codes are stable; `hattele schema` lists them too:
 
 - names: `unknown-name unknown-function unknown-field unknown-method unknown-variant unknown-struct unknown-type unknown-trait unknown-macro unknown-edition ambiguous-variant duplicate-definition`
 - types: `type-mismatch return-type branch-type cond-type operand-type arity index-type invalid-cast deref not-callable not-iterable try-type await-non-future break-value builtin-value if-without-else uninitialised format assert-type prove-type contract-type ghost-type`

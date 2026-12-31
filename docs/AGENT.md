@@ -24,18 +24,20 @@ hattele serve        # or: bun run src/cli.ts serve
 | `disasm` | `{source}` | `{disassembly}` |
 | `symbols` | `{source}` | `{functions, structs, enums, consts}` |
 
-Errors at the protocol level: `{id, ok: false, error}`.
+`source` is the text of a whole program, `path` the first file of one: its modules (`mod name;`) are read
+too, except by `format`, which takes one file. Errors at the protocol level: `{id, ok: false, error}`.
 
 ## Semantics an agent should rely on
 
-- `cache` is keyed by SHA-256 of source (+ release flag). Repeat compiles of the
+- `cache` is keyed by SHA-256 of the text of all files (+ release flag). Repeat compiles of the
   same text return `cached: true`.
 - `ok: false` from `run` with `error: "verification failed"` means a *failed*
   obligation (proved false by interval analysis) — fix the code or the contract;
   pass `lenient: true` only to run anyway.
 - Obligation `status` ∈ `proved | failed | unknown`. `unknown` runs fine and is
   checked again at runtime in debug builds (contracts/`prove!` traps).
-- Diagnostics carry stable `code` strings (see SPEC §7), `line`, `column`, `severity`.
+- Diagnostics carry stable `code` strings (see SPEC §7), `line`, `column`, `severity`. They and
+  the obligations have a `file` when the place is in a module.
 - Programs read stdin lines via `input()`; provide them in `run.input`.
   Program arguments are `args()` / the `run.args` array.
 
@@ -56,7 +58,7 @@ ships that as `.mcp.json`, `.cursor/mcp.json` and `.vscode/mcp.json`.
 
 Tools: `hattele_check`, `hattele_verify`, `hattele_run`, `hattele_harness`,
 `hattele_format`, `hattele_disasm`, `hattele_symbols`, `hattele_repl`. A program is
-passed as `source` (or `path` over stdio). Resources: `hattele://schema`,
+passed as `source` (or over stdio as `path`, with its modules). Resources: `hattele://schema`,
 `hattele://spec`, `hattele://examples`, `hattele://version`. Prompts:
 `hattele-verified-fn`, `hattele-webapp`, `hattele-fix-failures`. A run is stopped
 after 30 seconds unless `timeoutMs` says otherwise. `--sandbox` denies network,

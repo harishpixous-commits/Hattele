@@ -9,18 +9,20 @@
 import { createHash } from "node:crypto";
 import { verifyFlow } from "./flow.ts";
 import { checkMutRefs } from "./lower.ts";
+import { lineText, placeOf } from "./parser.ts";
 import { foundType, I64_MAX, I64_MIN, INT_RANGES, TypeEngine, type Interval } from "./types.ts";
 
 export { I64_MAX, I64_MIN, INT_RANGES, type Interval };
 
-export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; pos: number; code?: string }
+/** `file`: where it is, when that is not the first file of the program. */
+export interface Diag { level: "error" | "warning"; msg: string; line: number; col: number; file?: string; pos: number; code?: string }
 // Bump when verification logic changes: cached obligations are keyed by this
 // version so a verifier fix is never masked by stale "proved" entries.
 export const VERIFY_CACHE_VERSION = 9;
 
 /** Answers of the verifier for functions that come up again; a `Map` will do. `ms` is what the answer took. */
 export interface Proofs { get(key: string): Obligation[] | undefined; set(key: string, answers: Obligation[], ms: number): unknown }
-export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; status: "proved" | "failed" | "unknown" }
+export interface Obligation { kind: string; fn: string; msg: string; line: number; col: number; file?: string; status: "proved" | "failed" | "unknown" }
 
 export const INT_FAMILY = new Set(["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "int"]);
 export const FLOAT_FAMILY = new Set(["f32", "f64", "float"]);
@@ -106,10 +108,6 @@ export function substType(t: string, map: Map<string, string>): string {
 }
 
 interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string; async?: boolean }
-/** A type of this pass that leaves a part open. */
-const OPEN = /\bunknown\b|\b(?:Option|Result|Vec|Map|HashSet|Chan|Thread)\b(?!<)/;
-/** The type of the variable that `at` makes: what this pass found, or else what the type engine wrote on `at`. */
-const known = (ty: string, at: any): string => OPEN.test(ty) && at._vt && at._vt !== "unknown" ? at._vt : ty;
 interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any; tainted?: boolean; secret?: boolean }
 
 /** The type engine decides these. The older pass below stays for moves, borrows, effects, taint and integer ranges. */
@@ -133,6 +131,10 @@ export class Checker {
   verifyCache?: Proofs;
   private _registryFp: string | null = null;
   private typed = false;
+  /** A type of this pass that leaves something open: a part that it does not know, or a type parameter. */
+  private open!: RegExp;
+  /** Nothing calls the function that is being checked. */
+  private dead = false;
   private _deferVerify = false;
   private _verifyOnly = false;
   constructor(public program: any, opts?: { verifyCache?: Proofs; deferVerify?: boolean }) {
@@ -180,19 +182,19 @@ export class Checker {
     if (this._deferVerify && !this._verifyOnly) return;
     if (!this.verifyCache || !node.body) { this.verifyFn(node, owner); return; }
     const key = createHash("sha256").update(`${VERIFY_CACHE_VERSION} ${this.registryFingerprint()} ${owner}\n${proofText(node)}`).digest("base64");
-    // Lines are stored relative to the function so edits above it keep the entry valid.
-    const hit = this.verifyCache.get(key), line = node.sp?.line ?? 0;
-    if (hit) { for (const o of hit) this.obligations.push({ ...o, line: o.line + line }); return; }
+    // Lines are stored relative to the function so edits above it keep the entry valid, also in another file.
+    const hit = this.verifyCache.get(key), line = node.sp?.line ?? 0, file = node.sp?.file;
+    if (hit) { for (const o of hit) this.obligations.push(file === undefined ? { ...o, line: o.line + line } : { ...o, line: o.line + line, file }); return; }
     const before = this.obligations.length, t0 = performance.now();
     this.verifyFn(node, owner);
-    this.verifyCache.set(key, this.obligations.slice(before).map((o) => ({ ...o, line: o.line - line })), performance.now() - t0);
+    this.verifyCache.set(key, this.obligations.slice(before).map(({ file: _, ...o }) => ({ ...o, line: o.line - line })), performance.now() - t0);
   }
 
   error(msg: string, sp: any, code?: string) { this.say("error", msg, sp, code); }
   warn(msg: string, sp: any, code?: string) { this.say("warning", msg, sp, code); }
   private say(level: Diag["level"], msg: string, sp: any, code?: string) {
     if (this.typed && TYPE_CODES.has(code ?? "")) return;
-    this.diags.push({ level, msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0, code });
+    this.diags.push({ level, msg, ...placeOf(sp), pos: sp?.s ?? 0, code });
   }
 
   private sigs = new Map<any, Sig>();
@@ -225,6 +227,10 @@ export class Checker {
         this.diags.push({ level: "warning", msg: `unknown language edition ${m[1]} (this compiler implements edition 2026)`, line: 1, col: 1, pos: 0, code: "unknown-edition" });
       }
     }
+    const params = new Set<string>();
+    const collectParams = (items: any[]) => { for (const it of items) { for (const g of it.generics ?? []) params.add(g); collectParams(it.items ?? []); } };
+    collectParams(prog.items);
+    this.open = new RegExp(`\\b(?:${["unknown", ...params].join("|")})\\b|\\b(?:Option|Result|Vec|Map|HashSet|Chan|Thread)\\b(?!<)`);
     // aliases & consts first (order-independent-ish two passes)
     for (const item of prog.items) {
       if (item.k === "typealias") this.aliases.set(item.name, typeStr(item.aliased));
@@ -374,7 +380,7 @@ export class Checker {
       // `1 / 0` is wrong even if nothing uses the constant
       if (item.value.k !== "lit") this.verifyFn({ k: "fn", name: item.name, params: [], body: item.value, sp: item.sp }, "");
     }
-    this.answer((f) => this.checkFn(f.node, f.owner));
+    this.answer((f) => { this.dead = !!f.dead; this.checkFn(f.node, f.owner); });
     if (!this._deferVerify) this.verifyNeverPanics();
     this.computeEffects();
     this.enforceEffects();
@@ -577,6 +583,9 @@ export class Checker {
     return this.structs.get(owner ?? "")?.node?.generics ?? this.enumGenerics.get(owner ?? "") ?? [];
   }
 
+  /** The type of the variable that `at` makes: what this pass found, or else what the type engine wrote on `at`. */
+  private known(ty: string, at: any): string { return this.open.test(ty) && at._vt && at._vt !== "unknown" ? at._vt : ty; }
+
   isCopyType(ty: string): boolean {
     const t = ty.trim();
     if (t.startsWith("&mut")) return false;
@@ -595,7 +604,8 @@ export class Checker {
   markMoved(node: any, scopes: Map<string, VarInfo>[]) {
     if (!node || node.k !== "name") return;
     const v = this.lookup(scopes, node.name);
-    if (v && !this.isCopyType(v.ty)) v.moved = true;
+    // a function that nobody calls has open types; calls with a type that moves get their own check
+    if (v && !this.isCopyType(this.dead ? v.ty.replace(/\bunknown\b/g, "i64") : v.ty)) v.moved = true;
   }
   cloneScopes(scopes: Map<string, VarInfo>[]): Map<string, VarInfo>[] {
     return scopes.map((m) => { const n = new Map<string, VarInfo>(); for (const [k, v] of m) n.set(k, { ...v }); return n; });
@@ -632,7 +642,7 @@ export class Checker {
   bindPattern(pat: any, ty: string, scopes: Map<string, VarInfo>[], sp: any, tainted = false) {
     const scope = scopes[scopes.length - 1];
     switch (pat.k) {
-      case "pname": scope.set(pat.name, { ty: known(ty, pat), mut: !!pat.mut, sp: pat.sp, tainted }); break;
+      case "pname": scope.set(pat.name, { ty: this.known(ty, pat), mut: !!pat.mut, sp: pat.sp, tainted }); break;
       case "pwild": break;
       case "pref": this.bindPattern(pat.inner, ty.replace(/^&mut\s|^&/, ""), scopes, sp, tainted); break;
       case "ptuple": {
@@ -665,7 +675,7 @@ export class Checker {
         // unit-variant patterns (None, Ok handled above) don't bind; others bind,
         // unless the name is a known unit variant of some enum and capitalized.
         if (found && /^[A-Z]/.test(pat.name) && (found.def.fields?.length ?? 0) === 0) break;
-        scope.set(pat.name, { ty: known(ty, pat), mut: false, sp: pat.sp, tainted });
+        scope.set(pat.name, { ty: this.known(ty, pat), mut: false, sp: pat.sp, tainted });
         break;
       }
       case "plit": case "prange": break;
@@ -852,7 +862,7 @@ export class Checker {
       }
       case "closure": {
         const sc = new Map<string, VarInfo>();
-        for (const p of e.params) sc.set(p.name, { ty: known(p.ty ? typeStr(p.ty) : "unknown", p), mut: false });
+        for (const p of e.params) sc.set(p.name, { ty: this.known(p.ty ? typeStr(p.ty) : "unknown", p), mut: false });
         scopes.push(sc);
         ty = e.body.k === "block" ? this.inferBlock(e.body, "unknown", scopes, ctx) : this.infer(e.body, "unknown", scopes, ctx);
         scopes.pop();
@@ -912,7 +922,7 @@ export class Checker {
       default: ty = "unknown";
     }
     // the type engine knows more, also what a type parameter stands for
-    e._ty = (OPEN.test(ty) || ctx.generics?.includes(ty) ? foundType(e) : null) ?? ty;
+    e._ty = (this.open.test(ty) ? foundType(e) : null) ?? ty;
     return ty;
   }
 
@@ -1101,7 +1111,7 @@ export class Checker {
     if (f.k === "closure") {
       const argTys = e.args.map((a: any) => { const t = this.infer(a, "unknown", scopes, ctx); this.markMoved(a, scopes); return t; });
       const sc = new Map<string, VarInfo>();
-      f.params.forEach((p: any, i: number) => sc.set(p.name, { ty: known(p.ty ? typeStr(p.ty) : argTys[i] ?? "unknown", p), mut: false }));
+      f.params.forEach((p: any, i: number) => sc.set(p.name, { ty: this.known(p.ty ? typeStr(p.ty) : argTys[i] ?? "unknown", p), mut: false }));
       scopes.push(sc);
       const bt = f.body.k === "block" ? this.inferBlock(f.body, "unknown", scopes, ctx) : this.infer(f.body, "unknown", scopes, ctx);
       scopes.pop();
@@ -1547,7 +1557,7 @@ export class Checker {
   inferLambdaWith(closure: any, paramTys: string[], scopes: Map<string, VarInfo>[], ctx: any): string {
     if (closure.k !== "closure") { this.infer(closure, "unknown", scopes, ctx); return "unknown"; }
     const sc = new Map<string, VarInfo>();
-    closure.params.forEach((p: any, i: number) => sc.set(p.name, { ty: known(p.ty ? typeStr(p.ty) : paramTys[i] ?? "unknown", p), mut: false }));
+    closure.params.forEach((p: any, i: number) => sc.set(p.name, { ty: this.known(p.ty ? typeStr(p.ty) : paramTys[i] ?? "unknown", p), mut: false }));
     scopes.push(sc);
     const bt = closure.body.k === "block" ? this.inferBlock(closure.body, "unknown", scopes, ctx) : this.infer(closure.body, "unknown", scopes, ctx);
     scopes.pop();
@@ -2073,7 +2083,7 @@ export class Checker {
     const crateTotal = (this.program.crateAttrs ?? []).some((a: string) => a.includes("total"));
     const total = attrs.some((a: string) => a === "total" || a.startsWith("total")) || crateTotal;
     const add = (kind: string, msg: string, sp: any, status: Obligation["status"]) => {
-      this.obligations.push({ kind, fn: fnName, msg, line: sp?.line ?? 1, col: sp?.col ?? 1, status });
+      this.obligations.push({ kind, fn: fnName, msg, ...placeOf(sp), status });
     };
     if (node.body) verifyFlow(this, node, { total, add });
   }
@@ -2096,7 +2106,7 @@ export class Checker {
       if (own) return own;
       own = { why: null, calls: new Set() };
       seen.set(node, own);
-      const may = (why: string, sp: any) => { own.why ??= `${why} (line ${sp?.line ?? node.sp?.line ?? 1})`; };
+      const may = (why: string, sp: any) => { own.why ??= `${why} (${lineText(sp ?? node.sp ?? {})})`; };
       const add = (kind: string, msg: string, sp: any, status: Obligation["status"]) => { if (status !== "proved" && kind !== "termination") may(msg, sp); };
       if (node.body) verifyFlow(this, node, { total: false, add, stops: { may, calls: (f) => own.calls.add(f) } });
       return own;
@@ -2110,7 +2120,7 @@ export class Checker {
         if (own.why) { why = f === node ? own.why : `it runs \`${f.name}\`, and there ${own.why}`; break; }
         for (const g of own.calls) runs.add(g);
       }
-      this.obligations.push({ kind: "never-panics", fn: node.name, msg: why ? `may panic: ${why}` : "function provably does not panic", line: node.sp?.line ?? 1, col: node.sp?.col ?? 1, status: why ? "unknown" : "proved" });
+      this.obligations.push({ kind: "never-panics", fn: node.name, msg: why ? `may panic: ${why}` : "function provably does not panic", ...placeOf(node.sp), status: why ? "unknown" : "proved" });
     });
   }
 

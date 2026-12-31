@@ -22,6 +22,8 @@ function build(name: string, source: string, ...flags: string[]) {
 }
 /** The text of a failure is not Rust's, but where it happens is. */
 const ending = (text: string) => plain(text).replace(/error: [^\n]*\n$/, "error");
+/** `{:?}` shows a tuple as a list here. */
+const lists = (text: string) => text.replace(/\(/g, "[").replace(/\)/g, "]");
 
 describe("the same as in Rust", () => {
   test("expressions: precedence, widths, casts, shifts, methods of numbers", async () => {
@@ -61,8 +63,8 @@ describe("the same as in Rust", () => {
       rust = build(`p${seed}_${round}`, src);
       if (!rust.errors) break;
       for (const m of rust.errors.matchAll(/\.rs:(\d+):\d+: error/g)) {
-        const h = lines.slice(0, +m[1]).reverse().find((l) => l.startsWith("fn "))?.match(/^fn h(\d+)\(/);
-        if (h) skip.add(+h[1]);
+        const f = lines.slice(0, +m[1]).reverse().find((l) => l.startsWith("fn "))?.match(/^fn ([hq])(\d+)\b/);
+        if (f) skip.add(f[1] === "h" ? +f[2] : -1 - +f[2]);
       }
       if (skip.size === before) throw new Error(rust.errors);
     }
@@ -71,10 +73,8 @@ describe("the same as in Rust", () => {
     const mine = fuzzProgram(seed, { functions, traps, skip }), res = compileSource(mine), release = compileSource(mine, { release: true });
     expect(res.diagnostics.filter((d) => d.level === "error")).toEqual([]);
     for (let i = 0; i < functions; i++) {
-      const args = [String(i)], want = `${i} ${rust.run(...args)}`;
-      expect(`${i} ${ending(outcome(res, args))}`).toBe(want);
-      expect(`${i} ${ending(outcome(release, args, true))}`).toBe(want);
-      expect(`${i} ${ending(await jsOutcome(res, args))}`).toBe(want);
+      const args = [String(i)], want = `${i} ${lists(rust.run(...args))}`;
+      for (const text of [outcome(res, args), outcome(release, args, true), await jsOutcome(res, args)]) expect(`${i} ${lists(ending(text))}`).toBe(want);
     }
   }, 120000);
 });

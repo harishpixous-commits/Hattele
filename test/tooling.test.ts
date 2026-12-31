@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { compileSource } from "../src/cli.ts";
 import { transpile } from "../src/transpiler.ts";
 import { checkSource, runSource } from "./helpers.ts";
@@ -280,46 +281,72 @@ describe("hattele doc + add", () => {
   });
 });
 
+/** Starts the language server; `ask` waits for an answer, `next` for the next message about a file. */
+function editor() {
+  const proc = Bun.spawn([process.execPath, "run", CLI, "lsp"], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  const reader = proc.stdout.getReader();
+  let buf = Buffer.alloc(0), id = 0;
+  const send = async (method: string, params: any, id?: number) => {
+    const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    proc.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
+    proc.stdin.write(body);
+    await proc.stdin.flush();
+  };
+  const read = async (): Promise<any> => {
+    for (;;) {
+      const end = buf.indexOf("\r\n\r\n"), length = end < 0 ? null : buf.subarray(0, end).toString().match(/Content-Length: (\d+)/);
+      if (length && buf.length >= end + 4 + +length[1]) {
+        const body = buf.subarray(end + 4, end + 4 + +length[1]).toString("utf8");
+        buf = buf.subarray(end + 4 + +length[1]);
+        return JSON.parse(body);
+      }
+      const { value, done } = await reader.read();
+      if (done) throw new Error("lsp closed stdout");
+      buf = Buffer.concat([buf, value]);
+    }
+  };
+  const ask = async (method: string, params: any) => { const mine = ++id; await send(method, params, mine); for (;;) { const msg = await read(); if (msg.id === mine) return msg.result; } };
+  /** What the editor shows after `version` of the text: messages by file. */
+  const edit = async (uri: string, version: number, text: string) => {
+    if (version === 1) await send("textDocument/didOpen", { textDocument: { uri, languageId: "hattele", version, text } });
+    else await send("textDocument/didChange", { textDocument: { uri, version }, contentChanges: [{ text }] });
+    const mine = ++id, shown = new Map<string, any[]>();
+    await send("shutdown", null, mine); // everything before its answer is about the change
+    for (;;) { const msg = await read(); if (msg.id === mine) return shown; expect(msg.method).toBe("textDocument/publishDiagnostics"); shown.set(msg.params.uri, msg.params.diagnostics); }
+  };
+  return { proc, send, ask, edit };
+}
+
 describe("LSP server", () => {
+  test("a document belongs to a program: messages and definitions in the right file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hattele-lsp-")), { proc, ask, edit, send } = editor();
+    const uri = (name: string) => pathToFileURL(join(dir, name)).href, write = (name: string, text: string) => writeFileSync(join(dir, name), text);
+    const main = "mod part;\nmod other;\nfn main() { println!(\"{}\", part::twice(2)); }", part = "\npub fn twice(n: i64) -> i64 {\n  let two = other::add(1, 1);\n  n * two\n}";
+    write("main.ht", main);
+    write("part.ht", "pub fn twice(_n: i64) -> i64 { \"no\" }");
+    write("other.ht", "// adds\npub fn add(a: i64, b: i64) -> i64 { a + b }");
+    const said = (shown: Map<string, any[]>) => [...shown].map(([of, all]) => [of.slice(of.lastIndexOf("/") + 1), ...all.map((d) => `${d.range.start.line}:${d.range.start.character} ${d.code}`)].join(" ")).sort();
+    try {
+      await ask("initialize", {});
+      // an error in a file that is not open
+      expect(said(await edit(uri("main.ht"), 1, main))).toEqual(["main.ht", "part.ht 0:31 return-type"]);
+      // the text in the editor counts, and a module knows its neighbours
+      expect(said(await edit(uri("part.ht"), 1, part))).toEqual(["part.ht"]);
+      expect(said(await edit(uri("part.ht"), 2, part.replace("add(1, 1)", "sub(1, 1)")))).toEqual(["part.ht 2:12 unknown-function"]);
+      expect(said(await edit(uri("part.ht"), 3, part))).toEqual(["part.ht"]);
+      const at = (needle: string) => { const lines = part.slice(0, part.lastIndexOf(needle)).split("\n"); return { textDocument: { uri: uri("part.ht") }, position: { line: lines.length - 1, character: lines.at(-1)!.length } }; };
+      const place = async (needle: string) => { const { uri: of, range } = await ask("textDocument/definition", at(needle)); return `${of.slice(of.lastIndexOf("/") + 1)} ${range.start.line}:${range.start.character}`; };
+      expect([await place("add("), await place("two"), await place("n *")]).toEqual(["other.ht 1:4", "part.ht 2:6", "part.ht 1:13"]);
+      expect((await ask("textDocument/hover", at("add("))).contents.value).toBe("fn add(a: i64, b: i64) -> i64");
+      expect((await ask("textDocument/documentSymbol", at("n *"))).map((x: any) => x.name)).toEqual(["twice"]);
+      expect(said(await edit(uri("part.ht"), 4, "pub fn twice("))).toEqual(["part.ht 0:13 parse-error"]);
+      await send("exit", null);
+      expect(await proc.exited).toBe(0);
+    } finally { proc.kill(); rmSync(dir, { recursive: true, force: true }); }
+  }, 30000);
+
   test("initialize/diagnostics/hover/definition/completion/shutdown", async () => {
-    const proc = Bun.spawn([process.execPath, "run", CLI, "lsp"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-    const enc = new TextEncoder();
-    const reader = proc.stdout.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    const send = async (obj: any) => {
-      const body = enc.encode(JSON.stringify(obj));
-      proc.stdin.write(enc.encode(`Content-Length: ${body.length}\r\n\r\n`));
-      proc.stdin.write(body);
-      await proc.stdin.flush();
-    };
-    const readMsg = async (): Promise<any> => {
-      while (true) {
-        const headerEnd = buf.indexOf("\r\n\r\n");
-        if (headerEnd >= 0) {
-          const header = buf.slice(0, headerEnd);
-          const m = header.match(/Content-Length:\s*(\d+)/i);
-          if (m) {
-            const len = parseInt(m[1], 10);
-            const start = headerEnd + 4;
-            if (buf.length >= start + len) {
-              const body = buf.slice(start, start + len);
-              buf = buf.slice(start + len);
-              return JSON.parse(body);
-            }
-          }
-        }
-        const { value, done } = await reader.read();
-        if (done) throw new Error("lsp closed stdout");
-        buf += dec.decode(value);
-      }
-    };
-    const nextWithId = async (id: number) => {
-      for (;;) {
-        const msg = await readMsg();
-        if (msg.id === id) return msg;
-      }
-    };
+    const { proc, ask, edit, send } = editor();
     const posOf = (text: string, needle: string, occurrence = 0) => {
       let idx = -1;
       for (let i = 0; i <= occurrence; i++) idx = text.indexOf(needle, idx + 1);
@@ -328,55 +355,33 @@ describe("LSP server", () => {
       return { line: lines.length - 1, character: lines[lines.length - 1].length };
     };
     try {
-      await send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { processId: null, rootUri: null, capabilities: {} } });
-      const init = await nextWithId(1);
-      expect(init.result.capabilities.hoverProvider).toBe(true);
-      expect(init.result.serverInfo.name).toBe("hattele-lsp");
+      const init = await ask("initialize", { processId: null, rootUri: null, capabilities: {} });
+      expect(init.capabilities.hoverProvider).toBe(true);
+      expect(init.serverInfo.name).toBe("hattele-lsp");
 
       const text = `fn add(a: i64) -> i64 { a + 1 }\nfn main() { let y = add(2); println!("{}", y); }`;
-      const uri = "file:///tmp/lsp-test.ht";
-      await send({ jsonrpc: "2.0", method: "textDocument/didOpen", params: { textDocument: { uri, languageId: "hattele", version: 1, text } } });
-      // first message should be publishDiagnostics (empty for valid code)
-      const notif = await readMsg();
-      expect(notif.method).toBe("textDocument/publishDiagnostics");
-      expect(notif.params.diagnostics).toEqual([]);
-
-      await send({ jsonrpc: "2.0", method: "textDocument/didChange", params: { textDocument: { uri, version: 2 }, contentChanges: [{ text: text.replace("add(2)", "nope(2)") }] } });
-      const notif2 = await readMsg();
-      expect(notif2.method).toBe("textDocument/publishDiagnostics");
-      expect(notif2.params.diagnostics.length).toBeGreaterThan(0);
-      expect(notif2.params.diagnostics[0].severity).toBe(1);
-
-      await send({ jsonrpc: "2.0", method: "textDocument/didChange", params: { textDocument: { uri, version: 3 }, contentChanges: [{ text }] } });
-      await readMsg(); // diagnostics for restored text
-
-      const yPos = posOf(text, "y)", 0);
-      await send({ jsonrpc: "2.0", id: 2, method: "textDocument/hover", params: { textDocument: { uri }, position: yPos } });
-      const hover = await nextWithId(2);
-      expect(hover.result.contents.value).toBe("y: i64");
+      const uri = "file:///tmp/lsp-test.ht", at = (text: string, needle: string, of = uri) => ({ textDocument: { uri: of }, position: posOf(text, needle) });
+      expect([...await edit(uri, 1, text)]).toEqual([[uri, []]]);
+      const wrong = (await edit(uri, 2, text.replace("add(2)", "nope(2)"))).get(uri)!;
+      expect(wrong[0].severity).toBe(1);
+      expect([...await edit(uri, 3, text)]).toEqual([[uri, []]]);
+      expect((await ask("textDocument/hover", at(text, "y)"))).contents.value).toBe("y: i64");
 
       // in a generic function there is an answer for each set of its types
       const generic = `fn two<T>(x: T) -> Vec<T> { vec![x] }\nfn main() { println!("{:?} {:?}", two(1), two("a")); }`, uri2 = "file:///tmp/lsp-test-2.ht";
-      await send({ jsonrpc: "2.0", method: "textDocument/didOpen", params: { textDocument: { uri: uri2, languageId: "hattele", version: 1, text: generic } } });
-      expect((await readMsg()).params.diagnostics).toEqual([]);
-      const ask = async (id: number, needle: string) => { await send({ jsonrpc: "2.0", id, method: "textDocument/hover", params: { textDocument: { uri: uri2 }, position: posOf(generic, needle) } }); return (await nextWithId(id)).result.contents.value; };
-      expect([await ask(21, "x]"), await ask(22, "two(1)")]).toEqual(["x: i64\nx: str", "fn two(x: i64) -> Vec<i64>"]);
+      expect([...await edit(uri2, 1, generic)]).toEqual([[uri2, []]]);
+      const hover = async (needle: string) => (await ask("textDocument/hover", at(generic, needle, uri2))).contents.value;
+      expect([await hover("x]"), await hover("two(1)")]).toEqual(["x: i64\nx: str", "fn two(x: i64) -> Vec<i64>"]);
 
-      const addPos = posOf(text, "add(2)");
-      await send({ jsonrpc: "2.0", id: 3, method: "textDocument/definition", params: { textDocument: { uri }, position: addPos } });
-      const def = await nextWithId(3);
-      expect(def.result.uri).toBe(uri);
-      expect(def.result.range.start.line).toBe(0);
+      const def = await ask("textDocument/definition", at(text, "add(2)"));
+      expect(def.uri).toBe(uri);
+      expect(def.range.start.line).toBe(0);
 
-      const mainPos = posOf(text, "main()");
-      await send({ jsonrpc: "2.0", id: 4, method: "textDocument/completion", params: { textDocument: { uri }, position: mainPos } });
-      const comp = await nextWithId(4);
-      expect(comp.result.some((i: any) => i.label === "println!")).toBe(true);
+      const comp = await ask("textDocument/completion", at(text, "main()"));
+      expect(comp.some((i: any) => i.label === "println!")).toBe(true);
 
-      await send({ jsonrpc: "2.0", id: 5, method: "shutdown", params: null });
-      const shut = await nextWithId(5);
-      expect(shut.result).toBeNull();
-      await send({ jsonrpc: "2.0", method: "exit" });
+      expect(await ask("shutdown", null)).toBeNull();
+      await send("exit", null);
       expect(await proc.exited).toBe(0);
     } finally {
       try { proc.kill(); } catch { /* already exited */ }

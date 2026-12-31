@@ -15,7 +15,8 @@
 //   hattele --version | --help
 
 import { Lexer, LexError } from "./lexer.ts";
-import { ParseError, parseSource } from "./parser.ts";
+import { lineText, ParseError, parseSource } from "./parser.ts";
+import { type Loaded, loadProgramFromFiles, loadSource } from "./load.ts";
 import { Checker, collectCheckableFns, oneAnswerEach, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation, type Proofs } from "./checker.ts";
 import { ProofFile } from "./proofs.ts";
 import { analyzeMemory } from "./smartmem.ts";
@@ -50,7 +51,7 @@ export interface CompileResult {
   bundle?: Bundle;
   program?: any;
   checker?: Checker;
-  compilerErrors: { msg: string; line: number; col: number; pos: number }[];
+  compilerErrors: { msg: string; line: number; col: number; file?: string; pos: number }[];
   parseError?: { msg: string; line: number; col: number; file?: string };
   source: string;
   hash: string;
@@ -97,69 +98,46 @@ function generate(program: any, checker: Checker, source: string, release: boole
   }
 }
 
-export function compileSource(source: string, opts: { release?: boolean; name?: string; verifyCache?: Proofs } = {}): CompileResult {
+interface CompileOpts { release?: boolean; /** other programs call its functions, so it needs no `main` */ library?: boolean; verifyCache?: Proofs }
+function compileLoaded(load: () => Loaded, opts: CompileOpts): CompileResult {
   const t0 = performance.now();
-  const lexer = new Lexer();
-  let program: any;
-  try {
-    const toks = lexer.tokenize(source);
-    program = parseSource(toks, lexer);
-  } catch (e: any) {
-    return syntaxError(e, source, !!opts.release, t0);
-  }
-  const checker = new Checker(program, { verifyCache: opts.verifyCache ?? kept });
-  checker.check();
-  kept?.save();
-  return generate(program, checker, source, !!opts.release, t0);
-}
-
-export function loadProgramFromFiles(paths: string[]): { source: string; program: any } {
-  const visited = new Set<string>();
-  const items: any[] = [];
-  const imports: any[] = [];
-  const crateAttrs: string[] = [];
-  let combinedSource = "";
-  const queue = paths.map((p) => ({ file: resolve(p), ns: "" }));
-  while (queue.length) {
-    const { file, ns } = queue.shift()!;
-    if (visited.has(file)) continue;
-    visited.add(file);
-    if (!existsSync(file)) throw new Error(`file not found: ${file}`);
-    const source = readFileSync(file, "utf8");
-    combinedSource += source + "\n";
-    const lexer = new Lexer();
-    let prog: any;
-    try { prog = parseSource(lexer.tokenize(source), lexer); }
-    catch (e: any) { throw Object.assign(e, { file: relative(process.cwd(), file).replace(/\\/g, "/"), source: combinedSource }); }
-    crateAttrs.push(...(prog.crateAttrs ?? []));
-    imports.push(...(prog.imports ?? []));
-    for (const item of prog.items) {
-      if (item.k === "mod" && !item.inline) {
-        const dir = dirname(file);
-        const candidates = [join(dir, `${item.name}.ht`), join(dir, item.name, "mod.ht"), join(dir, item.name, "lib.ht")];
-        const found = candidates.find((c) => existsSync(c));
-        if (!found) throw new Error(`cannot find module \`${item.name}\` (looked for ${item.name}.ht)`);
-        queue.push({ file: found, ns: item.name });
-      } else {
-        if (ns) (item as any)._ns = ns;
-        items.push(item);
-      }
-    }
-  }
-  return { source: combinedSource, program: { k: "program", items, imports, crateAttrs, files: [...visited] } };
-}
-
-/** `library`: other programs call its functions, so it needs no `main`. */
-export function compileFiles(paths: string[], opts: { release?: boolean; library?: boolean; verifyCache?: Proofs } = {}): CompileResult {
-  const t0 = performance.now();
-  let loaded: { source: string; program: any };
-  try { loaded = loadProgramFromFiles(paths); }
+  let loaded: Loaded;
+  try { loaded = load(); }
   catch (e: any) { return syntaxError(e, e.source, !!opts.release, t0); }
   const { source, program } = loaded;
   const checker = new Checker(program, { verifyCache: opts.verifyCache ?? kept });
   checker.check();
   kept?.save();
   return generate(program, checker, source, !!opts.release, t0, opts.library);
+}
+export function compileSource(source: string, opts: CompileOpts = {}): CompileResult { return compileLoaded(() => loadSource(source), opts); }
+export function compileFiles(paths: string[], opts: CompileOpts = {}): CompileResult { return compileLoaded(() => loadProgramFromFiles(paths), opts); }
+
+/** Compiles the programs that requests name, by their text or by the path of their first file. One that comes again is not compiled again. */
+function requestedPrograms(paths = true) {
+  const cache = new Map<string, CompileResult>(), proofs = new Map<string, Obligation[]>();
+  const wanted = (a: any): { source?: string; path: string } => {
+    if (typeof a?.source === "string") return { source: a.source, path: "" };
+    if (typeof a?.path !== "string") throw new Error("expected `source` or `path`");
+    if (!paths) throw new Error("`path` is not available over HTTP: send the program as `source`");
+    return { path: a.path };
+  };
+  return {
+    /** The text of the one file that is named. */
+    text(a: any): string { const { source, path } = wanted(a); return source ?? readFileSync(path, "utf8"); },
+    compile(a: any, release: boolean): { res: CompileResult; cached: boolean } {
+      const { source, path } = wanted(a), t0 = performance.now();
+      let loaded: Loaded | null = null;
+      if (source === undefined) try { loaded = loadProgramFromFiles([path]); } catch (e: any) { return { res: syntaxError(e, e.source, release, t0), cached: false }; }
+      const key = sha256(JSON.stringify([release, loaded?.program.files, loaded?.texts ?? source])), hit = cache.get(key);
+      if (hit) return { res: hit, cached: true };
+      const res = compileLoaded(() => loaded ?? loadSource(source!), { release, verifyCache: proofs });
+      res.ms = performance.now() - t0;
+      if (cache.size >= 200) cache.delete(cache.keys().next().value!);
+      cache.set(key, res);
+      return { res, cached: false };
+    },
+  };
 }
 
 function obligationSummary(obs: Obligation[]) {
@@ -172,13 +150,18 @@ function obligationSummary(obs: Obligation[]) {
 }
 
 function diagToJson(d: Diag, file: string) {
-  return { file, line: d.line, column: d.col, severity: d.level, message: d.msg, code: d.code, byte: d.pos };
+  return { file: d.file ?? file, line: d.line, column: d.col, severity: d.level, message: d.msg, code: d.code, byte: d.pos };
 }
+/** A message as the daemon, MCP and the harness give it. The file is named when it is not the first one. */
+const diagForAgent = (d: Diag) => ({ ...(d.file !== undefined && { file: d.file }), line: d.line, column: d.col, severity: d.level, message: d.msg, code: d.code });
+const obligationForAgent = (o: Obligation) => ({ kind: o.kind, fn: o.fn, ...(o.file !== undefined && { file: o.file }), line: o.line, column: o.col, message: o.msg });
+/** The start of a message; `file` is the first file of the program. */
+const where = (at: { line: number; col: number; file?: string }, file: string) => `${at.file ?? file}:${at.line}:${at.col}`;
 
 function diagnosticLines({ diagnostics, compilerErrors, parseError }: CompileResult, file: string): string[] {
-  const lines = diagnostics.map((d) => `${file}:${d.line}:${d.col}: ${d.level === "error" ? "error" : "warning"}${d.code ? `[${d.code}]` : ""}: ${d.msg}`);
-  for (const e of compilerErrors) lines.push(`${file}:${e.line}:${e.col}: error: ${e.msg}`);
-  if (parseError) lines.push(`${parseError.file ?? file}:${parseError.line}:${parseError.col}: error: ${parseError.msg}`);
+  const lines = diagnostics.map((d) => `${where(d, file)}: ${d.level === "error" ? "error" : "warning"}${d.code ? `[${d.code}]` : ""}: ${d.msg}`);
+  for (const e of compilerErrors) lines.push(`${where(e, file)}: error: ${e.msg}`);
+  if (parseError) lines.push(`${where(parseError, file)}: error: ${parseError.msg}`);
   return lines;
 }
 function printDiagnostics(res: CompileResult, file: string) {
@@ -196,7 +179,7 @@ interface Gate { strict?: boolean; noVerify?: boolean; lenient?: boolean }
 /** The obligations that keep a program from running: those that do not hold, or with --strict the ones that are not proved. */
 function unproved(res: CompileResult, { strict, noVerify, lenient }: Gate, file: string): string[] {
   if (noVerify) return [];
-  const lines = (list: Obligation[], what: string) => list.map((o) => `${file}:${o.line}:${o.col}: error: ${what} [${o.kind}] in \`${o.fn}\`: ${o.msg}`);
+  const lines = (list: Obligation[], what: string) => list.map((o) => `${where(o, file)}: error: ${what} [${o.kind}] in \`${o.fn}\`: ${o.msg}`);
   const failed = lenient ? [] : lines(failedObs(res), "verification failed");
   return failed.length || !strict ? failed : lines(unknownObs(res), "unproven obligation");
 }
@@ -327,7 +310,7 @@ async function parallelVerify(program: any, checker: Checker): Promise<Obligatio
 
 async function compileFilesParallel(files: string[], opts: { release?: boolean; verifyCache?: Proofs } = {}): Promise<CompileResult> {
   const t0 = performance.now();
-  let loaded: { source: string; program: any };
+  let loaded: Loaded;
   try { loaded = loadProgramFromFiles(files); }
   catch (e: any) { return syntaxError(e, e.source, !!opts.release, t0); }
   const { source, program } = loaded;
@@ -562,8 +545,8 @@ async function cmdCheck(flags: Flags, files: string[]): Promise<number> {
     }, null, 2));
   } else {
     printDiagnostics(res, file);
-    for (const o of failed) process.stderr.write(`${file}:${o.line}:${o.col}: error: verification failed [${o.kind}] in \`${o.fn}\`: ${o.msg}\n`);
-    if (flags.strict) for (const o of unknownObs(res)) process.stderr.write(`${file}:${o.line}:${o.col}: error: unproven obligation [${o.kind}] in \`${o.fn}\`: ${o.msg}\n`);
+    for (const o of failed) process.stderr.write(`${where(o, file)}: error: verification failed [${o.kind}] in \`${o.fn}\`: ${o.msg}\n`);
+    if (flags.strict) for (const o of unknownObs(res)) process.stderr.write(`${where(o, file)}: error: unproven obligation [${o.kind}] in \`${o.fn}\`: ${o.msg}\n`);
     if (passed) console.log(`ok — ${summary.proved} obligations proved, ${summary.failed} failed, ${summary.unknown} unknown (${res.ms.toFixed(1)} ms)`);
   }
   return passed ? 0 : 1;
@@ -589,7 +572,7 @@ function cmdVerify(flags: Flags, files: string[]): number {
     }
     for (const [fnName, obs] of byFn) {
       console.log(`fn ${fnName}:`);
-      for (const o of obs) console.log(`  ${o.status === "proved" ? "✓" : o.status === "failed" ? "✗" : "?"} [${o.kind}] line ${o.line}: ${o.msg}`);
+      for (const o of obs) console.log(`  ${o.status === "proved" ? "✓" : o.status === "failed" ? "✗" : "?"} [${o.kind}] ${lineText(o)}: ${o.msg}`);
     }
     console.log(`verification: ${summary.proved} proved, ${summary.failed} failed, ${summary.unknown} unknown`);
   }
@@ -1047,27 +1030,27 @@ async function cmdDebug(flags: Flags, files: string[]): Promise<number> {
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
   printDiagnostics(res, files[0]);
   if (!res.ok || !res.bundle) return 1;
-  const breakpoints = new Set<number>();
+  const breakpoints = new Set<string>(); // the line, and the file when it is not the first one
   let stepOnce = false;
   let first = true;
   let quit = false;
   const reader = new SyncLineReader();
-  const help = "commands: break <line> | continue | step | print | locals | quit";
-  const onStep = (info: { fn: string; line: number; frame: any }) => {
-    const atBreak = breakpoints.has(info.line);
+  const help = "commands: break [file:]<line> | continue | step | print | locals | quit";
+  const onStep = (info: { fn: string; line: number; file?: string; frame: any }) => {
+    const at = info.file ? `${info.file}:${info.line}` : `${info.line}`;
+    const atBreak = [...breakpoints].some((b) => at === b || (info.file !== undefined && b.includes(":") && at.endsWith(`/${b}`)));
     const stepping = stepOnce;
     if (!first && !atBreak && !stepping) return;
     first = false;
     stepOnce = false;
     while (true) {
-      process.stdout.write(`(hattele) ${info.fn}:${info.line}> `);
+      process.stdout.write(`(hattele) ${info.fn}:${info.line}${info.file ? ` of ${info.file}` : ""}> `);
       const raw = reader.readLine();
       if (raw === null) { breakpoints.clear(); return; }
       const parts = raw.trim().split(/\s+/).filter(Boolean);
       const cmd = parts[0] ?? "";
       if (cmd === "break" || cmd === "b") {
-        const n = parseInt(parts[1] ?? "", 10);
-        if (Number.isInteger(n)) breakpoints.add(n);
+        if (/^(.+:)?\d+$/.test(parts[1] ?? "")) breakpoints.add(parts[1].replace(/\\/g, "/"));
         continue;
       }
       if (cmd === "continue" || cmd === "c") return;
@@ -1103,23 +1086,9 @@ async function cmdDebug(flags: Flags, files: string[]): Promise<number> {
   }
 }
 async function cmdServe(): Promise<number> {
-  const cache = new Map<string, CompileResult>();
-  const verifyCache = new Map<string, Obligation[]>();
+  const programs = requestedPrograms();
   const replSessions = new Map<string, any>();
   let replCounter = 0;
-  const getSource = (params: any): string => {
-    if (typeof params?.source === "string") return params.source;
-    if (typeof params?.path === "string") return readFileSync(params.path, "utf8");
-    throw new Error("expected params.source or params.path");
-  };
-  const compileCached = (source: string, release: boolean) => {
-    const key = sha256(source + (release ? ":r" : ":d"));
-    const hit = cache.get(key);
-    if (hit) return { res: hit, cached: true };
-    const res = compileSource(source, { release, verifyCache });
-    cache.set(key, res);
-    return { res, cached: false };
-  };
   const respond = (id: any, ok: boolean, payload: any) => {
     process.stdout.write(JSON.stringify({ id, ok, ...payload }) + "\n");
   };
@@ -1137,8 +1106,7 @@ async function cmdServe(): Promise<number> {
           break;
         case "compile": case "check": case "verify": {
           const release = !!params?.release;
-          const source = getSource(params ?? {});
-          const { res, cached } = compileCached(source, release);
+          const { res, cached } = programs.compile(params, release);
           const summary = obligationSummary(res.obligations);
           respond(id, true, {
             result: {
@@ -1146,7 +1114,7 @@ async function cmdServe(): Promise<number> {
               hash: res.hash,
               cached,
               timingMs: cached ? 0.0 : res.ms,
-              diagnostics: res.diagnostics.map((d) => ({ line: d.line, column: d.col, severity: d.level, message: d.msg, code: d.code })),
+              diagnostics: res.diagnostics.map(diagForAgent),
               compilerErrors: res.compilerErrors,
               parseError: res.parseError,
               obligations: res.obligations,
@@ -1160,8 +1128,7 @@ async function cmdServe(): Promise<number> {
         }
         case "run": {
           const release = !!params?.release;
-          const source = getSource(params ?? {});
-          const { res, cached } = compileCached(source, release);
+          const { res, cached } = programs.compile(params, release);
           if (!res.ok || !res.bundle) {
             respond(id, true, { result: { ok: false, cached, diagnostics: res.diagnostics, parseError: res.parseError, compilerErrors: res.compilerErrors } });
             break;
@@ -1181,15 +1148,11 @@ async function cmdServe(): Promise<number> {
           break;
         }
         case "format": {
-          const source = getSource(params ?? {});
-          const lexer = new Lexer();
-          const prog = parseSource(lexer.tokenize(source), lexer);
-          respond(id, true, { result: { formatted: formatProgram(prog) } });
+          respond(id, true, { result: { formatted: formatProgram(loadSource(programs.text(params)).program) } });
           break;
         }
         case "disasm": {
-          const source = getSource(params ?? {});
-          const { res } = compileCached(source, false);
+          const { res } = programs.compile(params, false);
           if (!res.bundle) { respond(id, true, { result: { ok: false, error: "compile failed" } }); break; }
           const fake: any = Object.create(Compiler.prototype);
           fake.functions = res.bundle.functions;
@@ -1197,8 +1160,7 @@ async function cmdServe(): Promise<number> {
           break;
         }
         case "symbols": {
-          const source = getSource(params ?? {});
-          const { res } = compileCached(source, false);
+          const { res } = programs.compile(params, false);
           const prog = res.program;
           respond(id, true, {
             result: {
@@ -1212,10 +1174,9 @@ async function cmdServe(): Promise<number> {
         }
         case "harness": {
           const release = !!params?.release;
-          const source = getSource(params ?? {});
-          const { res, cached } = compileCached(source, release);
+          const { res, cached } = programs.compile(params, release);
           const { report } = await runHarnessReport({
-            source, precompiled: res, release,
+            precompiled: res, release,
             cases: params?.cases !== undefined ? validateCases(params.cases) : undefined,
             input: typeof params?.input === "string" ? params.input : undefined,
             args: params?.args !== undefined ? validateArgs(params.args) : undefined,
@@ -1253,7 +1214,7 @@ async function cmdServe(): Promise<number> {
 const MCP_TIMEOUT_MS = 30_000; // a program that never ends must not hang the server
 const MCP_MEMORY_BYTES = 512 * 1024 * 1024;
 const MCP_TOOLS: any[] = [
-  { name: "hattele_check", description: "Parse, type-check and verify Hattele source. Returns JSON {ok, hash, cached, diagnostics, obligations, summary, compileMs}. Fix every failed obligation before running.", inputSchema: { type: "object", properties: { source: { type: "string", description: "Hattele source code" }, path: { type: "string", description: "Path to a .ht file (alternative to source)" }, release: { type: "boolean" } } } },
+  { name: "hattele_check", description: "Parse, type-check and verify Hattele source. Returns JSON {ok, hash, cached, diagnostics, obligations, summary, compileMs}. Fix every failed obligation before running.", inputSchema: { type: "object", properties: { source: { type: "string", description: "Hattele source code" }, path: { type: "string", description: "Path to the first .ht file of the program, instead of source; its modules are read too" }, release: { type: "boolean" } } } },
   { name: "hattele_run", description: "Compile and run a Hattele program on the VM backend. Returns JSON {stdout, stderr, exitCode, diagnostics}. Input lines are fed via `input`; program args via `args`.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" }, args: { type: "array", items: { type: "string" } }, input: { type: "string" }, release: { type: "boolean" }, lenient: { type: "boolean" }, sandbox: { type: "boolean", description: "Block network, processes and file writes" }, timeoutMs: { type: "integer", description: "Default 30000" }, maxSteps: { type: "integer" } } } },
   { name: "hattele_verify", description: "Run only the mathematical verifier: returns every proof obligation (overflow, division, indexing, ensures, termination, ghost invariants) with status proved/failed/unknown.", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
   { name: "hattele_format", description: "Format Hattele source canonically (idempotent).", inputSchema: { type: "object", properties: { source: { type: "string" }, path: { type: "string" } } } },
@@ -1384,25 +1345,7 @@ async function cmdMcp(flags: Flags): Promise<number> {
   const http = flags.http, confined = http || flags.sandbox;
   const replSessions = new Map<string, any>();
   let replCounter = 0;
-  const cache = new Map<string, CompileResult>();
-  const verifyCache = new Map<string, Obligation[]>();
-  const compileCached = (source: string, release: boolean) => {
-    const key = sha256(source + (release ? ":r" : ":d"));
-    const hit = cache.get(key);
-    if (hit) return { res: hit, cached: true };
-    const res = compileSource(source, { release, verifyCache });
-    if (cache.size >= 200) cache.delete(cache.keys().next().value!);
-    cache.set(key, res);
-    return { res, cached: false };
-  };
-  const srcOf = (a: any): string => {
-    if (typeof a?.source === "string") return a.source;
-    if (typeof a?.path === "string") {
-      if (http) throw new Error("`path` is not available over HTTP: send the program as `source`");
-      return readFileSync(a.path, "utf8");
-    }
-    throw new Error("tool requires `source` or `path`");
-  };
+  const programs = requestedPrograms(!http);
   const num = (v: unknown): number | undefined => (typeof v === "number" && v > 0 ? v : undefined);
   // A remote caller may ask for less than the limits, never for more.
   const timeout = (v: unknown, otherwise?: number) => { const n = num(v) ?? otherwise; return http && n !== undefined ? Math.min(n, MCP_TIMEOUT_MS) : n; };
@@ -1413,23 +1356,23 @@ async function cmdMcp(flags: Flags): Promise<number> {
   const callTool = async (name: string, a: any): Promise<any> => {
     switch (name) {
       case "hattele_check": {
-        const { res, cached } = compileCached(srcOf(a), !!a?.release);
+        const { res, cached } = programs.compile(a, !!a?.release);
         const summary = obligationSummary(res.obligations);
         return jsonText({
           ok: res.ok && summary.failed === 0, hash: res.hash, cached, compileMs: res.ms,
-          diagnostics: res.diagnostics.map((d) => ({ line: d.line, column: d.col, severity: d.level, message: d.msg, code: d.code })),
+          diagnostics: res.diagnostics.map(diagForAgent),
           compilerErrors: res.compilerErrors, parseError: res.parseError,
           obligations: res.obligations, summary,
           functions: res.bundle?.functions.map((f) => f.name) ?? [],
         });
       }
       case "hattele_verify": {
-        const { res } = compileCached(srcOf(a), !!a?.release);
+        const { res } = programs.compile(a, !!a?.release);
         return jsonText({ ok: res.ok && obligationSummary(res.obligations).failed === 0, summary: obligationSummary(res.obligations), obligations: res.obligations, diagnostics: res.diagnostics });
       }
       case "hattele_run": {
         const release = !!a?.release;
-        const { res, cached } = compileCached(srcOf(a), release);
+        const { res, cached } = programs.compile(a, release);
         if (!res.ok || !res.bundle) return { ...jsonText({ ok: false, cached, diagnostics: res.diagnostics, parseError: res.parseError, compilerErrors: res.compilerErrors }), isError: true };
         const failed = res.obligations.filter((o) => o.status === "failed");
         if (failed.length && !a?.lenient) return { ...jsonText({ ok: false, cached, error: "verification failed", obligations: failed }), isError: true };
@@ -1442,20 +1385,17 @@ async function cmdMcp(flags: Flags): Promise<number> {
         }
       }
       case "hattele_format": {
-        const source = srcOf(a);
-        const lexer = new Lexer();
-        const prog = parseSource(lexer.tokenize(source), lexer);
-        return textText(formatProgram(prog));
+        return textText(formatProgram(loadSource(programs.text(a)).program));
       }
       case "hattele_disasm": {
-        const { res } = compileCached(srcOf(a), false);
+        const { res } = programs.compile(a, false);
         if (!res.bundle) return { ...jsonText({ ok: false, error: "compile failed", diagnostics: res.diagnostics }), isError: true };
         const fake: any = Object.create(Compiler.prototype);
         fake.functions = res.bundle.functions;
         return textText(Compiler.prototype.disassemble.call(fake));
       }
       case "hattele_symbols": {
-        const { res } = compileCached(srcOf(a), false);
+        const { res } = programs.compile(a, false);
         const prog = res.program;
         return jsonText({
           functions: (prog?.items ?? []).filter((i: any) => i.k === "fn").map((i: any) => i.name),
@@ -1466,10 +1406,9 @@ async function cmdMcp(flags: Flags): Promise<number> {
       }
       case "hattele_harness": {
         const release = !!a?.release;
-        const source = srcOf(a);
-        const { res, cached } = compileCached(source, release);
+        const { res, cached } = programs.compile(a, release);
         const { report } = await runHarnessReport({
-          source, precompiled: res, release,
+          precompiled: res, release,
           cases: a?.cases !== undefined ? validateCases(a.cases) : undefined,
           input: typeof a?.input === "string" ? a.input : undefined,
           args: a?.args !== undefined ? validateArgs(a.args) : undefined,
@@ -1664,6 +1603,7 @@ function collectTestFns(program: any): any[] {
   return out;
 }
 
+const covKey = (fn: string, line: number, file = "") => `${file} ${fn}:${line}`;
 async function cmdTest(flags: Flags, files: string[]): Promise<number> {
   if (!files.length) {
     const pf = projectFiles();
@@ -1723,7 +1663,7 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
     const covSet = covHits;
     const vm = new VM(res.bundle!, {
       args: [], ...vmOptsFromFlags(flags),
-      ...(flags.coverage ? { onStep: (info: { fn: string; line: number }) => { if (info.line > 0) covSet.add(info.fn + ":" + info.line); } } : {}),
+      ...(flags.coverage ? { onStep: (info: { fn: string; line: number; file?: string }) => { if (info.line > 0) covSet.add(covKey(info.fn, info.line, info.file)); } } : {}),
     });
     for (const node of tests) {
       const t0 = performance.now();
@@ -1744,22 +1684,9 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
   const failed = results.length - passed;
   let coverage: any = undefined;
   if (flags.coverage && covHits) {
-    const exec = new Map<string, Set<number>>();
-    for (const fn of res.bundle?.functions ?? []) {
-      const s = exec.get(fn.name) ?? new Set<number>();
-      for (const ln of fn.lines ?? []) if (ln > 0) s.add(ln);
-      exec.set(fn.name, s);
-    }
-    let total = 0;
-    let covered = 0;
-    const uncovered: { fn: string; line: number }[] = [];
-    for (const [fname, lines] of exec) {
-      for (const ln of lines) {
-        total++;
-        if (covHits.has(fname + ":" + ln)) covered++;
-        else uncovered.push({ fn: fname, line: ln });
-      }
-    }
+    const exec = new Map<string, { fn: string; line: number; file?: string }>();
+    for (const fn of res.bundle?.functions ?? []) for (const line of fn.lines ?? []) if (line > 0) exec.set(covKey(fn.name, line, fn.file), { fn: fn.name, line, file: fn.file });
+    const total = exec.size, uncovered = [...exec].flatMap(([key, at]) => (covHits!.has(key) ? [] : [at])), covered = total - uncovered.length;
     coverage = {
       percent: total ? Math.round((covered / total) * 10000) / 100 : 100,
       covered, total,
@@ -2593,7 +2520,6 @@ function pruneNativeCache(dir: string, keep = NATIVE_CACHE_KEEP): void {
 
 interface HarnessOpts {
   files?: string[];
-  source?: string;
   precompiled?: CompileResult;
   cases?: HarnessCase[];
   input?: string;
@@ -2621,9 +2547,7 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
   let res: CompileResult | undefined;
   let compileError: string | null = null;
   try {
-    res = opts.precompiled ?? (opts.source !== undefined
-      ? compileSource(opts.source, { release: opts.release })
-      : compileFiles(opts.files ?? [], { release: opts.release }));
+    res = opts.precompiled ?? compileFiles(opts.files ?? [], { release: opts.release });
   } catch (e: any) {
     compileError = String(e?.message ?? e);
   }
@@ -2646,7 +2570,7 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
     pass: res.ok && !res.parseError,
     hash: res.hash,
     compileMs: Math.round(res.ms * 100) / 100,
-    diagnostics: res.diagnostics.map((d) => ({ line: d.line, column: d.col, severity: d.level, message: d.msg, code: d.code })),
+    diagnostics: res.diagnostics.map(diagForAgent),
     compilerErrors: res.compilerErrors,
     parseError: res.parseError ?? null,
     fixableDiagnostics: fixable,
@@ -2657,8 +2581,8 @@ async function runHarnessReport(opts: HarnessOpts): Promise<{ report: any; exitC
   stages.verify = res.parseError ? skipped("parse error") : {
     pass: verifyPass,
     summary,
-    failed: res.obligations.filter((o) => o.status === "failed").map((o) => ({ kind: o.kind, fn: o.fn, line: o.line, column: o.col, message: o.msg })),
-    ...(opts.strict ? { unknown: res.obligations.filter((o) => o.status === "unknown").map((o) => ({ kind: o.kind, fn: o.fn, line: o.line, column: o.col, message: o.msg })) } : {}),
+    failed: res.obligations.filter((o) => o.status === "failed").map(obligationForAgent),
+    ...(opts.strict ? { unknown: res.obligations.filter((o) => o.status === "unknown").map(obligationForAgent) } : {}),
   };
   if (res.program && !res.parseError) {
     try {
@@ -2978,73 +2902,61 @@ function cmdSchema(): number {
   return 0;
 }
 
+/** Is the name at `pos` a field and a new variable at once, as `b` in `let P { a, b } = p`? */
+function isShortField(text: string, pos: number): boolean {
+  const toks = new Lexer().tokenize(text), i = toks.findIndex((t) => t.s === pos);
+  let k = i - 1;
+  for (let depth = 0; k >= 0; k--) if (/^[)\]}]$/.test(toks[k].t)) depth++; else if (/^[([{]$/.test(toks[k].t) && depth-- === 0) break;
+  return toks[k]?.t === "{" && /^[,}]$/.test(toks[i + 1]?.t ?? "");
+}
+
+/** Corrects what has one right correction, in the file and in its modules. It never leaves a program worse than it was. */
 function cmdFix(flags: Flags, files: string[]): number {
   const file = files[0];
   if (!file) { process.stderr.write("hattele fix: missing file\n"); return 2; }
-  let text = readFileSync(file, "utf8");
+  const compile = () => compileFiles([file], { release: flags.release });
   let res: CompileResult;
-  try { res = compileFiles([file], { release: flags.release }); }
+  try { res = compile(); }
   catch (e: any) { process.stderr.write(`error: ${e.message}\n`); return 1; }
-  if (res.parseError) {
-    process.stderr.write(`${file}:${res.parseError.line}:${res.parseError.col}: error: ${res.parseError.msg}\n`);
-    return 1;
-  }
-  const lineStarts: number[] = [0];
-  for (let i = 0; i < text.length; i++) if (text[i] === "\n") lineStarts.push(i + 1);
-  const offsetOf = (line1: number, col1: number) => (lineStarts[line1 - 1] ?? text.length) + Math.max(0, col1 - 1);
+  if (res.parseError) { printDiagnostics(res, file); return 1; }
   type Edit = { offset: number; remove: number; insert: string };
-  const edits: Edit[] = [];
-  const linesArr = text.split("\n");
+  const texts = new Map<string, { text: string; edits: Edit[] }>();
   for (const d of res.diagnostics) {
+    const name = d.file ?? file;
+    if (!texts.has(name)) texts.set(name, { text: readFileSync(name, "utf8"), edits: [] });
+    const { text, edits } = texts.get(name)!;
     if (d.code === "unused-variable") {
-      edits.push({ offset: offsetOf(d.line, d.col), remove: 0, insert: "_" });
+      edits.push(isShortField(text, d.pos) ? { offset: d.pos, remove: 0, insert: `${text.slice(d.pos).match(/^\w+/)![0]}: _` } : { offset: d.pos, remove: 0, insert: "_" });
     } else if (d.code === "missing-effect") {
-      const head = d.msg.split(" — declare")[0];
-      const missing = head.replace("missing effect(s) ", "").split(",").map((x) => x.trim()).filter(Boolean);
-      if (!missing.length) continue;
-      const fnNode = collectCheckableFns(res.program).find((f) => f.node.sp?.line === d.line)?.node;
-      if (!fnNode) continue;
-      const declared = parseEffectsAttr(fnNode.attrs ?? []) ?? [];
-      const merged = [...new Set([...declared, ...missing])];
-      const mergedText = merged.map((m) => `"${m}"`).join(", ");
-      let attrLineIdx = -1;
-      for (let li = d.line - 2; li >= 0 && li >= d.line - 6; li--) {
-        if ((linesArr[li] ?? "").includes("#[effects(")) { attrLineIdx = li; break; }
-      }
-      if (attrLineIdx >= 0) {
-        const oldLine = linesArr[attrLineIdx];
-        const replaced = oldLine.replace(/\(([^)]*)\)/, `(${mergedText})`);
-        edits.push({ offset: lineStarts[attrLineIdx], remove: oldLine.length, insert: replaced });
-      } else {
-        const fnLineText = linesArr[d.line - 1] ?? "";
-        const indent = (fnLineText.match(/^\s*/) ?? [""])[0];
-        edits.push({ offset: lineStarts[d.line - 1] ?? text.length, remove: 0, insert: `${indent}#[effects(${mergedText})]\n` });
-      }
+      const missing = d.msg.split(" — declare")[0].replace("missing effect(s) ", "").split(",").map((x) => x.trim()).filter(Boolean);
+      const node = collectCheckableFns(res.program).find((f) => f.node.sp?.line === d.line && f.node.sp.file === d.file)?.node;
+      if (!missing.length || !node) continue;
+      const merged = [...new Set([...(parseEffectsAttr(node.attrs ?? []) ?? []), ...missing])].map((m) => `"${m}"`).join(", ");
+      const start = text.lastIndexOf("\n", d.pos - 1) + 1, old = node.attrs?.some((a: string) => a.startsWith("effects")) ? text.lastIndexOf("#[effects(", d.pos) : null;
+      if (old === null) edits.push({ offset: start, remove: 0, insert: `${text.slice(start).match(/^[ \t]*/)![0]}#[effects(${merged})]\n` });
+      else if (old >= 0) edits.push({ offset: old, remove: text.indexOf("]", old) + 1 - old, insert: `#[effects(${merged})]` });
     }
   }
-  if (!edits.length) {
+  const changed = [...texts].filter(([, t]) => t.edits.length);
+  if (!changed.length) {
     console.log("hattele fix: nothing to fix");
     return 0;
   }
-  edits.sort((a, b) => b.offset - a.offset);
-  let fixed = text;
-  for (const e of edits) fixed = fixed.slice(0, e.offset) + e.insert + fixed.slice(e.offset + e.remove);
-  writeFileSync(file, fixed);
-  let after: CompileResult;
-  try { after = compileFiles([file], { release: flags.release }); }
-  catch (e: any) {
-    writeFileSync(file, text);
-    process.stderr.write(`hattele fix: resulting file failed to compile (${e.message}); reverted\n`);
+  for (const [name, { text, edits }] of changed) {
+    let fixed = text;
+    for (const e of edits.sort((a, b) => b.offset - a.offset)) fixed = fixed.slice(0, e.offset) + e.insert + fixed.slice(e.offset + e.remove);
+    writeFileSync(name, fixed);
+  }
+  const errors = (r: CompileResult) => (r.parseError ? Infinity : r.diagnostics.filter((d) => d.level === "error").length + r.compilerErrors.length);
+  let after: CompileResult | null = null;
+  try { after = compile(); } catch { /* the files are put back */ }
+  if (!after || errors(after) > errors(res)) {
+    for (const [name, { text }] of changed) writeFileSync(name, text);
+    process.stderr.write("hattele fix: the program would have had more errors than before; nothing was changed\n");
     return 1;
   }
-  if (after.parseError) {
-    writeFileSync(file, text);
-    process.stderr.write("hattele fix: resulting file has a parse error; reverted\n");
-    return 1;
-  }
-  const remaining = after.diagnostics.filter((d) => d.code === "unused-variable" || d.code === "missing-effect");
-  console.log(`fixed ${edits.length} issue(s) in ${file}`);
-  return remaining.length ? 1 : 0;
+  for (const [name, { edits }] of changed) console.log(`fixed ${edits.length} issue(s) in ${name}`);
+  return after.diagnostics.some((d) => d.code === "unused-variable" || d.code === "missing-effect") ? 1 : 0;
 }
 
 function cmdClean(): number {

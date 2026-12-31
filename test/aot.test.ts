@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
@@ -87,6 +87,19 @@ describe("AOT native backend (rustc)", () => {
       } finally { rmSync(dir, { recursive: true, force: true }); }
     }, 300000);
   }
+
+  test("an error in a module names the file", () => {
+    if (!HAS_RUSTC) return;
+    const dir = mkdtempSync(join(tmpdir(), "hattele-aot-files-"));
+    try {
+      writeFileSync(join(dir, "main.ht"), "mod part;\nfn at(v: Vec<i64>, i: i64) -> i64 { v[i] }\nfn main() { let n = at(vec![5, 6], 1); println!(\"{}\", n); if len(args()) > 0 { at(vec![1], n); } part::get(vec![1, 2], n); }");
+      writeFileSync(join(dir, "part.ht"), "// a list\n\npub fn get(v: Vec<i64>, i: i64) -> i64 {\n    v[i]\n}");
+      const { exe, status, stderr } = buildAot(dir, join(dir, "main.ht"));
+      expect(status === 0 ? "" : stderr).toBe("");
+      const run = (...args: string[]) => spawnSync(exe, args, { encoding: "utf8" }).stderr.trim();
+      expect([run(), run("x")]).toEqual(["error: index out of bounds: the len is 2 but the index is 6 (line 4 of part.ht)", "error: index out of bounds: the len is 1 but the index is 6 (line 2)"]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 180000);
 
   test("files, programs, HTTP, sockets and secrets: native code prints and fails like the VM", async () => {
     if (!HAS_RUSTC) return;

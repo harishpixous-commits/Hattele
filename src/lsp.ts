@@ -3,115 +3,143 @@
 // document symbols, and completion — for VS Code, Neovim, Helix, and any
 // LSP-capable editor/agent. Start with: hattele lsp
 
-import { Lexer } from "./lexer.ts";
-import { parseSource } from "./parser.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Checker, collectCheckableFns, typeStr } from "./checker.ts";
+import { type Loaded, loadProgramFromFiles, loadSource } from "./load.ts";
+import { FN_SIGS } from "./signatures.ts";
 
-interface DiagOut { range: { start: { line: number; character: number }; end: { line: number; character: number } }; severity: number; code?: string; source: string; message: string }
+interface Position { line: number; character: number }
+interface Range { start: Position; end: Position }
+interface DiagOut { range: Range; severity: number; code?: string; source: string; message: string }
+interface Doc { text: string; version: number }
 
-function compileText(text: string): { program: any | null; checker: Checker | null; parseError: any | null } {
-  const lexer = new Lexer();
-  try {
-    const prog = parseSource(lexer.tokenize(text), lexer);
-    const checker = new Checker(prog);
-    checker.check();
-    return { program: prog, checker, parseError: null };
-  } catch (e: any) {
-    return { program: null, checker: null, parseError: e };
+/** What the compiler says about a program. */
+interface Analysis {
+  /** `null` when the text does not parse. */
+  program: any | null;
+  /** The address of each file, and what the places in it call it. */
+  files: { uri: string; name?: string }[];
+  messages: Map<string, DiagOut[]>;
+}
+const uriOf = (a: Analysis, at?: { file?: string }): string => (a.files.find((f) => f.name === at?.file) ?? a.files[0]).uri;
+
+const sameFile = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+/** `null` for a text that is no file here, such as a new one. */
+const pathOf = (uri: string): string | null => { try { return resolve(fileURLToPath(uri)); } catch { return null; } };
+
+/** The open documents and the programs that they are parts of. */
+class Workspace {
+  readonly docs = new Map<string, Doc>();
+  /** Answers by the first file of the program, for as long as no text changes. */
+  private known = new Map<string, Analysis>();
+
+  change(uri: string, doc: Doc | null) {
+    if (doc) this.docs.set(uri, doc); else this.docs.delete(uri);
+    this.known.clear();
+  }
+  /** The project's program when the document is one of its files, or else the document and its own modules. */
+  programOf(uri: string): Analysis {
+    const file = pathOf(uri);
+    if (file === null) return this.analyse(uri, () => loadSource(this.docs.get(uri)!.text), () => uri);
+    for (const entry of entriesFor(file)) {
+      const it = this.analyseFile(entry);
+      if (it.files.some((f) => f.uri === uri)) return it;
+    }
+    return this.analyseFile(file);
+  }
+  /** The address that the editor uses for a file. */
+  private address(file: string): string {
+    for (const uri of this.docs.keys()) { const path = pathOf(uri); if (path !== null && sameFile(path, file)) return uri; }
+    return pathToFileURL(file).href;
+  }
+  private analyseFile(file: string): Analysis {
+    // what is open in the editor counts, saved or not
+    return this.analyse(file, () => loadProgramFromFiles([file], (f) => this.docs.get(this.address(f))?.text), (name) => this.address(name === undefined ? file : resolve(name)));
+  }
+  private analyse(key: string, load: () => Loaded, address: (name?: string) => string): Analysis {
+    const old = this.known.get(key);
+    if (old) return old;
+    const it: Analysis = { program: null, files: [], messages: new Map() };
+    this.known.set(key, it);
+    const say = (at: { line: number; col: number; file?: string }, severity: number, message: string, code?: string) => {
+      const start = { line: at.line - 1, character: at.col - 1 };
+      it.messages.get(uriOf(it, at))!.push({ range: { start, end: { line: start.line, character: start.character + 1 } }, severity, code, source: "hattele", message });
+    };
+    const belongs = (names: (string | undefined)[]) => { for (const name of names) { it.files.push({ uri: address(name), name }); it.messages.set(address(name), []); } };
+    try {
+      const { program, names } = load(), checker = new Checker(program);
+      checker.check();
+      it.program = program;
+      belongs(names);
+      for (const d of checker.diags) say(d, d.level === "error" ? 1 : 2, d.msg, d.code);
+      for (const o of checker.obligations) if (o.status === "failed") say(o, 1, `verification failed [${o.kind}] in ${o.fn}: ${o.msg}`, `obligation-${o.kind}`);
+    } catch (e: any) {
+      if (!it.files.length) belongs([e.file]);
+      say({ line: e.line ?? 1, col: e.col ?? 1, file: e.file }, 1, String(e.message ?? e), "parse-error");
+    }
+    return it;
   }
 }
 
-function diagnosticsFor(text: string): DiagOut[] {
-  const { checker, parseError } = compileText(text);
-  const out: DiagOut[] = [];
-  if (parseError) {
-    const line = (parseError.line ?? 1) - 1;
-    const ch = (parseError.col ?? 1) - 1;
-    out.push({ range: { start: { line, character: ch }, end: { line, character: ch + 1 } }, severity: 1, code: "parse-error", source: "hattele", message: String(parseError.message ?? parseError) });
-    return out;
+/** The files that the program of `file` may begin with: the entry of the project around it, or a main file near it. */
+function entriesFor(file: string): string[] {
+  const out: string[] = [];
+  for (let dir = dirname(file), depth = 0; depth < 6; dir = dirname(dir), depth++) {
+    const toml = join(dir, "hattele.toml"), project = existsSync(toml);
+    if (project) out.push(resolve(dir, readFileSync(toml, "utf8").match(/^\s*entry\s*=\s*"([^"]+)"/m)?.[1] ?? "main.ht"));
+    out.push(join(dir, "main.ht"), join(dir, "lib.ht"));
+    if (project || dirname(dir) === dir) break;
   }
-  if (!checker) return out;
-  for (const d of checker.diags) {
-    out.push({
-      range: { start: { line: d.line - 1, character: d.col - 1 }, end: { line: d.line - 1, character: d.col } },
-      severity: d.level === "error" ? 1 : 2, code: d.code, source: "hattele", message: d.msg,
-    });
-  }
-  for (const o of checker.obligations) {
-    if (o.status !== "failed") continue;
-    out.push({
-      range: { start: { line: o.line - 1, character: o.col - 1 }, end: { line: o.line - 1, character: o.col } },
-      severity: 1, code: `obligation-${o.kind}`, source: "hattele",
-      message: `verification failed [${o.kind}] in ${o.fn}: ${o.msg}`,
-    });
-  }
-  return out;
+  return out.filter((f, i) => out.indexOf(f) === i && !sameFile(f, file) && existsSync(f));
 }
 
-function offsetAt(text: string, line: number, character: number): number {
-  const lines = text.split("\n");
-  let off = 0;
-  for (let i = 0; i < line && i < lines.length; i++) off += lines[i].length + 1;
-  return Math.min(text.length, off + character);
+function offsetAt(text: string, { line, character }: Position): number {
+  let start = 0;
+  for (let i = 0; i < line; i++) { const end = text.indexOf("\n", start); if (end < 0) return text.length; start = end + 1; }
+  return Math.min(text.length, start + character);
 }
-function positionAt(text: string, offset: number): { line: number; character: number } {
-  let line = 0, lineStart = 0;
-  for (let i = 0; i < offset && i < text.length; i++) {
-    if (text[i] === "\n") { line++; lineStart = i + 1; }
-  }
-  return { line, character: offset - lineStart };
-}
-function spanRange(text: string, sp: any): { start: { line: number; character: number }; end: { line: number; character: number } } {
+const rangeOf = (sp: any): Range => {
   const start = { line: (sp?.line ?? 1) - 1, character: (sp?.col ?? 1) - 1 };
   return { start, end: { line: start.line, character: start.character + 1 } };
+};
+function wordAt(text: string, offset: number): string {
+  return text.slice(0, offset).match(/\w*$/)![0] + text.slice(offset).match(/^\w*/)![0];
 }
 
-function collectDecls(program: any): { name: string; sp: any }[] {
+/** Everything that has a name, in all files of the program. */
+function declarations(program: any): { name: string; sp: any }[] {
   const out: { name: string; sp: any }[] = [];
   for (const item of program?.items ?? []) {
     if (["fn", "struct", "enum", "trait", "const", "typealias"].includes(item.k) && item.name) out.push({ name: item.name, sp: item.sp });
-    if (item.k === "enum") for (const v of item.variants ?? []) out.push({ name: v.name, sp: v.sp });
-    if (item.k === "impl") for (const sub of item.items ?? []) if (sub.name) out.push({ name: sub.name, sp: sub.sp });
-    if (item.k === "fn" || item.k === "trait") {
-      for (const p of item.params ?? []) if (p.name && p.name !== "self") out.push({ name: p.name, sp: p.sp });
-    }
+    for (const v of item.k === "enum" ? item.variants ?? [] : item.k === "impl" || item.k === "trait" ? item.items ?? [] : []) if (v.name) out.push({ name: v.name, sp: v.sp });
+    for (const p of item.params ?? []) if (p.name && p.name !== "self") out.push({ name: p.name, sp: p.sp });
   }
   return out;
 }
 
-function wordAt(text: string, offset: number): string {
-  let s = offset;
-  while (s > 0 && /[A-Za-z0-9_]/.test(text[s - 1])) s--;
-  let e = offset;
-  while (e < text.length && /[A-Za-z0-9_]/.test(text[e])) e++;
-  return text.slice(s, e);
+/** The nodes that stand at a place of a file, with the function around them. In a generic function there is one for each set of its types. */
+function nodesAt(program: any, file: string | undefined, offset: number): { node: any; fn: any }[] {
+  let found: { node: any; fn: any }[] = [], size = Infinity;
+  const visit = (x: any, fn: any): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { for (const y of x) visit(y, fn); return; }
+    const { sp } = x;
+    if (x.k && sp && typeof sp.s === "number" && offset >= sp.s && offset <= sp.e && sp.file === file) {
+      if (sp.e - sp.s < size) { found = []; size = sp.e - sp.s; }
+      if (sp.e - sp.s === size) found.push({ node: x, fn });
+    }
+    for (const k in x) if (k !== "sp" && k.charCodeAt(0) !== 95) visit(x[k], fn);
+  };
+  for (const { node } of collectCheckableFns(program)) visit(node, node);
+  for (const item of program.items) if (item.k !== "fn" && item.k !== "impl" && item.k !== "trait") visit(item, null);
+  return found;
 }
 
-function hoverFor(text: string, offset: number): { contents: { kind: string; value: string }; range: any } | null {
-  const { program, checker } = compileText(text);
-  if (!program) return null;
-  // the smallest one around the place; in a generic function there is one for each set of its types
-  let best: any[] = [], bestSize = Infinity;
-  const visit = (x: any): void => {
-    if (!x || typeof x !== "object") return;
-    if (Array.isArray(x)) { x.forEach(visit); return; }
-    const sp = x.sp;
-    if (sp && typeof sp.s === "number" && offset >= sp.s && offset <= sp.e) {
-      const size = sp.e - sp.s;
-      const interesting = ["name", "path", "field", "method", "call", "lit"].includes(x.k) && (x._ty || x.name || x.parts);
-      if (interesting && size < bestSize) { best = [x]; bestSize = size; } else if (interesting && size === bestSize && x.k === best[0].k) best.push(x);
-    }
-    for (const k in x) {
-      if (k === "sp" || k.charCodeAt(0) === 95) continue;
-      const v = x[k];
-      if (Array.isArray(v)) v.forEach(visit);
-      else if (v && typeof v === "object") visit(v);
-    }
-  };
-  for (const { node } of collectCheckableFns(program)) visit(node);
-  for (const item of program.items) if (item.k !== "fn" && item.k !== "impl" && item.k !== "trait") visit(item);
-  void checker;
-  const values = new Set(best.map((x) => {
+function hoverFor(program: any, file: string | undefined, offset: number): { contents: { kind: string; value: string }; range: Range } | null {
+  const all = nodesAt(program, file, offset).map((x) => x.node).filter((x) => ["name", "path", "field", "method", "call", "lit"].includes(x.k) && (x._ty || x.name || x.parts)), nodes = all.filter((x) => x.k === all[0].k);
+  const values = new Set(nodes.map((x) => {
     const ty = x._ty ?? "unknown";
     if ((x.k === "call" || x.k === "method") && x._sig) {
       const params = x._sig.params.map((p: any) => (p.selfKind ? "self" : p.name + (p.ty ? `: ${typeStr(p.ty)}` : ""))).join(", ");
@@ -120,150 +148,121 @@ function hoverFor(text: string, offset: number): { contents: { kind: string; val
     return x.k === "path" ? `${x.parts.join("::")}: ${ty}` : x.k === "lit" ? `${String(x.v)}: ${ty}` : x.k === "call" ? (x._ty ? `call: ${ty}` : "") : `${x.name}: ${ty}`;
   }));
   values.delete("");
-  return values.size ? { contents: { kind: "plaintext", value: [...values].join("\n") }, range: spanRange(text, best[0].sp) } : null;
+  return values.size ? { contents: { kind: "plaintext", value: [...values].join("\n") }, range: rangeOf(nodes[0].sp) } : null;
 }
 
+/** Where the thing that is named at a place was made: a function, a variable, or whatever has that name. */
+function definitionOf(program: any, file: string | undefined, offset: number, word: string): any | null {
+  const nodes = nodesAt(program, file, offset);
+  for (const { node, fn } of nodes) {
+    const code = node._sig?.node ?? node._fn;
+    if (code?.name === word) return code.sp;
+    if (node.k !== "name" || node._vn === undefined || !fn) continue;
+    // the pattern or parameter that makes a variable has its type
+    let made: any = null;
+    const visit = (x: any): void => {
+      if (made || !x || typeof x !== "object") return;
+      if (x._vn === node._vn && x._vt !== undefined && x.sp) { made = x; return; }
+      for (const k in x) if (k !== "sp" && k.charCodeAt(0) !== 95) visit(x[k]);
+    };
+    visit(fn);
+    if (made) return made.sp;
+  }
+  const all = declarations(program).filter((d) => d.name === word);
+  return (all.find((d) => d.sp?.file === file) ?? all[0])?.sp ?? null;
+}
+
+const KEYWORDS = ["fn", "let", "mut", "struct", "enum", "impl", "trait", "pub", "const", "type", "return", "if", "else", "match", "while", "loop", "for", "in", "break", "continue", "as", "true", "false", "unsafe", "move", "self", "where", "mod", "use", "ref"];
+const BUILTINS = ["println!", "print!", "eprintln!", "eprint!", "format!", "vec!", "assert!", "assert_eq!", "assert_ne!", "panic!", "dbg!", "prove!", ...FN_SIGS.keys(), "Some", "None", "Ok", "Err", "Vec", "Map", "HashSet", "Option", "Result", "Json"];
+const SYMBOL_KIND: Record<string, number> = { fn: 12, struct: 23, enum: 10, trait: 11, const: 14, typealias: 26 };
+
 export async function runLsp(): Promise<number> {
-  const docs = new Map<string, { text: string; version: number }>();
+  const space = new Workspace(), { docs } = space;
   let shutdown = false;
   const send = (obj: any) => {
     const body = Buffer.from(JSON.stringify(obj), "utf8");
     process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
     process.stdout.write(body);
   };
-  const publish = (uri: string) => {
-    const doc = docs.get(uri);
-    if (!doc) return;
-    send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, version: doc.version, diagnostics: diagnosticsFor(doc.text) } });
+  /** What the editor shows now, by address. */
+  const shown = new Map<string, string>();
+  /** Sends the messages of every file that has other ones than before; `edited` always gets its own. */
+  const publish = (edited: string) => {
+    const all = new Map<string, DiagOut[]>();
+    for (const uri of docs.keys()) for (const [of, messages] of space.programOf(uri).messages) all.set(of, messages);
+    for (const uri of shown.keys()) if (!all.has(uri)) all.set(uri, []);
+    for (const [uri, diagnostics] of all) {
+      const text = JSON.stringify(diagnostics);
+      if (uri !== edited && (shown.get(uri) ?? "[]") === text) continue;
+      if (diagnostics.length || docs.has(uri)) shown.set(uri, text); else shown.delete(uri);
+      send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, version: docs.get(uri)?.version, diagnostics } });
+    }
+  };
+  /** The document that a request is about, and its program. */
+  const asked = (params: any) => {
+    const uri = params?.textDocument?.uri, doc = docs.get(uri);
+    if (!doc) return null;
+    const it = space.programOf(uri);
+    return { uri, text: doc.text, offset: offsetAt(doc.text, params.position ?? { line: 0, character: 0 }), it, program: it.program, name: it.files.find((f) => f.uri === uri)?.name };
   };
 
-  const handle = (msg: any): { done?: boolean; code?: number } => {
-    const { id, method, params } = msg;
-    const isReq = id !== undefined && id !== null;
-    const reply = (result: any) => { if (isReq) send({ jsonrpc: "2.0", id, result }); };
+  const answer = (method: string, params: any): any => {
     switch (method) {
       case "initialize":
-        reply({
-          capabilities: {
-            textDocumentSync: 1,
-            hoverProvider: true,
-            definitionProvider: true,
-            documentSymbolProvider: true,
-            completionProvider: { triggerCharacters: ["."] },
-          },
-          serverInfo: { name: "hattele-lsp", version: "1.1.0" },
-        });
-        return {};
-      case "initialized":
-        return {};
-      case "shutdown":
-        shutdown = true;
-        reply(null);
-        return {};
-      case "exit":
-        return { done: true, code: shutdown ? 0 : 1 };
-      case "textDocument/didOpen": {
-        const td = params?.textDocument;
-        if (td) { docs.set(td.uri, { text: td.text ?? "", version: td.version ?? 0 }); publish(td.uri); }
-        return {};
-      }
-      case "textDocument/didChange": {
-        const td = params?.textDocument;
-        const changes = params?.contentChanges ?? [];
-        const last = changes[changes.length - 1];
-        if (td && last) { docs.set(td.uri, { text: last.text ?? "", version: td.version ?? 0 }); publish(td.uri); }
-        return {};
+        return {
+          capabilities: { textDocumentSync: 1, hoverProvider: true, definitionProvider: true, documentSymbolProvider: true, completionProvider: { triggerCharacters: ["."] } },
+          serverInfo: { name: "hattele-lsp", version: "1.2.0" },
+        };
+      case "shutdown": shutdown = true; return null;
+      case "textDocument/didOpen": case "textDocument/didChange": {
+        const td = params?.textDocument, text = method === "textDocument/didOpen" ? td?.text ?? "" : params?.contentChanges?.at(-1)?.text;
+        if (td && text !== undefined) { space.change(td.uri, { text, version: td.version ?? 0 }); publish(td.uri); }
+        return null;
       }
       case "textDocument/didClose": {
         const uri = params?.textDocument?.uri;
-        if (uri) {
-          docs.delete(uri);
-          send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: [] } });
-        }
-        return {};
+        if (docs.has(uri)) { space.change(uri, null); publish(uri); }
+        return null;
       }
       case "textDocument/hover": {
-        const uri = params?.textDocument?.uri;
-        const doc = uri ? docs.get(uri) : undefined;
-        if (!doc) { reply(null); return {}; }
-        const off = offsetAt(doc.text, params?.position?.line ?? 0, params?.position?.character ?? 0);
-        reply(hoverFor(doc.text, off));
-        return {};
+        const at = asked(params);
+        return at?.program ? hoverFor(at.program, at.name, at.offset) : null;
       }
       case "textDocument/definition": {
-        const uri = params?.textDocument?.uri;
-        const doc = uri ? docs.get(uri) : undefined;
-        if (!doc) { reply(null); return {}; }
-        const { program } = compileText(doc.text);
-        const off = offsetAt(doc.text, params?.position?.line ?? 0, params?.position?.character ?? 0);
-        const word = wordAt(doc.text, off);
-        const decl = program ? collectDecls(program).find((d) => d.name === word) : undefined;
-        reply(decl ? { uri, range: spanRange(doc.text, decl.sp) } : null);
-        return {};
+        const at = asked(params), sp = at?.program && definitionOf(at.program, at.name, at.offset, wordAt(at.text, at.offset));
+        return sp ? { uri: uriOf(at!.it, sp), range: rangeOf(sp) } : null;
       }
       case "textDocument/documentSymbol": {
-        const uri = params?.textDocument?.uri;
-        const doc = uri ? docs.get(uri) : undefined;
-        if (!doc) { reply([]); return {}; }
-        const { program } = compileText(doc.text);
-        const kindOf: Record<string, number> = { fn: 12, struct: 23, enum: 10, trait: 11, const: 14, typealias: 26 };
-        const symbols: any[] = [];
-        for (const item of program?.items ?? []) {
-          if (item.name && item.sp) symbols.push({ name: item.name, kind: kindOf[item.k] ?? 13, range: spanRange(doc.text, item.sp), selectionRange: spanRange(doc.text, item.sp) });
-        }
-        reply(symbols);
-        return {};
+        const at = asked(params);
+        return (at?.program?.items ?? []).flatMap((item: any) => (item.name && item.sp && item.sp.file === at!.name ? [{ name: item.name, kind: SYMBOL_KIND[item.k] ?? 13, range: rangeOf(item.sp), selectionRange: rangeOf(item.sp) }] : []));
       }
       case "textDocument/completion": {
-        const uri = params?.textDocument?.uri;
-        const doc = uri ? docs.get(uri) : undefined;
-        const off = doc ? offsetAt(doc.text, params?.position?.line ?? 0, params?.position?.character ?? 0) : 0;
-        const prefix = doc ? wordAt(doc.text.slice(0, off), off) : "";
-        const keywords = ["fn", "let", "mut", "struct", "enum", "impl", "trait", "pub", "const", "type", "return", "if", "else", "match", "while", "loop", "for", "in", "break", "continue", "as", "true", "false", "unsafe", "move", "self", "where", "mod", "use", "ref"];
-        const builtins = ["len", "str", "int", "float", "abs", "min", "max", "sqrt", "pow", "input", "args", "exit", "panic", "println!", "print!", "assert!", "assert_eq!", "vec!", "format!", "prove!", "env", "env_or", "time_ms", "sleep_ms", "random_i64", "read_file", "write_file", "json_parse", "json_stringify", "serve", "respond", "html_response", "json_response", "file_response", "with_cors", "with_header", "static_response", "db_open", "db_exec", "db_run", "db_query", "db_query_p", "db_close", "sha256_hex", "base64_encode", "base64_decode", "gzip_b64", "gunzip_b64", "regex_test", "regex_find", "regex_replace", "run_command", "py_call", "py_run", "npm_call", "path_join", "path_name", "path_ext", "path_exists", "is_dir", "list_dir", "mkdir", "remove_file", "set_env", "now_iso", "url_encode", "url_decode", "url_query_parse", "url_query_build", "query_get", "csv_parse", "csv_build", "read_bytes", "write_bytes", "append_file", "base64url_encode", "base64url_decode", "jwt_sign", "jwt_verify", "jwt_claims", "parse_cookies", "make_cookie", "log_debug", "log_info", "log_warn", "log_error", "has_flag", "flag_value", "positionals", "money_parse", "money_format", "date_parse_ms", "date_format_ms", "map_get_or", "uuid_v4", "redirect", "vec_with_capacity", "map_with_capacity", "arena_new", "arena_alloc", "arena_vec", "arena_string", "arena_used", "arena_count", "arena_reset", "arena_free", "pool_new", "pool_get", "pool_put", "pool_size", "Some", "None", "Ok", "Err", "Vec", "Map", "HashSet", "Option", "Result", "Json"];
-        const items: any[] = [];
-        for (const kw of keywords) if (!prefix || kw.startsWith(prefix)) items.push({ label: kw, kind: 14 });
-        for (const b of builtins) if (!prefix || b.startsWith(prefix)) items.push({ label: b, kind: 3 });
-        if (doc) {
-          const { program } = compileText(doc.text);
-          if (program) {
-            for (const d of collectDecls(program)) {
-              if (!prefix || d.name.startsWith(prefix)) items.push({ label: d.name, kind: 6 });
-            }
-          }
-        }
-        reply(items);
-        return {};
+        const at = asked(params), prefix = at ? at.text.slice(0, at.offset).match(/\w*$/)![0] : "";
+        const own = new Set(declarations(at?.program).map((d) => d.name));
+        return [...KEYWORDS.map((label) => ({ label, kind: 14 })), ...BUILTINS.map((label) => ({ label, kind: 3 })), ...[...own].map((label) => ({ label, kind: 6 }))].filter((x) => x.label.startsWith(prefix));
       }
-      default:
-        if (isReq) reply(null);
-        return {};
+      default: return null;
     }
   };
 
   let buf = Buffer.alloc(0);
-  const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
-    chunks.push(chunk as Buffer);
-    buf = Buffer.concat(chunks);
-    chunks.length = 0;
-    while (true) {
-      const headerEnd = buf.indexOf("\r\n\r\n");
-      if (headerEnd < 0) break;
-      const header = buf.subarray(0, headerEnd).toString("utf8");
-      const m = header.match(/Content-Length:\s*(\d+)/i);
-      if (!m) { buf = buf.subarray(headerEnd + 4); continue; }
-      const len = parseInt(m[1], 10);
-      if (buf.length < headerEnd + 4 + len) break;
-      const body = buf.subarray(headerEnd + 4, headerEnd + 4 + len).toString("utf8");
-      buf = buf.subarray(headerEnd + 4 + len);
+    buf = Buffer.concat([buf, chunk as Buffer]);
+    for (let end; (end = buf.indexOf("\r\n\r\n")) >= 0; ) {
+      const length = buf.subarray(0, end).toString("utf8").match(/Content-Length:\s*(\d+)/i);
+      if (!length) { buf = buf.subarray(end + 4); continue; }
+      const next = end + 4 + Number(length[1]);
+      if (buf.length < next) break;
+      const body = buf.subarray(end + 4, next).toString("utf8");
+      buf = buf.subarray(next);
       let msg: any;
       try { msg = JSON.parse(body); } catch { continue; }
-      const r = handle(msg);
-      if (r.done) return r.code ?? 0;
+      if (msg.method === "exit") return shutdown ? 0 : 1;
+      let result: any = null;
+      try { result = answer(msg.method, msg.params); }
+      catch (e: any) { process.stderr.write(`hattele lsp: ${e?.stack ?? e}\n`); }
+      if (msg.id !== undefined && msg.id !== null) send({ jsonrpc: "2.0", id: msg.id, result });
     }
-    if (buf.length === 0) chunks.length = 0;
-    else chunks.push(buf), (buf = Buffer.alloc(0));
   }
   return shutdown ? 0 : 1;
 }

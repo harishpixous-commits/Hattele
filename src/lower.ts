@@ -16,6 +16,7 @@
 //            this cannot express are compile errors (checkMutRefs), never silently dropped writes.
 import { type Code, INT_RANGES, builtinOf, collectCheckableFns, family, typeStr } from "./checker.ts";
 import { common } from "./common.ts";
+import { lineText } from "./parser.ts";
 import { firstName, tableOf } from "./signatures.ts";
 import { castForm } from "./types.ts";
 
@@ -656,7 +657,7 @@ class Lowering {
           return this.fail(not({ k: "binary", op, l, r, sp, _ty: "bool" }), what, sp);
         }, args.slice(0, 2).every(inert) ? 0 : 2));
       }
-      case "dbg": return this.ordered(e, args, ([v]) => block([stmt({ k: "macro", name: "eprintln", args: [text(`[line ${sp?.line ?? 0}] ${quoted(e._text ?? "value")} = {:?}`, sp), v], sp, _ty: "()" })], v, e), 1);
+      case "dbg": return this.ordered(e, args, ([v]) => block([stmt({ k: "macro", name: "eprintln", args: [text(`[${lineText(sp ?? {})}] ${quoted(e._text ?? "value")} = {:?}`, sp), v], sp, _ty: "()" })], v, e), 1);
       default:
         if (args.length && !(args[0].k === "lit" && args[0].litKind === "str")) args.unshift(text("{}", sp));
         return this.ordered(e, args, (args) => ({ ...e, args }));

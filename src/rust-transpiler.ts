@@ -108,7 +108,15 @@ const scalarRep = (ty: unknown): Rep | null => {
 };
 const isText = (ty: unknown): boolean => { const f = family(plain(ty)); return f === "str" || f === "char"; };
 const isVecTy = (ty: unknown): boolean => /^(Vec<|\[)/.test(plain(ty));
-const lineOf = (e: any): number => e?.sp?.line ?? 0;
+/** The files of the program after the first one, as far as the code that is being written needs them. */
+let files: string[] = [];
+/** A line as the runtime takes it: the upper half of the number says which of `files` it is in, 0 is the first file of the program. */
+const lineOf = (e: any): number => {
+  const { line = 0, file } = e?.sp ?? {};
+  if (file === undefined) return line;
+  if (!files.includes(file)) files.push(file);
+  return (files.indexOf(file) + 1) * 2 ** 32 + line;
+};
 const nameOf = (e: any): string | null => (e?.k === "name" ? e.name : null);
 
 /** `vec` marks a local array held as a native `Vec` of that scalar. */
@@ -168,13 +176,14 @@ class RustTranspiler {
   }
 
   emit(): string {
+    files = [];
     lower(this.program, this.checker);
     const parts: string[] = [RUST_PRELUDE.trimEnd(), RUST_PRELUDE_MARKER, ...[...this.fnByNode].map(([node, name]) => this.genFn(node, name))];
     parts.push(...this.closures, ...this.genChosen(), ...this.genChoices(), ...[...this.uniform].map((node) => this.genUniform(node)));
     parts.push(["fn __call_fn(id: usize, args: &mut [V], caps: &[V]) -> V {", "  match id {", ...this.callables.map((name, i) => `    ${i} => ${name}(args, caps),`), `    _ => __trap("bad closure id", 0),`, "  }", "}"].join("\n"));
     if (this.main) {
       const ssr = this.opts.ssrServe, args = this.main.params.length ? "__arrv(__args())" : "";
-      parts.push(`fn main() { __ht_install(__call_fn); __start(|| { n${this.fnByNode.get(this.main)}(${args}); ${ssr ? `__serve_pages(${ssr.port}, ${rustStr(ssr.title)}); ` : ""}}) }`);
+      parts.push(`fn main() { __ht_install(__call_fn); ${files.length ? `__files(&[${files.map(rustStr).join(", ")}]); ` : ""}__start(|| { n${this.fnByNode.get(this.main)}(${args}); ${ssr ? `__serve_pages(${ssr.port}, ${rustStr(ssr.title)}); ` : ""}}) }`);
     }
     return parts.join("\n\n") + "\n";
   }
@@ -598,7 +607,7 @@ class RustTranspiler {
     const lines: string[] = [];
     this.ctx.frames.push(new Map());
     for (const st of block.stmts) {
-      if (st.sp?.line) lines.push(`//hattele:${st.sp.line}`);
+      if (st.sp?.line) lines.push(`//hattele:${st.sp.line}${st.sp.file ? ` ${st.sp.file}` : ""}`);
       lines.push(...(st.k === "let" ? this.genLet(st) : this.run(st.expr, false)));
     }
     if (block.tail) lines.push(...(mode === "value" ? this.valueLines(block.tail, rep) : this.run(block.tail, mode === "return")));

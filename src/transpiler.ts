@@ -6,6 +6,7 @@
 // `hattele build --release` on the VM. Output runs under bun or node, and
 // `hattele build --exe` bundles it into a standalone binary via Bun.
 
+import { dirname, relative, resolve } from "node:path";
 import { COMMON, kindOf, methodFn } from "./common.ts";
 import { HOST } from "./host.ts";
 import { UI } from "./ui.ts";
@@ -384,28 +385,23 @@ function vlqEncode(v: number): string {
   } while (x > 0);
   return s;
 }
-export function buildSourceMap(js: string, sourceName: string): string {
-  const lines = js.split("\n");
-  const mappings: string[] = [];
-  let pendingLine: number | null = null;
-  let prevSrcLine = 0;
-  for (const line of lines) {
-    const m = line.match(/\/\/hattele:(\d+)/);
-    if (m) {
-      pendingLine = parseInt(m[1], 10) - 1;
-      mappings.push("");
-      continue;
+/** `nameOf`: what the map calls another file of the program than the first one. */
+export function buildSourceMap(js: string, sourceName: string, nameOf = (file: string) => file): string {
+  const sources = [sourceName], mappings: string[] = [];
+  let at = { line: 0, source: 0 }, next: typeof at | null = null;
+  for (const text of js.split("\n")) {
+    const mark = text.match(/^\s*\/\/hattele:(\d+)(?: (.+))?$/);
+    if (mark) {
+      const name = mark[2] === undefined ? sourceName : nameOf(mark[2]);
+      if (!sources.includes(name)) sources.push(name);
+      next = { line: +mark[1] - 1, source: sources.indexOf(name) };
     }
-    if (pendingLine !== null && line.trim() !== "") {
-      const delta = pendingLine - prevSrcLine;
-      mappings.push(vlqEncode(0) + vlqEncode(0) + vlqEncode(delta) + vlqEncode(0));
-      prevSrcLine = pendingLine;
-      pendingLine = null;
-    } else {
-      mappings.push("");
-    }
+    if (mark || !next || text.trim() === "") { mappings.push(""); continue; }
+    mappings.push([0, next.source - at.source, next.line - at.line, 0].map(vlqEncode).join(""));
+    at = next;
+    next = null;
   }
-  const map = { version: 3, sources: [sourceName], names: [], mappings: mappings.join(";") };
+  const map = { version: 3, sources, names: [], mappings: mappings.join(";") };
   return `//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map), "utf8").toString("base64")}`;
 }
 
@@ -473,7 +469,8 @@ class Transpiler {
     let out = parts.join("\n\n") + "\n";
     out = runtime(out, this.opts?.web) + "\n\n" + out;
     if (this.opts?.sourceMap !== false) {
-      out += buildSourceMap(out, this.opts?.sourceName ?? "input.ht") + "\n";
+      const [first] = this.program.files ?? [], nameOf = (file: string) => (first ? relative(dirname(first), resolve(file)).replace(/\\/g, "/") : file);
+      out += buildSourceMap(out, this.opts?.sourceName ?? "input.ht", nameOf) + "\n";
     }
     return out;
   }
@@ -601,7 +598,7 @@ class Transpiler {
   }
 
   genStmt(st: any) {
-    if (st.sp?.line) this.put(`//hattele:${st.sp.line}`);
+    if (st.sp?.line) this.put(`//hattele:${st.sp.line}${st.sp.file ? ` ${st.sp.file}` : ""}`);
     if (st.k === "let") this.genLet(st);
     else this.into(st.expr, DROP);
   }

@@ -5,12 +5,19 @@
 
 import type { Lexer, Tok } from "./lexer.ts";
 
-export interface Span { s: number; e: number; line: number; col: number }
+/** Where something stands. `file` is there when that is not the first file of the program. */
+export interface Span { s: number; e: number; line: number; col: number; file?: string }
 export class ParseError extends Error {
   line: number; col: number; pos: number;
   constructor(msg: string, tok: Tok) { super(msg); this.line = tok.line; this.col = tok.col; this.pos = tok.s; }
 }
-const span = (t: Tok): Span => ({ s: t.s, e: t.e, line: t.line, col: t.col });
+/** The file that is being read, unless it is the first one of the program. */
+let inFile: string | undefined;
+const span = (t: Tok): Span => (inFile === undefined ? { s: t.s, e: t.e, line: t.line, col: t.col } : { s: t.s, e: t.e, line: t.line, col: t.col, file: inFile });
+/** A place as messages and proofs carry it. */
+export const placeOf = (sp?: Partial<Span>): { line: number; col: number; file?: string } => (sp?.file === undefined ? { line: sp?.line ?? 1, col: sp?.col ?? 1 } : { line: sp.line ?? 1, col: sp.col ?? 1, file: sp.file });
+/** The line of a place, in words. */
+export const lineText = (at: { line?: number; file?: string }): string => `line ${at.line ?? 1}${at.file === undefined ? "" : ` of ${at.file}`}`;
 
 const BLOCK_LIKE = new Set(["if", "match", "while", "for", "loop", "block"]);
 const BLOCK_START = new Set(["if", "while", "loop", "for", "match", "{"]);
@@ -1290,8 +1297,9 @@ export class Parser {
       return this.finishPath(parts, ty, span(t));
     }
     if (t.t === "id" || t.t === "Self" || t.t === "self") {
-      const parts = this.parsePathParts();
-      return this.finishPath(parts, null, span(t));
+      const parts = this.parsePathParts(), sp = span(t);
+      sp.e = this.toks[this.i - 1].e;
+      return this.finishPath(parts, null, sp);
     }
     this.err(`expected an expression but found '${this.describe(t)}'`);
   }
@@ -1442,7 +1450,8 @@ export class Parser {
   }
 }
 
-export function parseSource(toks: Tok[], lex: Lexer): any {
-  const p = new Parser(toks, lex);
-  return p.parseProgram();
+/** `file`: the name for places in this text, when it is not the first file of the program. */
+export function parseSource(toks: Tok[], lex: Lexer, file?: string): any {
+  inFile = file;
+  try { return new Parser(toks, lex).parseProgram(); } finally { inFile = undefined; }
 }

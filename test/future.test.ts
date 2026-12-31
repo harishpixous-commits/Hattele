@@ -91,6 +91,22 @@ fn main() {
       expect(recheck.diagnostics.some((d) => d.code === "missing-effect" || d.code === "unused-variable")).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 60000);
+
+  test("corrects each file where it is wrong, and never makes a program worse", () => {
+    const dir = tmpDir(), file = join(dir, "main.ht"), module = join(dir, "part.ht"), text = (f: string) => readFileSync(f, "utf8").split("\n");
+    writeFileSync(file, 'mod part;\nstruct P { a: i64, b: i64 }\nfn main() { let P { a, b } = P { a: 1, b: 2 }; let (x, _) = (3, 4); part::f("x"); println!("{}", a); }');
+    writeFileSync(module, '\n#[effects("net")] fn g(url: str) -> str { http_get(url).unwrap_or("") }\n\n#[effects("net")] pub fn f(p: str) { let y = 1; write_file(p, g(p)); }');
+    try {
+      expect(spawnCli(["fix", file], dir).status).toBe(0);
+      expect(text(file)[2]).toBe('fn main() { let P { a, b: _b } = P { a: 1, b: 2 }; let (_x, _) = (3, 4); part::f("x"); println!("{}", a); }');
+      expect(text(module)).toEqual(["", '#[effects("net")] fn g(url: str) -> str { http_get(url).unwrap_or("") }', "", '#[effects("net", "fs")] pub fn f(p: str) { let _y = 1; write_file(p, g(p)); }']);
+      // the new name is a function here
+      const before = "fn _n() -> i64 { 1 }\nfn main() { let n = 2; println!(\"{}\", _n()); }";
+      writeFileSync(file, before);
+      const r = spawnCli(["fix", file], dir);
+      expect(`${r.status} ${readFileSync(file, "utf8")}`).toBe(`1 ${before}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60000);
 });
 
 describe("browser target + bench json", () => {

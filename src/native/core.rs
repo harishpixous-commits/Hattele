@@ -59,9 +59,18 @@ thread_local! {
     /// The part of the program that a trap ends: 0 all of it, 1 the answer to a request, 2 a thread.
     static __PART: Cell<u8> = Cell::new(0);
 }
+/// The files of the program after the first one. The upper half of a line number says which one it is in, 0 is the first.
+static __FILES: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+fn __files(names: &'static [&'static str]) { let _ = __FILES.set(names); }
+fn __place(line: i64) -> String {
+    match __FILES.get().and_then(|names| names.get(((line >> 32) as usize).wrapping_sub(1))) {
+        Some(file) => format!("line {} of {}", line & 0xffff_ffff, file),
+        None => format!("line {}", line),
+    }
+}
 fn __trap(msg: &str, line: i64) -> ! {
     let part = if cfg!(panic = "unwind") { __PART.with(|p| p.get()) } else { 0 };
-    if part < 2 { let _ = writeln!(std::io::stderr(), "error: {} (line {})", msg, line); }
+    if part < 2 { let _ = writeln!(std::io::stderr(), "error: {} ({})", msg, __place(line)); }
     if part > 0 { std::panic::resume_unwind(Box::new(msg.to_string())); }
     std::process::exit(1);
 }

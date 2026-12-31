@@ -4,6 +4,7 @@
 // pattern compilation, contract chunks for runtime checking in debug builds.
 
 import { typeStr } from "./checker.ts";
+import { placeOf } from "./parser.ts";
 import { common, methodFn } from "./common.ts";
 import { bindings, compiledFns, fieldKey, fitTarget, lower, narrowInt, sharedVars } from "./lower.ts";
 export const OP = {
@@ -36,6 +37,8 @@ const isFloat = (ty: unknown) => typeof ty === "string" && /^(&(mut\s+)?)*(f32|f
 
 export interface CompiledFn {
   name: string; idx: number; params: string[]; locals: number;
+  /** the file that `lines` are about, when it is not the first one of the program */
+  file?: string;
   code: number[]; consts: any[]; lines: number[]; upCount: number;
   node?: any; isMain?: boolean;
   contractRequires?: number[]; contractEnsures?: number[]; // chunk indices into functions[]
@@ -82,7 +85,7 @@ class Frame {
 export class Compiler {
   functions: CompiledFn[] = [];
   byNode = new Map<any, number>();
-  errors: { msg: string; line: number; col: number; pos: number }[] = [];
+  errors: { msg: string; line: number; col: number; file?: string; pos: number }[] = [];
   release: boolean;
   cur: CompiledFn | null = null;
   frameStack: Frame[] = [];
@@ -95,18 +98,18 @@ export class Compiler {
   private structIdx = new Map<string, number>();
 
   error(msg: string, sp: any) {
-    this.errors.push({ msg, line: sp?.line ?? 1, col: sp?.col ?? 1, pos: sp?.s ?? 0 });
+    this.errors.push({ msg, ...placeOf(sp), pos: sp?.s ?? 0 });
   }
 
-  private addFn(node: any, owner: string) {
-    const fn: CompiledFn = {
-      name: owner ? `${owner}::${node.name}` : node.name, idx: this.functions.length,
-      params: node.params.map((p: any) => (p.selfKind ? "self" : p.name)),
-      locals: 0, code: [], consts: [], lines: [], upCount: 0,
-      node, isMain: node.name === "main" && !owner,
-    };
+  /** A function that has no code yet. */
+  private newFn(name: string, params: string[], sp: any, more?: Partial<CompiledFn>): CompiledFn {
+    const fn: CompiledFn = { name, file: sp?.file, idx: this.functions.length, params, locals: 0, code: [], consts: [], lines: [], upCount: 0, ...more };
     this.functions.push(fn);
-    this.byNode.set(node, fn.idx);
+    return fn;
+  }
+  private addFn(node: any, owner: string) {
+    const params = node.params.map((p: any) => (p.selfKind ? "self" : p.name));
+    this.byNode.set(node, this.newFn(owner ? `${owner}::${node.name}` : node.name, params, node.sp, { node, isMain: node.name === "main" && !owner }).idx);
   }
 
   compile(): Bundle {
@@ -138,12 +141,7 @@ export class Compiler {
     const node = fn.node;
     if (node.contracts && !this.release) {
       const mkChunk = (expr: any, name: string, withResult: boolean): number => {
-        const idx = this.functions.length;
-        const cfn: CompiledFn = {
-          name, idx, params: [...fn.params, ...(withResult ? ["result"] : [])],
-          locals: 0, code: [], consts: [], lines: [], upCount: 0,
-        };
-        this.functions.push(cfn);
+        const cfn = this.newFn(name, [...fn.params, ...(withResult ? ["result"] : [])], expr.sp);
         const cframe = new Frame(null, new Set());
         this.frameStack = [cframe];
         this.cur = cfn;
@@ -152,7 +150,7 @@ export class Compiler {
         this.emit(OP.Return, expr.sp);
         cfn.locals = cframe.nextSlot;
         this.cur = fn; this.frameStack = [frame];
-        return idx;
+        return cfn.idx;
       };
       if (node._requires?.length) fn.contractRequires = node._requires.map((e: any, i: number) => mkChunk(e, `${fn.name}$requires${i || ""}`, false));
       if (node._ensures?.length) fn.contractEnsures = node._ensures.map((e: any, i: number) => mkChunk(e, `${fn.name}$ensures${i}`, true));
@@ -621,12 +619,7 @@ export class Compiler {
   }
 
   compileClosure(e: any) {
-    const cfn: CompiledFn = {
-      name: `<closure@${e.sp.line}>`, idx: this.functions.length,
-      params: e.params.map((p: any) => p.name),
-      locals: 0, code: [], consts: [], lines: [], upCount: 0,
-    };
-    this.functions.push(cfn);
+    const cfn = this.newFn(`<closure@${e.sp.line}>`, e.params.map((p: any) => p.name), e.sp);
     const outer = this.cur, frame = new Frame(this.frame, sharedVars(e));
     this.frameStack.push(frame);
     this.cur = cfn;

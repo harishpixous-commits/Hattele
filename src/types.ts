@@ -14,6 +14,7 @@
 import { type Checker, collectCheckableFns, typeStr } from "./checker.ts";
 import { methodFn } from "./common.ts";
 import { FN_SIGS, METHOD_SIGS, FIELD_SIGS, OPAQUE_TYPES, tableOf } from "./signatures.ts";
+import { placeOf } from "./parser.ts";
 import { checkMatch, irrefutable } from "./patterns.ts";
 
 export interface Interval { lo: number; hi: number }
@@ -280,20 +281,20 @@ export class TypeEngine {
   private why = "";
 
   constructor(private checker: Checker) {
-    for (const d of checker.diags) if (d.level === "error") this.reported.add(`${d.line}:${d.col}`);
+    for (const d of checker.diags) if (d.level === "error") this.reported.add(placeKey(d));
   }
 
   // ------------------------------------------------------------ reporting
 
   private error(msg: string, sp: any, code: string, b?: Body) {
     this.errors++;
-    const key = `${sp?.line ?? 1}:${sp?.col ?? 1}`;
+    const key = placeKey(placeOf(sp));
     if (this.reported.has(key)) return;
     this.reported.add(key);
     this.checker.error(b?.note ? `${msg} (${b.note})` : msg, sp, code);
   }
   private warn(msg: string, sp: any, code: string) {
-    const key = `w${sp?.line ?? 1}:${sp?.col ?? 1}:${code}`;
+    const key = `${placeKey(placeOf(sp))}:${code}`;
     if (this.reported.has(key)) return;
     this.reported.add(key);
     this.checker.warn(msg, sp, code);
@@ -641,12 +642,12 @@ export class TypeEngine {
     for (let i; (i = next.pop()); ) if (!live.has(i)) { live.add(i); next.push(...(calls.get(i) ?? [])); }
     const decls = new Map([...this.all, ...[...this.traits.values()].flatMap((t) => [...t.fns.values()])].map((d) => [d.node, d])), { program } = this.checker;
     program.code = collectCheckableFns(program).flatMap(({ node, owner }) => {
-      const d = decls.get(node), all = d ? [...d.insts.values()].slice(0, d.endless ? 1 : undefined) : [], used = all.filter((i) => live.has(i));
+      const d = decls.get(node), all = d ? copiesOf(d) : [], used = all.filter((i) => live.has(i));
       for (const i of all) if (i.self) i.node._self = typeStr(written(i.self));
       if (!d?.open) return [{ node, owner, dead: false }];
-      return (used.length ? used : all).map((i) => {
+      return (used.length ? used : all).map((i, _, copies) => {
         this.spell(i);
-        if (used.length > 1) i.node._label = calledWith(i.node.name, i.params.map(freeze));
+        if (copies.length > 1) i.node._label = calledWith(i.node.name, i.params.map(freeze));
         return { node: i.node, owner: ownerOf(i), dead: !used.length };
       });
     });
@@ -923,7 +924,7 @@ export class TypeEngine {
     const why = this.why ? `: ${this.why}` : "";
     this.why = "";
     const w = show(want), g = show(got);
-    this.error(`mismatched types: ${what} expects \`${w}\`, found \`${g}\`${why && !why.includes(g) ? why : why.replace(/^: /, "; ")}${this.hint(want, got)}`.replace(/(returns|clause|measure|condition|guard) expects/, "$1 expects"), blame(e).sp ?? e.sp, why.startsWith(": it takes ") ? "arity" : code, cx.b);
+    this.error(`mismatched types: ${what}${what.endsWith(" returns") ? "" : " expects"} \`${w}\`, found \`${g}\`${why && !why.includes(g) ? why : why.replace(/^: /, "; ")}${this.hint(want, got)}`, blame(e).sp ?? e.sp, why.startsWith(": it takes ") ? "arity" : code, cx.b);
   }
   private hint(want0: Ty, got0: Ty): string {
     const want = prune(want0), got = prune(got0);
@@ -2365,6 +2366,9 @@ function headArgs(t: Ty | undefined, name: string): Ty[] | null {
   const p = t && prune(t);
   return p && !p.v && p.n === name ? p.a : null;
 }
+/** The code of a function that nobody called when it was looked at does not count once there are calls. */
+const copiesOf = (d: FnDecl): Inst[] => [...d.insts].flatMap(([key, i]) => (key === "solo" && d.insts.size > 1 ? [] : [i])).slice(0, d.endless ? 1 : undefined);
+const placeKey = (at: { line: number; col: number; file?: string }) => `${at.file ?? ""}:${at.line}:${at.col}`;
 /** The type once it is known; a literal that nothing else decided is an `i64`. */
 function settled(t0: Ty): TCon | null {
   const t = prune(t0);

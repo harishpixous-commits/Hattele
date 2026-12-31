@@ -387,7 +387,8 @@ class Gen {
     for (let k = 1 + this.rnd(3); k > 0; k--) lines.push(this.stmt(c, 3));
     const tail = this.any(c, 4);
     this.known = i + 1;
-    return `fn ${this.self}<T: Copy + PartialEq + Debug>(n: i64, mut q: T, mut u: T, mut p: bool) -> T {
+    const head = `fn ${this.self}<T: Copy + PartialEq + Debug>(n: i64, mut q: T, mut u: T, mut p: bool) -> T {`;
+    return this.opts.skip?.has(-1 - i) ? `${head} if p { q } else { u } }` : `${head}
     let mut v = vec![n, 2, 3]; let mut w = P { a: n, b: p, v: vec![4, 5] }; let mut z = ${this.opts.rust ? "String::new()" : '""'};
     ${lines.join("\n    ")}
     print!("| {:?} {:?} {:?} {} {} ", q, u, v, w.a, z);
