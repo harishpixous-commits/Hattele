@@ -317,7 +317,7 @@ async function compileFilesParallel(files: string[], opts: { release?: boolean; 
   const checker = new Checker(program, { verifyCache: opts.verifyCache, deferVerify: true });
   checker.check();
   checker.obligations = await parallelVerify(program, checker);
-  checker.verifyNeverPanics();
+  checker.verifyWholes();
   return generate(program, checker, source, !!opts.release, t0);
 }
 
@@ -1597,8 +1597,8 @@ function cmdAdd(dep: string, registry?: string | null): number {
 function collectTestFns(program: any): any[] {
   const out: any[] = [];
   for (const item of program.items ?? []) {
-    if (item.k === "fn" && (item.attrs ?? []).some((a: string) => a === "test" || a.startsWith("test"))) out.push(item);
-    else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && (sub.attrs ?? []).some((a: string) => a === "test")) out.push(sub);
+    if (item.k === "fn" && item.attrs?.includes("test")) out.push(item);
+    else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && sub.attrs?.includes("test")) out.push(sub);
   }
   return out;
 }

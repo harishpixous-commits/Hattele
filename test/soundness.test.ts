@@ -165,11 +165,26 @@ describe("&mut to scalars", () => {
     ["mut-ref-unsupported", "fn main() { let mut x = 1; let r = &mut x; *r = 2; }"],
     ["mut-ref-unsupported", "fn f(v: &mut Vec<i64>) { *v = vec![]; } fn main() { let mut v = vec![1]; f(&mut v); }"],
     ["assign-shared-ref", "fn f(d: &i64) { *d = 0; } fn main() { let x = 1; f(&x); }"],
+    // a pattern gives copies of numbers: assigning through one would silently change nothing
+    ["mut-ref-unsupported", "fn main() { let mut v = vec![1, 2]; for x in &mut v { *x += 1; } }"],
+    ["mut-ref-unsupported", "fn main() { let mut o = Some(5); match &mut o { Some(x) => { *x = 6; } None => {} } }"],
+    ["mut-ref-unsupported", "fn main() { let mut t = (1, 2); let (a, b) = &mut t; *a = b; }"],
+    ["assign-immutable", "fn main() { let c = Box::new(7); *c = 9; }"],
+    // a loop that goes over a list would see the change, or never end
+    ["use-while-borrowed", "fn main() { let mut v = vec![1]; for x in v { v.push(x); } }"],
+    ["use-while-borrowed", "struct P { v: Vec<i64> } impl P { fn add(&mut self, x: i64) { self.v.push(x); } fn f(&mut self) { for x in &self.v { self.add(x); } } } fn main() { }"],
+    ["use-while-borrowed", "fn main() { let mut m: Map<str, i64> = Map::new(); for (k, n) in &m { m.remove(k); } }"],
+    ["use-while-borrowed", "fn main() { let mut v = vec![1]; for x in &v { v = vec![*x]; } }"],
     ["borrow-immutable", "fn f(d: &mut i64) { *d = 0; } fn main() { let x = 1; f(&mut x); }"],
     ["double-mut-borrow", "fn f(a: &mut i64, b: &mut i64) { *a = *b; } fn main() { let mut x = 1; f(&mut x, &mut x); }"],
   ];
   for (const [code, src] of rejected) test(`${code}: ${src.slice(0, 40)}`, () => expect(codesOf(src)).toContain(code));
 
+  test("a loop may change other fields and what it goes over a copy of", () => {
+    expect(runBoth(`struct P { v: Vec<i64>, n: i64 } struct Q { k: i64 }
+      impl P { fn f(&mut self) { for x in &self.v { self.n += x; } for x in self.v.clone() { self.v.push(x); } } }
+      fn main() { let mut p = P { v: vec![1, 2], n: 0 }; p.f(); let mut qs = vec![Q { k: 1 }]; for q in &mut qs { q.k += 1; } println!("{:?} {} {}", p.v, p.n, qs[0].k); }`)).toBe("[1, 2, 1, 2] 3 2");
+  });
   test("a place that is borrowed `&mut` cannot be used by a later argument", () => {
     const items = `struct P { x: i64, y: i64, v: Vec<i64> }
       impl P { fn a(&mut self, n: &mut i64) { *n = 1; } fn b(&self, n: &mut i64) { *n = 2; } fn c(&mut self, k: i64) {} fn get(&self) -> i64 { self.x } }

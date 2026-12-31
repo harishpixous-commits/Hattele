@@ -27,7 +27,7 @@ fn main() {
     for (i, x) in vec![1, 2].iter().enumerate() { local[i] = x * 100; }
     let mut seen = 0; for x in &local { if x < 0 { continue; } seen += x; if seen > 250 { break; } }
     println!("{} {:?}", seen, local);
-    let mut grow = vec![1]; for x in grow { if len(grow) < 5 { grow.push(x + 1); } } println!("{:?}", grow);
+    let mut grow = vec![1, 2]; for x in grow.clone() { grow.push(x + 1); } println!("{:?}", grow);
     let mut shared = vec![1, 2, 3]; touch(&mut shared); println!("{:?} {}", shared, total(&shared));
     let mut one = vec![1, 2]; bump(&mut one[1]); println!("{:?}", one);
     let mut cap = vec![1, 2]; let mut add = |x: i64| { cap.push(x); }; add(3); add(4); println!("{:?}", cap);

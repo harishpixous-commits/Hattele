@@ -23,6 +23,38 @@ function why(fn: string): string {
   return o[0].status === "proved" ? "" : o[0].msg;
 }
 
+/** Why the function may never end, or "" when it provably ends. */
+function endless(items: string, fn: string, attrs = "#[total]"): string {
+  const r = compileSource(`${items}\n${attrs}\n${fn}\nfn main() { }`);
+  expect(r.parseError ?? r.diagnostics.filter((d) => d.level === "error")).toEqual([]);
+  return r.obligations.find((o) => o.kind === "termination" && o.status !== "proved")?.msg ?? "";
+}
+
+describe("`#[total]` speaks about everything a function runs", () => {
+  const items = `
+    struct P { x: i64 } impl P { fn down(&self, n: i64) -> i64 decreases { n } { if n <= 0 { self.x } else { self.down(n - 1) } } fn round(&self, n: i64) -> i64 { self.round(n) } }
+    fn even(n: i64) -> bool requires { n >= 0 } decreases { 2 * n } { if n == 0 { true } else { odd(n - 1) } }
+    fn odd(n: i64) -> bool requires { n >= 0 } decreases { 2 * n + 1 } { if n == 0 { false } else { even(n - 1) } }
+    fn ping(n: i64) -> i64 { pong(n) } fn pong(n: i64) -> i64 { ping(n - 1) }
+    fn spin() -> i64 { let mut i = 0; loop { i += 1; if i > 5 { break; } } i } fn up(n: i64) -> i64 { let mut i = 0; while i < n decreases { n - i } { i += 1; } i }
+    trait Shape { fn area(&self) -> i64; } struct Sq { n: i64 } impl Shape for Sq { fn area(&self) -> i64 { spin() } }
+    fn pick(f, x: i64) -> i64 { f(x) } fn tree(n: i64) -> i64 { [1, 2].map(|x| tree(n - x)).sum() }`;
+  for (const fn of [
+    "fn t(p: &P) -> i64 { p.down(5) + p.down(2) }", "fn t(n: i64) -> bool requires { n >= 0 } { even(n) || odd(n) }", "fn t(v: Vec<i64>) -> i64 { v.map(up).sum() }",
+    "fn t(n: i64) -> i64 { let mut s = 0; for i in 0..n { s += i % 3; } s }", "fn t(n: i64) -> i64 { if n > 3 { t(n - 2) } else { 0 } }",
+  ]) test(fn, () => expect(endless(items, fn)).toBe(""));
+  for (const [fn, why] of [
+    ["fn t(p: &P) -> i64 { p.round(1) }", "it runs `round`, and there recursive call"], ["fn t(n: i64) -> i64 { up(ping(n)) }", "here from `ping` to `pong`) (line 5)"],
+    ["fn t() -> i64 { let f = |x| x + spin(); f(1) }", "it runs `spin`, and there loop"], ["fn t(s: Shape) -> i64 { s.area() }", "it runs `spin`"],
+    ["fn t(f) -> i64 { f(1) }", "the call of `f` runs a function that is not known here"], ["fn t(v: Vec<i64>, f) -> Vec<i64> { v.map(f) }", "`map` runs a function that is not known here"],
+    ["fn t() -> str { input() }", "`input` waits"], ["fn t(n: i64) -> i64 { tree(n) }", "it runs `tree`"], ["fn t(v: Vec<i64>) -> i64 { if len(v) > 9 { v.map(|x| t(vec![x])).sum() } else { 0 } }", "recursive call"],
+    ["fn t(x: f64) -> f64 { if x > 0.0 { t(x / 2.0) } else { x } }", "recursive call"],
+  ]) test(fn, () => expect(endless(items, fn)).toContain(why));
+  test("`#![total]` asks it of every function", () => {
+    expect(endless("#![total]\nfn f() -> i64 { let mut i = 0; while i < 5 { i += 1; } i }", "fn t() { }", "")).toContain("loop termination not established");
+  });
+});
+
 describe("`#[never_panics]` is proved", () => {
   for (const fn of [
     "fn t(x: i64) -> i64 requires { x < 100 } { x + 1 }",

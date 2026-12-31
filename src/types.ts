@@ -105,10 +105,11 @@ export function foundType(e: any): string | null {
   const p = e._t && settled(e._t);
   return p && complete(p) ? (p.n === "fn" ? "closure" : show(decided(p))) : null;
 }
-/** A type as it stands in the text of a program. */
+/** A type as it stands in the text of a program. No value has the type `!`: `()` will do, as in Rust. */
 function written(t0: Ty): any {
   const t = settled(t0), name = (n: string, args: any[] = []) => ({ k: "tname", name: n, args });
-  if (!t || t.n === "?" || t.n === "!") return name("unknown");
+  if (!t || t.n === "?") return name("unknown");
+  if (t.n === "!") return { k: "ttuple", elems: [] };
   if (t.n === "(") return { k: "ttuple", elems: t.a.map(written) };
   if (t.n.startsWith("dyn ")) return { k: "tdyn", inner: name(t.n.slice(4)) };
   return t.n === "fn" ? name("closure") : t.n === "Range" ? name("range") : name(t.n, t.a.map(written));
@@ -451,8 +452,9 @@ export class TypeEngine {
     if (OPAQUE_TYPES.has(name)) return con(name);
     if (TRANSPARENT.has(name)) return args()[0] ?? fresh();
     if (name === "closure" || name === "fn") return fresh();
-    if (name === "unknown" || name === "Self") return ANY;
-    this.error(`cannot find type \`${name}\` in this scope${this.near(name, this.typeNames())}`, ty.sp ?? sp, "unknown-type");
+    // `written` says so, a program cannot
+    if (name === "unknown" && !ty.sp) return ANY;
+    this.error(name === "Self" ? "`Self` has a meaning only in an `impl` or a trait" : `cannot find type \`${name}\` in this scope${this.near(name, this.typeNames())}`, ty.sp ?? sp, "unknown-type");
     return ANY;
   }
   private typeNames(): string[] {
@@ -594,6 +596,7 @@ export class TypeEngine {
     for (const d of this.all) d.open = this.isOpen(d);
     for (const [name, t] of this.traits) for (const d of t.fns.values()) { d.open = true; this.signatureTypes(d, new Map([...t.generics, ...(d.node.generics ?? [])].map((g) => [g, ANY])), con("dyn " + name)); }
     for (const d of this.all) if (d.trait) this.checkImplSig(d);
+    for (const { node } of this.all) if (node.attrs?.includes("test") && (node.params?.length || node.generics?.length)) this.error(`a test runs without arguments, so \`${node.name}\` cannot have parameters`, node.sp, "arity");
     for (const [name, c] of this.consts) this.constType(name, c);
     this.constValues();
     for (const [name, d] of this.structs) this.checkGhosts(name, d);
@@ -674,7 +677,7 @@ export class TypeEngine {
     node.generics = [];
     node.bounds = [];
     node.params.forEach((p: any, k: number) => { if (!p.selfKind) p.ty ??= written(i.params[k]); });
-    node.ret ??= written(i.ret);
+    node.ret ??= written(isNever(i.ret) ? ANY : i.ret);
     node._types = `${this.keyOf(gens, self, i.params)} -> ${show(i.ret)}`;
   }
   /** The code for the methods that are called on values of `dyn Trait`: that of every struct which has the trait, by `Type::method`. */

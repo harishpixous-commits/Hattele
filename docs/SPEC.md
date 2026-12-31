@@ -40,8 +40,8 @@ debug), `ensures { boolExpr }` (`result` names the return value), `invariant { b
 `decreases { intExpr }`. In `ensures`, `x.old` is the value of a reference on entry, `x.new` and
 `x.now` the current one. The verifier keeps them apart; the check that a debug build makes while
 it runs has no copy of the old value yet and reads the current one for all three.
-Attributes: `#[total]` (every loop and recursion has to be shown to end), `#[never_panics]`
-(nothing the function runs may stop the program, see section 5), `#[unconfined]` (I/O allowed;
+Attributes: `#[total]` (the function and everything it runs has to be shown to end, see section 3),
+`#[never_panics]` (nothing it runs may stop the program, see section 5), `#[unconfined]` (I/O allowed;
 documentation-level in v1), `#![total]` / `#![never_panics]` crate defaults; trait default method
 bodies are used when an impl omits them.
 
@@ -147,9 +147,20 @@ arm that can never be reached is a warning (`unreachable-arm`), and the pattern 
 ### Loops and termination annotations
 
 `while c invariant { P } decreases { m } { ... }`, `loop invariant { P } decreases { m } { ... }`,
-`for x in iter invariant { P } { ... }`. Bounded `for` over ranges/collections
-terminates by construction; `while`/`loop` in `#[total]` functions need a decreasing
-variant that is known to stay non-negative; without a lower bound the result is unknown.
+`for x in iter invariant { P } { ... }`. A `for` over a range or a collection ends by itself: the
+loop may not change the variable or field it goes over (`use-while-borrowed`; go over a `.clone()`
+or over the indices). In a `#[total]` function, and in all functions that it runs,
+
+- `while` and `loop` need a `decreases` measure that is known to stay non-negative and gets smaller
+  on every pass;
+- a call that can lead back to its function, directly or through other functions, methods and
+  implementations of a trait, has to make the measure smaller: the `decreases` of the called function,
+  worked out for its arguments, is below the one that the caller had when it began. Without a
+  `decreases` the measure is the first argument, if it is an integer;
+- what waits for something outside of the program (`input`, `serve`, `chan_recv`, …) or runs a
+  function that is not known there is never shown to end.
+
+What cannot be shown is `unknown`, with the function and the line that is the reason.
 
 ## 4. Semantics notes
 

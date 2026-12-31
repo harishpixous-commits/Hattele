@@ -35,8 +35,6 @@ const NO_EXCL: Map<string, Set<number>> = new Map();
 const CMP = new Set(["<", "<=", ">", ">=", "==", "!="]);
 const NEG: Record<string, string> = { "<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "==" };
 const FLIP: Record<string, string> = { "<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!=" };
-/** Is it one function, for the same or for other types? */
-const sameFn = (a: any, b: any): boolean => (a._decl ?? a) === (b._decl ?? b);
 const ASSIGN_OPS: Record<string, string> = { "+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%", "<<=": "<<", ">>=": ">>" };
 
 // Native methods that never change their receiver. Anything not listed is
@@ -53,6 +51,8 @@ const PURE_METHODS = new Set([
 
 /** Built-in methods that run the function they are given as their last argument. */
 const TAKES_FN = new Set(["map", "filter", "retain", "fold", "reduce", "find", "any", "all", "min_by", "max_by", "sort_by", "sort_by_key", "unwrap_or_else", "and_then"]);
+/** Built-in functions that run until something outside of the program happens. */
+const WAITS = new Set(["input", "read_line", "run_command", "py_call", "py_run", "npm_call", "serve", "serve_ws", "ws_recv_async", "tcp_accept", "tcp_recv", "udp_recv", "udp_recv_from", "chan_recv", "thread_join", "join_all"]);
 /** Built-in methods that divide, and what they compute. */
 const DIVIDES: Record<string, string> = { div_euclid: "/", wrapping_div: "/", saturating_div: "/", rem_euclid: "%", wrapping_rem: "%" };
 
@@ -99,6 +99,39 @@ function visit(e: any, f: (x: any) => boolean | void) {
   if (Array.isArray(e)) { for (const x of e) visit(x, f); return; }
   if (e.k && f(e) === false) return;
   eachChild(e, (x) => visit(x, f));
+}
+
+/** Arguments a call may write through without an explicit `&mut` at the call site. */
+function mutatedArgs(e: any): any[] {
+  const out: any[] = [];
+  const sig = e._sig ?? e._dyn;
+  (e.args ?? []).forEach((a: any, i: number) => {
+    if (!a || !placeOf(a) || a.k === "ref") return;
+    const p = (e.k === "method" ? sig?.params?.filter((p: any) => !p.selfKind) : sig?.params)?.[i];
+    if (sig) { if (p?.selfKind === "mutref" || (p?.ty?.k === "tref" && p.ty.mut)) out.push(a); return; }
+    // Unknown callee (closure variable): it may hold a mutable borrow.
+    if (builtinOf(e) === null && !e._variant && !e._struct && !isScalar(a)) out.push(a);
+  });
+  return out;
+}
+function mutatesReceiver(e: any): boolean {
+  const sig = e._sig ?? e._dyn;
+  if (sig) return sig.params.some((p: any) => p.selfKind === "mutref");
+  if (isScalar(e.obj)) return false;
+  return !PURE_METHODS.has(e.name);
+}
+/** The places this node itself writes. */
+function written(x: any): any[] {
+  if (x.k === "assign") return [x.target];
+  if (x.k === "ref" && x.mut) return [x.expr];
+  if (x.k === "method" && mutatesReceiver(x)) return [x.obj];
+  return x.k === "call" ? mutatedArgs(x) : [];
+}
+/** Every place that something in `e` writes. */
+export function allWritten(e: any): any[] {
+  const out: any[] = [];
+  visit(e, (x) => { out.push(...written(x)); });
+  return out;
 }
 
 /** Expressions whose value cannot be read off the state after evaluating them. */
@@ -183,8 +216,9 @@ function substNames(e: any, map: Map<string, any>): any {
   return o;
 }
 
-export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; add: Add; stops?: Stops }): void {
-  const { total, add, stops } = opts;
+/** `again` asks for proofs that the function ends. It says whether a function that is called here can lead back to `node`. */
+export function verifyFlow(checker: Checker, node: any, opts: { add: Add; stops?: Stops; again?: (f: any) => boolean }): void {
+  const { add, stops, again } = opts;
   const params: any[] = node.params ?? [];
   const idOf = (p: any): string => (p.selfKind ? "self" : varId(p));
   const paramIds = new Set<string>(params.map(idOf));
@@ -227,20 +261,25 @@ export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; 
 
   // ---- what can stop the program although no obligation speaks of it ----
   const may = (why: string, sp: any, s: State) => { if (stops && emit && !s.dead) stops.may(why, sp); };
+  const endless = (why: string, sp: any, s: State) => { if (again && !s.dead) report("termination", why, sp, "unknown"); };
   /** Variables that always hold a function named or written here: what that does is looked at where it stands. */
   const ownClosures = new Set<string>();
-  if (stops) visit(node.body, (x) => { if (x.k === "let" && (x.init?.k === "closure" || x.init?._fn)) for (const id of boundIds(x.pat)) if (!mutatedAnywhere.has(id)) ownClosures.add(id); });
+  if (stops || again) visit(node.body, (x) => { if (x.k === "let" && (x.init?.k === "closure" || x.init?._fn)) for (const id of boundIds(x.pat)) if (!mutatedAnywhere.has(id)) ownClosures.add(id); });
   const ownFn = (e: any): boolean => e.k === "closure" || !!e._fn || (e.k === "name" && ownClosures.has(varId(e)));
   const constants = new Set<any>();
   /** Built-ins, functions of the program and closures that a call may run. */
   const callStops = (e: any, s: State) => {
-    if (!stops || !emit || s.dead || e._variant || e._struct) return;
-    if (e._sig) { stops.calls(e._sig.node); return; }
-    if (e._dyn) { for (const node of checker.implementations(e.name)) stops.calls(node); return; }
+    if (!(stops || again) || !emit || s.dead || e._variant || e._struct) return;
+    if (e._sig || e._dyn) {
+      for (const f of e._sig ? [e._sig.node] : checker.implementations(e.name)) { stops?.calls(f); if (again?.(f)) recursionObligation(e, f, s); }
+      return;
+    }
     const args: any[] = e.args ?? [], path = e.k === "call" && e.f?.k === "path" ? e.f.parts : null, own = path ? path[path.length - 1] : builtinOf(e);
-    if (own === null) { if (!ownFn(e.f)) may(`the call of \`${e.f?.name ?? "a value"}\` runs a function that is not known here`, e.sp, s); return; }
+    const unknown = (what: string) => { const why = `${what} runs a function that is not known here`; may(why, e.sp, s); endless(why, e.sp, s); };
+    if (own === null) { if (!ownFn(e.f)) unknown(`the call of \`${e.f?.name ?? "a value"}\``); return; }
     if (own === "new" && path) return;
-    if (TAKES_FN.has(own) && !ownFn(args[args.length - 1])) may(`\`${own}\` runs a function that is not known here`, e.sp, s);
+    if (TAKES_FN.has(own) && !ownFn(args[args.length - 1])) unknown(`\`${own}\``);
+    if (WAITS.has(own)) endless(`\`${own}\` waits for something outside of the program`, e.sp, s);
     const x = e.k === "method" ? e.obj : args[0], ty = String(x?._ty ?? "unknown");
     if (own === "abs" && isInt(x)) { const r = INT_RANGES[baseType(ty.replace(/^(&mut\s+|&)+/, ""))], v = evalIv(x, s); if (!r || -v.lo > r.hi) may("`abs` may overflow", e.sp, s); return; }
     if ((own === "int" || own === "float") && e.k === "call" && ["int", "float", "bool"].includes(plainFamily(x))) return;
@@ -248,41 +287,10 @@ export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; 
     if (!isTotal(e.k === "method" || path ? ty : "", own)) may(`\`${own}\` may stop the program`, e.sp, s);
   };
 
-  /** The places this node itself writes. */
-  function written(x: any): any[] {
-    if (x.k === "assign") return [x.target];
-    if (x.k === "ref" && x.mut) return [x.expr];
-    if (x.k === "method" && mutatesReceiver(x)) return [x.obj];
-    return x.k === "call" ? mutatedArgs(x) : [];
-  }
-  function allWritten(e: any): any[] {
-    const out: any[] = [];
-    visit(e, (x) => { out.push(...written(x)); });
-    return out;
-  }
   /** `earlier` was computed before `later`: does `later` change a variable it read? */
   function stale(earlier: any, later: any[]): boolean {
     const ws = later.flatMap(allWritten).map((t) => placeOf(t)?.root);
     return ws.length > 0 && collectNames(earlier).some((n) => ws.includes(n));
-  }
-  function mutatesReceiver(e: any): boolean {
-    const sig = e._sig ?? e._dyn;
-    if (sig) return sig.params.some((p: any) => p.selfKind === "mutref");
-    if (isScalar(e.obj)) return false;
-    return !PURE_METHODS.has(e.name);
-  }
-  /** Arguments a call may write through without an explicit `&mut` at the call site. */
-  function mutatedArgs(e: any): any[] {
-    const out: any[] = [];
-    const sig = e._sig ?? e._dyn;
-    (e.args ?? []).forEach((a: any, i: number) => {
-      if (!a || !placeOf(a) || a.k === "ref") return;
-      const p = (e.k === "method" ? sig?.params?.filter((p: any) => !p.selfKind) : sig?.params)?.[i];
-      if (sig) { if (p?.selfKind === "mutref" || (p?.ty?.k === "tref" && p.ty.mut)) out.push(a); return; }
-      // Unknown callee (closure variable): it may hold a mutable borrow.
-      if (builtinOf(e) === null && !e._variant && !e._struct && !isScalar(a)) out.push(a);
-    });
-    return out;
   }
 
   // ---- state helpers ----
@@ -488,23 +496,23 @@ export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; 
     }
   };
 
-  const recursionObligation = (e: any, s: State) => {
-    if (!total || !emit) return;
-    const dec = node.contracts?.decreases ?? (() => { const p = params.find((q) => !q.selfKind && q.name !== "_"); return p ? { k: "name", name: p.name, _ty: p.ty ? baseTypeOf(p) : "unknown" } : null; })();
+  /** A call that can lead back to this function: the measure of the called one has to be smaller than the measure here was. */
+  const recursionObligation = (e: any, f: any, s: State) => {
+    const mine = measureOf(node), next = measureOf(f), ps: any[] = f.params ?? [], args: any[] = e.k === "method" ? [e.obj, ...e.args] : e.args ?? [];
     let ok = false;
-    if (dec && !hasEffects(dec)) {
-      const names = collectNames(dec);
+    if (mine && next && !inClosure && !hasEffects(mine) && !hasEffects(next)) {
       const map = new Map<string, any>();
-      params.forEach((p, i) => { if (!p.selfKind && e.args?.[i]) map.set(p.name, e.args[i]); });
-      const known = names.every((n) => map.has(n) && !s.mutated.has(n) && !unstable.has(n) && !hasEffects(map.get(n)));
-      if (known) {
-        const smaller = evalB({ k: "binary", op: "<", l: substNames(dec, map), r: dec, _ty: "bool" }, s) === true;
-        ok = smaller && nonNegative(dec, s);
-      }
+      ps.forEach((p, i) => { if (args[i]) map.set(p.selfKind ? "self" : p.name, args[i]); });
+      ok = collectNames(mine).every((n) => !s.mutated.has(n) && !unstable.has(n)) && collectNames(next).every((n) => map.has(n) && !hasEffects(map.get(n)))
+        && evalB({ k: "binary", op: "<", l: substNames(next, map), r: mine, _ty: "bool" }, s) === true && nonNegative(mine, s);
     }
-    report("termination", ok ? "recursive call provably decreases the measure" : "recursive call termination not established (needs a `decreases` measure that stays >= 0 and gets smaller at every call)", e.sp, ok ? "proved" : "unknown");
+    report("termination", ok ? "recursive call provably decreases the measure" : `recursive call termination not established (needs a \`decreases\` measure that stays >= 0 and gets smaller at every call${f === node ? "" : `, here from \`${node.name}\` to \`${f.name}\``})`, e.sp, ok ? "proved" : "unknown");
   };
-  const baseTypeOf = (p: any) => (p.ty?.k === "tname" ? p.ty.name : "unknown");
+  /** What gets smaller: `decreases`, or else the first argument if it is an integer. */
+  const measureOf = (f: any): any => {
+    const p = (f.params ?? []).find((q: any) => !q.selfKind && q.name !== "_");
+    return f.contracts?.decreases ?? (p?.ty?.k === "tname" && family(p.ty.name) === "int" ? { k: "name", name: p.name, _ty: p.ty.name } : null);
+  };
   const nonNegative = (e: any, s: State): boolean => {
     if (evalIv(e, s).lo >= 0) return true;
     const c = canon(e);
@@ -537,8 +545,8 @@ export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; 
     switch (e.k) {
       case "lit": return;
       case "name": case "path":
-        if (!stops || !emit || s.dead) return;
-        if (e._fn) stops.calls(e._fn);
+        if (!(stops || again) || !emit || s.dead) return;
+        if (e._fn) { stops?.calls(e._fn); if (again?.(e._fn)) endless(`\`${e._fn.name}\` is used as a value here, and what runs it can lead back to it`, e.sp, s); }
         // the value of a constant is worked out where it is used
         if (e._const && !constants.has(e._const)) { constants.add(e._const); walk(e._const.value, clone(s)); constants.delete(e._const); }
         return;
@@ -699,7 +707,6 @@ export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; 
     for (const a of e.args ?? []) {
       if (a?.k === "ref" && a.mut) walk(a.expr, s); else walk(a, s);
     }
-    if (e.k === "call" && e._sig && sameFn(e._sig.node, node) && !inClosure) recursionObligation(e, s);
     callObligations(e, s);
     callStops(e, s);
     const divides = e.k === "method" && isInt(e.obj) ? DIVIDES[builtinOf(e) ?? ""] : undefined;
@@ -837,9 +844,9 @@ export function verifyFlow(checker: Checker, node: any, opts: { total: boolean; 
     for (const st of [entry, ...ctx.breaks]) for (const n of head.mutated) st.mutated.add(n);
 
     if (e.k === "for") {
-      const endless = e.iter?.k === "range" && !e.iter.hi;
-      report("termination", endless ? "`for` over an open range may not terminate" : "bounded `for` loop terminates", e.sp, endless ? "unknown" : "proved");
-    } else if (total) {
+      const open = e.iter?.k === "range" && !e.iter.hi;
+      report("termination", open ? "`for` over an open range may not terminate" : "bounded `for` loop terminates", e.sp, open ? "unknown" : "proved");
+    } else if (again) {
       const ok = e.decreases ? loopDecreases(e, entry) : false;
       report("termination", ok ? "loop provably decreases its variant" : "loop termination not established (needs a `decreases` measure that stays >= 0 and gets smaller on every iteration)", e.sp, ok ? "proved" : "unknown");
     }

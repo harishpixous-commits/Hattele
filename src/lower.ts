@@ -16,6 +16,7 @@
 //            this cannot express are compile errors (checkMutRefs), never silently dropped writes.
 import { type Code, INT_RANGES, builtinOf, collectCheckableFns, family, typeStr } from "./checker.ts";
 import { common } from "./common.ts";
+import { allWritten } from "./flow.ts";
 import { lineText } from "./parser.ts";
 import { firstName, tableOf } from "./signatures.ts";
 import { castForm } from "./types.ts";
@@ -105,6 +106,11 @@ export function checkMutRefs(node: any, resolve: Resolve, report: Report): void 
       const ty = String(e.target.expr?._ty ?? "unknown");
       if (ty.startsWith("&") && !ty.startsWith("&mut")) report(`cannot assign through \`${ty}\`, which is a shared reference`, e.target.sp ?? e.sp, "assign-shared-ref");
       else if (ty === "unknown" || (ty.startsWith("&mut") && !isScalarTy(ty))) no("replacing a whole value through `&mut` is only supported for scalar types; change its fields or elements instead", e.target.sp ?? e.sp);
+    }
+    if (e.k === "for") {
+      // the loop would see the change, and may never end
+      const over = placeOf(e.iter.k === "ref" ? e.iter.expr : e.iter), hit = over && allWritten(e.body).find((x) => { const p = placeOf(x); return p && overlap(p.key, over.key); });
+      if (hit) report(`cannot change \`${over!.text}\` while a \`for\` loop goes over it; go over a copy, \`${over!.text}.clone()\`, or over the indices`, hit.sp ?? e.sp, "use-while-borrowed");
     }
     if (e.k === "closure") for (const p of e.params ?? []) if (p.ty && isMutScalarParam(p, resolve)) no("closures cannot take `&mut` to a scalar; capture the variable instead", e.sp);
     if (e._fn?.params.some((p: any) => isMutScalarParam(p, resolve))) no("a function that takes `&mut` to a scalar cannot be used as a value", e.sp);

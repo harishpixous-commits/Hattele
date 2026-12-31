@@ -108,7 +108,8 @@ export function substType(t: string, map: Map<string, string>): string {
 }
 
 interface Sig { name: string; params: any[]; ret: string; generics: string[]; node: any; owner?: string; async?: boolean }
-interface VarInfo { ty: string; mut: boolean; moved?: boolean; used?: boolean; sp?: any; tainted?: boolean; secret?: boolean }
+/** `own`: a `let` or a parameter made it, and not a pattern that takes a value apart. */
+interface VarInfo { ty: string; mut: boolean; own?: boolean; moved?: boolean; used?: boolean; sp?: any; tainted?: boolean; secret?: boolean }
 
 /** The type engine decides these. The older pass below stays for moves, borrows, effects, taint and integer ranges. */
 const TYPE_CODES = new Set(["type-mismatch", "return-type", "operand-type", "cond-type", "branch-type", "arity", "unknown-name", "unknown-field", "unknown-function", "unknown-method", "unknown-struct", "unknown-variant", "missing-field", "non-exhaustive", "empty-match", "unreachable-arm", "contract-type", "ghost-type", "prove-type", "assert-type", "await-non-future", "break-outside", "continue-outside"]);
@@ -381,7 +382,7 @@ export class Checker {
       if (item.value.k !== "lit") this.verifyFn({ k: "fn", name: item.name, params: [], body: item.value, sp: item.sp }, "");
     }
     this.answer((f) => { this.dead = !!f.dead; this.checkFn(f.node, f.owner); });
-    if (!this._deferVerify) this.verifyNeverPanics();
+    if (!this._deferVerify) this.verifyWholes();
     this.computeEffects();
     this.enforceEffects();
     return this.diags;
@@ -453,7 +454,7 @@ export class Checker {
     const env = new Map<string, VarInfo>();
     for (const p of node.params) {
       if (p.selfKind) env.set("self", { ty: node._self ?? (owner || "unknown"), mut: p.selfKind === "mutref", sp: p.sp });
-      else if (p.name !== "_") env.set(p.name, { ty: this.paramType(p, new Set(node.generics ?? [])), mut: !!p.mut, sp: p.sp, secret: !!p.secret });
+      else if (p.name !== "_") env.set(p.name, { ty: this.known(this.paramType(p, new Set(node.generics ?? [])), p), mut: !!p.mut, own: true, sp: p.sp, secret: !!p.secret });
     }
     // contracts scope
     const cenv = [new Map(env)];
@@ -1028,8 +1029,7 @@ export class Checker {
         targetTy = "unknown";
       } else {
         targetTy = v.ty;
-        if (!v.mut && e.op === "=") this.error(`cannot assign twice to immutable variable \`${tgt.name}\``, tgt.sp, "assign-immutable");
-        if (!v.mut && e.op !== "=") this.error(`cannot assign twice to immutable variable \`${tgt.name}\``, tgt.sp, "assign-immutable");
+        if (!v.mut) this.error(`cannot assign twice to immutable variable \`${tgt.name}\``, tgt.sp, "assign-immutable");
       }
       tgt._ty = targetTy;
     } else if (tgt.k === "field") {
@@ -1043,7 +1043,10 @@ export class Checker {
     } else if (tgt.k === "index") {
       targetTy = this.infer(tgt, "unknown", scopes, ctx);
     } else if (tgt.k === "unary" && tgt.op === "*") {
-      targetTy = this.infer(tgt.expr, "unknown", scopes, ctx).replace(/^&mut\s|^&/, "");
+      const ref = this.infer(tgt.expr, "unknown", scopes, ctx), v = tgt.expr.k === "name" ? this.lookup(scopes, tgt.expr.name) : undefined;
+      if (v && !v.own) this.error(`\`${tgt.expr.name}\` is a copy here, so assigning to \`*${tgt.expr.name}\` would change nothing else: assign to the place itself, such as \`list[i]\` or \`value.field\``, tgt.sp, "mut-ref-unsupported");
+      else if (v && !v.mut && !ref.startsWith("&")) this.error(`cannot assign twice to immutable variable \`${tgt.expr.name}\``, tgt.sp, "assign-immutable");
+      targetTy = ref.replace(/^&mut\s|^&/, "");
     } else {
       targetTy = this.infer(tgt, "unknown", scopes, ctx);
       this.error("invalid assignment target", tgt.sp, "assign-target");
@@ -1843,6 +1846,8 @@ export class Checker {
         if (st.init?.k === "name") this.markMoved(st.init, scopes);
         const bindTy = annot !== "unknown" ? annot : it;
         this.bindPattern(st.pat, bindTy, scopes, st.sp, st.init ? this.taintOf(st.init, scopes) : false);
+        const own = blockScope.get(st.pat.name);
+        if (own) own.own = true;
         if (st.secret) {
           for (const nm of patternNames(st.pat)) {
             const vv = this.lookup(scopes, nm);
@@ -2077,15 +2082,14 @@ export class Checker {
     return null;
   }
 
+  private oblige(fn: string, kind: string, msg: string, sp: any, status: Obligation["status"]) { this.obligations.push({ kind, fn, msg, ...placeOf(sp), status }); }
+  /** Does the function, or the whole program, have this attribute? */
+  private promises = (node: any, attr: string): boolean => [...(this.program.crateAttrs ?? []), ...(node.attrs ?? [])].some((a: string) => a === attr);
+
   verifyFn(node: any, owner: string) {
-    const fnName = node.name;
-    const attrs: string[] = node.attrs ?? [];
-    const crateTotal = (this.program.crateAttrs ?? []).some((a: string) => a.includes("total"));
-    const total = attrs.some((a: string) => a === "total" || a.startsWith("total")) || crateTotal;
-    const add = (kind: string, msg: string, sp: any, status: Obligation["status"]) => {
-      this.obligations.push({ kind, fn: fnName, msg, ...placeOf(sp), status });
-    };
-    if (node.body) verifyFlow(this, node, { total, add });
+    // whether a `#[total]` function ends also depends on others: `verifyWholes` says it
+    const total = this.promises(node, "total");
+    if (node.body) verifyFlow(this, node, { add: (kind, msg, sp, status) => { if (!total || kind !== "termination") this.oblige(node.name, kind, msg, sp, status); } });
   }
 
   /** The bodies that a call of the trait method `name` on a `dyn` value may run. */
@@ -2094,33 +2098,43 @@ export class Checker {
   }
 
   /**
-   * `#[never_panics]` holds when everything is proved that has to be proved in the function and in
-   * all functions it may run, and nothing else in them can stop the program. Running out of memory
-   * or of stack is not looked at. Needs the bodies of other functions, so it is never a cached answer.
+   * What a function promises together with all functions that it may run, so it is never a cached answer.
+   * `#[never_panics]`: everything is proved that has to be proved in them, and nothing else in them can
+   * stop the program. Running out of memory or of stack is not looked at.
+   * `#[total]`: every loop in them ends, and each call that can lead back to its function makes a measure
+   * smaller that cannot go below zero.
    */
-  verifyNeverPanics(): void {
-    const every = (this.program.crateAttrs ?? []).some((a: string) => a.includes("never_panics"));
-    const seen = new Map<any, { why: string | null; calls: Set<any> }>();
-    const look = (node: any) => {
-      let own = seen.get(node);
-      if (own) return own;
-      own = { why: null, calls: new Set() };
-      seen.set(node, own);
-      const may = (why: string, sp: any) => { own.why ??= `${why} (${lineText(sp ?? node.sp ?? {})})`; };
-      const add = (kind: string, msg: string, sp: any, status: Obligation["status"]) => { if (status !== "proved" && kind !== "termination") may(msg, sp); };
-      if (node.body) verifyFlow(this, node, { total: false, add, stops: { may, calls: (f) => own.calls.add(f) } });
-      return own;
+  verifyWholes(): void {
+    const memo = <T>(make: (node: any) => T) => { const known = new Map<any, T>(); return (node: any): T => { if (!known.has(node)) known.set(node, make(node)); return known.get(node)!; }; };
+    const reason = (why: string, sp: any, node: any) => `${why} (${lineText(sp ?? node.sp ?? {})})`;
+    const look = memo((node) => {
+      let panics: string | null = null;
+      const calls = new Set<any>(), may = (why: string, sp: any) => { panics ??= reason(why, sp, node); };
+      if (node.body) verifyFlow(this, node, { add: (kind, msg, sp, status) => { if (status !== "proved" && kind !== "termination") may(msg, sp); }, stops: { may, calls: (f) => calls.add(f) } });
+      return { panics: panics as string | null, calls };
+    });
+    /** The function and those that it may run, the nearest first. */
+    const runs = memo((node) => { const all = new Set([node]); for (const f of all) for (const g of look(f).calls) all.add(g); return all; });
+    const ends = (node: any, add: (msg: string, sp: any, status: Obligation["status"]) => void) => {
+      if (node.body) verifyFlow(this, node, { again: (f) => runs(f).has(node), add: (kind, msg, sp, status) => { if (kind === "termination") add(msg, sp, status); } });
+    };
+    const endless = memo((node) => { let why: string | null = null; ends(node, (msg, sp, status) => { if (status !== "proved") why ??= reason(msg, sp, node); }); return why as string | null; });
+    const nearest = (node: any, of: Set<any>, why: (f: any) => string | null): string | null => {
+      for (const f of of) { const own = why(f); if (own) return f === node ? own : `it runs \`${f.name}\`, and there ${own}`; }
+      return null;
     };
     this.answer(({ node }) => {
-      if (!every && !(node.attrs ?? []).some((a: string) => a.startsWith("never_panics"))) return;
-      let why: string | null = null;
-      const runs = new Set([node]); // grows while it is walked: the nearest reason comes first
-      for (const f of runs) {
-        const own = look(f);
-        if (own.why) { why = f === node ? own.why : `it runs \`${f.name}\`, and there ${own.why}`; break; }
-        for (const g of own.calls) runs.add(g);
+      if (this.promises(node, "never_panics")) {
+        const why = nearest(node, runs(node), (f) => look(f).panics);
+        this.oblige(node.name, "never-panics", why ? `may panic: ${why}` : "function provably does not panic", node.sp, why ? "unknown" : "proved");
       }
-      this.obligations.push({ kind: "never-panics", fn: node.name, msg: why ? `may panic: ${why}` : "function provably does not panic", ...placeOf(node.sp), status: why ? "unknown" : "proved" });
+      if (this.promises(node, "total")) {
+        ends(node, (msg, sp, status) => this.oblige(node.name, "termination", msg, sp, status));
+        const others = new Set(runs(node));
+        others.delete(node);
+        const why = nearest(node, others, endless);
+        if (others.size) this.oblige(node.name, "termination", why ? `may not end: ${why}` : "everything that it runs provably ends", node.sp, why ? "unknown" : "proved");
+      }
     });
   }
 
