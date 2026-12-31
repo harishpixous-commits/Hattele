@@ -123,7 +123,7 @@ fn __untracked(f: &V) -> V { __run_for(None, || __call_value(f, &mut [])) }
 
 // ---- UI: views ----
 /// A view: its HTML, the plain text of its own text nodes, the number of its nodes and how many of them are elements.
-fn __view(html: String, text: String, nodes: i64, elements: i64) -> V { __record("__View", vec![V::Str(html), V::Str(text), V::Int(nodes), V::Int(elements)]) }
+fn __view(html: String, text: String, nodes: i64, elements: i64) -> V { __record("<View>", vec![V::Str(html), V::Str(text), V::Int(nodes), V::Int(elements)]) }
 fn __html_of(v: &V) -> String { __disp(&__record_part(v, 0)) }
 fn __joined(views: impl Iterator<Item = V>) -> V {
     let (mut html, mut text, mut nodes, mut elements) = (String::new(), String::new(), 0, 0);
@@ -232,7 +232,7 @@ fn __link(to: &str, attrs: &Dict, children: &Arr, line: i64) -> V {
     m.put(__strv("href"), V::Str(format!("{}{}", if __ui(|u| u.hash) { "#" } else { "" }, __absolute(to))));
     __element("a", &m, "", &__html_of(&__fragment(children)))
 }
-fn __route(pattern: &str, f: V) -> V { __record("__Route", vec![__strv(pattern), f]) }
+fn __route(pattern: &str, f: V) -> V { __record("<Route>", vec![__strv(pattern), f]) }
 /// The parameters of a route like /user/:id when the path is one of its paths.
 fn __match_route(pattern: &str, path: &str) -> Option<V> {
     let parts = |p: &str| -> Vec<String> { let s = p.trim_matches('/'); if s.is_empty() { vec![] } else { s.split('/').map(str::to_string).collect() } };
@@ -264,7 +264,7 @@ fn __router(routes: &Arr) -> V {
 /// A Query: the signals for state, data and error, then what it asks for.
 fn __query(method: &str, url: &str, body: &str, json: bool) -> V {
     let empty = if json { __variant("Null", vec![]) } else { __strv("") };
-    let q = __record("__Query", vec![__signal(__strv("loading")), __signal(empty), __signal(__strv("")), __strv(method), __strv(url), __strv(body), V::Bool(json)]);
+    let q = __record("<Query>", vec![__signal(__strv("loading")), __signal(empty), __signal(__strv("")), __strv(method), __strv(url), __strv(body), V::Bool(json)]);
     __Query_reload(&q);
     q
 }
@@ -286,9 +286,8 @@ fn __Query_reload(q: &V) {
     };
     let body = text(5);
     let answer = done.and_then(|_| {
-        let mut args = vec!["-f"];
-        if method != "GET" && method != "HEAD" { args.extend(["-X", &method, "-H", "content-type: text/plain; charset=utf-8", "--data-binary", &body]); }
-        __curl(&args, &url)
+        if method == "GET" || method == "HEAD" { return __curl(&["-f"], &url, ""); }
+        __curl_send(&["-f", "-X", &method], &url, "text/plain; charset=utf-8", &body)
     }).map(V::Str).and_then(|t| {
         if !__truthy(&__record_part(q, 6)) { return Ok(t); }
         let v = __json_parse(__as_text(&t));

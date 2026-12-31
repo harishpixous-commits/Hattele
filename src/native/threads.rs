@@ -7,7 +7,7 @@ fn __keep<T>(list: &'static Open<T>, kind: &str, x: T) -> V {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     __open(list).insert(id, x);
-    __objv(kind, vec![("id".to_string(), V::Int(id as i64))])
+    __objv(&format!("<{}>", kind), vec![("id".to_string(), V::Int(id as i64))])
 }
 fn __handle_id(v: &V) -> usize { match __get_field(v, "id", 0) { V::Int(i) => i as usize, _ => 0 } }
 

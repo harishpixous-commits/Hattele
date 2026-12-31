@@ -9,8 +9,8 @@
 // also when only named after `~`. `Reply` is what a request handler returns: a `Response` or
 // a `str`. `?` marks an optional parameter, `*` any number of further ones, `!` a call that
 // does not return.
-// Every backend implements every line: src/common.ts for the VM and JavaScript, src/native for
-// native code.
+// Every backend implements every line: src/common.ts and src/host.ts for the VM and JavaScript,
+// src/native for native code.
 
 const table = (text: string): Map<string, string> => {
   const m = new Map<string, string>();

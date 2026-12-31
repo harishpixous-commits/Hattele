@@ -1,48 +1,48 @@
 // ---- sockets ----
 fn __port(n: i64) -> Result<u16, String> { u16::try_from(n).map_err(|_| format!("port {} is not between 0 and 65535", n)) }
 /// Runs f with something open. It is out of the list meanwhile, so nobody has to wait for f.
-fn __with_open<T, R>(list: &'static Open<T>, v: &V, name: &str, f: impl FnOnce(&mut T) -> Result<R, String>) -> Result<R, String> {
+fn __with_open<T, R>(list: &'static Open<T>, v: &V, f: impl FnOnce(&mut T) -> Result<R, String>) -> Result<R, String> {
     __may("NET")?;
     let id = __handle_id(v);
-    let mut x = __open(list).remove(&id).ok_or_else(|| format!("{} on a closed {}", name, __type_name(v)))?;
+    let mut x = __open(list).remove(&id).ok_or_else(|| format!("this {} is closed", __type_name(v).trim_matches(['<', '>'])))?;
     let r = f(&mut x);
     __open(list).insert(id, x);
     r
 }
-/// Reads once, at most max bytes; 4096 when max says nothing.
-fn __read_some(max: i64, read: impl FnOnce(&mut [u8]) -> std::io::Result<usize>) -> Result<Vec<u8>, String> {
-    let mut buf = vec![0u8; if max < 1 { 4096 } else { max.min(1 << 24) as usize }];
-    let n = read(&mut buf).map_err(|e| e.to_string())?;
-    buf.truncate(n);
-    Ok(buf)
-}
+/// How many bytes the program wants: 4096 when it says nothing.
+fn __at_most(max: i64) -> usize { if max < 1 { 4096 } else { max.min(1 << 24) as usize } }
 fn __text_of(bytes: &[u8]) -> V { V::Str(String::from_utf8_lossy(bytes).into_owned()) }
 static __TCP: Open<TcpStream> = OnceLock::new();
 static __LISTENERS: Open<TcpListener> = OnceLock::new();
 static __UDP: Open<UdpSocket> = OnceLock::new();
-fn __dial(host: &str, port: i64) -> Result<TcpStream, String> { __may("NET")?; TcpStream::connect((host, __port(port)?)).map_err(|e| format!("connect failed: {}:{} ({})", host, port, e)) }
+/// The addresses of a host, IPv4 first: the servers of this runtime listen there.
+fn __addresses(host: &str, port: i64) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::ToSocketAddrs;
+    let mut all: Vec<_> = (host, __port(port)?).to_socket_addrs().map_err(|e| format!("cannot resolve host '{}' ({})", host, e))?.collect();
+    all.sort_by_key(|a| a.is_ipv6());
+    Ok(all)
+}
+fn __dial(host: &str, port: i64) -> Result<TcpStream, String> { __may("NET")?; TcpStream::connect(&__addresses(host, port)?[..]).map_err(|e| format!("connect failed: {}:{} ({})", host, port, e)) }
 fn __listen(port: i64) -> Result<TcpListener, String> { __may("NET")?; TcpListener::bind(("0.0.0.0", __port(port)?)).map_err(|e| format!("bind failed on port {} ({})", port, e)) }
 fn __tcp_connect(host: &str, port: i64) -> V { __result(__dial(host, port).map(|s| __keep(&__TCP, "Tcp", s))) }
 fn __tcp_listen(port: i64) -> V { __result(__listen(port).map(|l| __keep(&__LISTENERS, "TcpListener", l))) }
-fn __tcp_accept(l: &V) -> V { __result(__with_open(&__LISTENERS, l, "tcp_accept", |l| l.accept().map_err(|e| e.to_string())).map(|(s, _)| __keep(&__TCP, "Tcp", s))) }
-fn __tcp_send(c: &V, data: &str) -> V { __result(__with_open(&__TCP, c, "tcp_send", |s| s.write_all(data.as_bytes()).map_err(|e| e.to_string())).map(|_| V::Int(data.len() as i64))) }
-fn __tcp_recv(c: &V, max: i64) -> V { __result(__with_open(&__TCP, c, "tcp_recv", |s| __read_some(max, |b| s.read(b))).map(|b| __text_of(&b))) }
+fn __tcp_accept(l: &V) -> V { __result(__with_open(&__LISTENERS, l, |l| l.accept().map_err(|e| e.to_string())).map(|(s, _)| __keep(&__TCP, "Tcp", s))) }
+fn __tcp_send(c: &V, data: &str) -> V { __result(__with_open(&__TCP, c, |s| s.write_all(data.as_bytes()).map_err(|e| e.to_string())).map(|_| V::Int(data.len() as i64))) }
+fn __tcp_recv(c: &V, max: i64) -> V { __result(__with_open(&__TCP, c, |s| { let mut b = vec![0u8; __at_most(max)]; let n = s.read(&mut b).map_err(|e| e.to_string())?; Ok(__text_of(&b[..n])) })) }
 fn __udp_bind(port: i64) -> V {
     let bound = __may("NET").and_then(|_| __port(port)).and_then(|p| UdpSocket::bind(("0.0.0.0", p)).map_err(|e| format!("udp bind failed on port {} ({})", port, e)));
     __result(bound.map(|s| __keep(&__UDP, "Udp", s)))
 }
 fn __udp_send(c: &V, host: &str, port: i64, data: &str) -> V {
-    __result(__with_open(&__UDP, c, "udp_send", |s| { let p = __port(port)?; s.send_to(data.as_bytes(), (host, p)).map_err(|e| e.to_string()) }).map(|n| V::Int(n as i64)))
+    __result(__with_open(&__UDP, c, |s| s.send_to(data.as_bytes(), &__addresses(host, port)?[..]).map_err(|e| e.to_string())).map(|n| V::Int(n as i64)))
 }
-/// One packet and who has sent it.
-fn __udp_packet(c: &V, max: i64, name: &str) -> Result<(V, std::net::SocketAddr), String> {
-    let mut from = None;
-    let data = __with_open(&__UDP, c, name, |s| __read_some(max, |b| s.recv_from(b).map(|(n, a)| { from = Some(a); n })))?;
-    Ok((__text_of(&data), from.ok_or("no sender")?))
+/// One packet, of which max bytes count, and who has sent it.
+fn __udp_packet(c: &V, max: i64) -> Result<(V, std::net::SocketAddr), String> {
+    __with_open(&__UDP, c, |s| { let mut b = vec![0u8; 65536]; let (n, from) = s.recv_from(&mut b).map_err(|e| e.to_string())?; Ok((__text_of(&b[..n.min(__at_most(max))]), from)) })
 }
-fn __udp_recv(c: &V, max: i64) -> V { __result(__udp_packet(c, max, "udp_recv").map(|p| p.0)) }
+fn __udp_recv(c: &V, max: i64) -> V { __result(__udp_packet(c, max).map(|p| p.0)) }
 fn __udp_recv_from(c: &V, max: i64) -> V {
-    __result(__udp_packet(c, max, "udp_recv_from").map(|(data, from)| {
+    __result(__udp_packet(c, max).map(|(data, from)| {
         let parts = [("data", "Str", data), ("host", "Str", V::Str(from.ip().to_string())), ("port", "Num", V::Float(from.port() as f64))];
         V::Map(__dict(__map_from(parts.map(|(k, kind, v)| (__strv(k), __variant(kind, vec![v]))).into())))
     }))
@@ -52,7 +52,6 @@ fn __tcp_close(c: &V) {
     __open(&__TCP).remove(&id);
     __open(&__LISTENERS).remove(&id);
     __open(&__UDP).remove(&id);
-    if __type_name(c) == "Ws" { __ws_close(c); }
 }
 
 // ---- WebSocket ----
@@ -183,6 +182,6 @@ fn __ws_dial(url: &str) -> Result<WsConn, String> {
     conn.stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
     if __ws_head(&mut conn)?.starts_with("HTTP/1.1 101") { Ok(conn) } else { Err("websocket upgrade rejected".to_string()) }
 }
-fn __ws_send(c: &V, message: &str) -> V { __result(__with_open(&__WS, c, "ws_send", |c| __ws_write_frame(c, 1, message.as_bytes(), true)).map(|_| V::Null)) }
-fn __ws_recv_async(c: &V) -> V { __future(__result(__with_open(&__WS, c, "ws_recv_async", |c| __ws_message(c, true)?.ok_or("connection closed".to_string())).map(V::Str))) }
+fn __ws_send(c: &V, message: &str) -> V { __result(__with_open(&__WS, c, |c| __ws_write_frame(c, 1, message.as_bytes(), true)).map(|_| V::Null)) }
+fn __ws_recv_async(c: &V) -> V { __future(__result(__with_open(&__WS, c, |c| __ws_message(c, true)?.ok_or("connection closed".to_string())).map(V::Str))) }
 fn __ws_close(c: &V) { if let Some(mut c) = __open(&__WS).remove(&__handle_id(c)) { let _ = __ws_write_frame(&mut c, 8, &[], true); } }

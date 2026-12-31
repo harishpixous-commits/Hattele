@@ -166,6 +166,7 @@ with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
   └─ flow.ts       verifier: flow-sensitive interval/relational analysis of obligations
   └─ lower.ts      checked AST → small core language; what every backend below compiles
   └─ common.ts     built-ins that only compute, once for the VM and for JS
+  └─ host.ts       built-ins that need the machine: files, programs, HTTP, sockets, SQLite …; also once
   └─ math.ts       sin, exp, ln, powers …: the float nearest to the exact value
   └─ compiler.ts   core → flat bytecode (constant folding, tail calls, closures)
   └─ vm.ts         stack VM: frames as arrays, cells for mutable captures,

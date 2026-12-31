@@ -498,7 +498,7 @@ export class Compiler {
     }
   }
 
-  /** A built-in function: of common.ts, or one that `callNative` in vm.ts runs. */
+  /** A built-in function: of common.ts, or one that `callNative` in vm.ts runs or finds in host.ts. */
   private builtin(name: string, argc: number, sp: any) {
     const shared = `__${name}` in common;
     this.emitU16(shared ? OP.CallShared : OP.CallNative, sp, this.constIdx(shared ? `__${name}` : name));

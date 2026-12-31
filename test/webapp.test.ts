@@ -32,10 +32,6 @@ describe("response helpers (VM)", () => {
     } finally { if (existsSync(staticPath)) unlinkSync(staticPath); }
   });
 
-  test("db_open on VM traps with native-backend guidance", () => {
-    expect(() => runSource(`fn main() { let db = db_open(":memory:"); println!("{:?}", db); }`)).toThrow(/native backend/);
-  });
-
   test("examples/webapp.ht type-checks", () => {
     const src = readFileSync(join(import.meta.dir, "..", "examples", "webapp.ht"), "utf8");
     const res = compileSource(src);

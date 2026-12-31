@@ -37,6 +37,8 @@ function __fixed(v, p) {
   const digits = String(q).padStart(p + 1, "0"), dot = digits.length - p;
   return sign + digits.slice(0, dot) + (p ? "." + digits.slice(dot) : "");
 }
+/** What a value is called that is no data, or "": a closure, a signal or view ($ht), a handle ($ref), a future. It equals only itself, and a copy is the same one. */
+function __opaque(v) { return v.$ref ? v.$t : v.$ht ?? (typeof v === "function" || "$fn" in v ? "closure" : v instanceof Promise ? "Future" : ""); }
 /** The names of the fields of a struct or enum value; what is not a field has a "$" in front, and "a" holds the values without names. */
 function __fieldsOf(v) { return Object.keys(v).filter((k) => k[0] !== "$" && !(k === "a" && "$v" in v)); }
 function __dbgVal(v) { return typeof v === "string" ? JSON.stringify(v) : __disp(v); }
@@ -45,11 +47,12 @@ function __disp(v) {
   if (typeof v === "number") return __num(v);
   if (typeof v === "boolean") return v ? "true" : "false";
   if (v === null || v === undefined) return "()";
-  if (typeof v !== "object") return typeof v === "function" ? "<closure>" : String(v);
+  if (typeof v !== "object" && typeof v !== "function") return String(v);
   if (Array.isArray(v)) return "[" + v.map(__dbgVal).join(", ") + "]";
   if (v instanceof Map) return "{" + Array.from(v, (e) => __dbgVal(e[0]) + ": " + __dbgVal(e[1])).join(", ") + "}";
   if (v instanceof Set) return "{" + Array.from(v, __dbgVal).join(", ") + "}";
-  if ("$fn" in v) return "<closure>";
+  const opaque = __opaque(v);
+  if (opaque) return "<" + opaque + ">";
   const named = __fieldsOf(v).map((k) => k.replace("$", "") + ": " + __dbgVal(v[k])).join(", ");
   if ("$v" in v) return v.$v + (named ? " { " + named + " }" : v.a.length ? "(" + v.a.map(__dbgVal).join(", ") + ")" : "");
   return (v.$t ?? "value") + (named ? " { " + named + " }" : " {}");
@@ -156,7 +159,7 @@ function __eq(a, b) {
     for (const x of a) if (!b.has(x) && !(typeof x === "object" && Array.from(b).some((y) => __eq(x, y)))) return false;
     return true;
   }
-  if (a.$ref || a.$ht || "$fn" in a) return a === b;
+  if (__opaque(a)) return a === b;
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length && keys.every((k) => k in b && __eq(a[k], b[k]));
 }
@@ -171,13 +174,13 @@ function __best(list, min, cmp) {
 }
 
 // ---- what a value is ----
-/** A copy that shares nothing that can change. Closures, signals and handles ($ref) stay the ones they are. */
+/** A copy that shares nothing that can change. */
 function __clone(v) {
   if (typeof v !== "object" || v === null) return v;
   if (Array.isArray(v)) return v.map((x) => __clone(x));
   if (v instanceof Map) return new Map(Array.from(v, (e) => [__clone(e[0]), __clone(e[1])]));
   if (v instanceof Set) return new Set(Array.from(v, (x) => __clone(x)));
-  if (v.$ref || v.$ht || "$fn" in v || Object.getPrototypeOf(v) !== Object.prototype) return v;
+  if (__opaque(v) || Object.getPrototypeOf(v) !== Object.prototype) return v;
   const copy = {};
   for (const k of Object.keys(v)) copy[k] = __clone(v[k]);
   return copy;
@@ -320,6 +323,7 @@ function __json_stringify(v) {
   if (typeof v !== "object") return typeof v === "bigint" ? String(v) : JSON.stringify(v);
   if (Array.isArray(v) || v instanceof Set) return "[" + Array.from(v, (x) => __json_stringify(x)).join(",") + "]";
   if (v instanceof Map) return "{" + Array.from(v, (e) => JSON.stringify(__disp(e[0])) + ":" + __json_stringify(e[1])).join(",") + "}";
+  if (__opaque(v)) return "null";
   const named = __fieldsOf(v).map((k) => JSON.stringify(k.replace("$", "")) + ":" + __json_stringify(v[k])).join(",");
   if (!("$v" in v)) return "{" + named + "}";
   switch (v.$v) {
@@ -551,11 +555,8 @@ function __htMatchRoute(pattern, path) {
 }
 
 // ---- files, programs, headers and memory: only the part that computes ----
-/** How curl is called. Only HTTP: a file:// address would go around what the program may read. */
-function __curlArgs(url, more) { return ["-sS", "-m", "15", "--proto", "=http,https", ...more, "--", url]; }
-function __postArgs(url, body, type) { return __curlArgs(url, ["-X", "POST", "-H", "content-type: " + type, "--data-binary", body]); }
-/** The same for fetch, which would also read files. */
-function __webAddress(url) { if (!/^https?:/i.test(url)) throw new Error("only http and https addresses are allowed"); return url; }
+/** An address for curl or fetch. Only HTTP: a file:// address would go around what the program may read. */
+function __webAddress(url) { if (/^https?:\/\//i.test(url)) return url.replace(/[^!-~]+/g, encodeURIComponent); throw new Error("only http and https addresses are allowed"); }
 function __port(n) { if (n >= 0 && n <= 65535) return n; throw new Error("port " + n + " is not between 0 and 65535"); }
 /** A name and a value that the environment can hold. */
 function __envPair(name, value) {
@@ -604,7 +605,7 @@ function __map_get_or(m, k, x) { return m.has(k) ? m.get(k) : x; }
 /** The bytes that an arena counts for a value. */
 function __sizeOf(v) {
   if (typeof v === "string") return 16 + 2 * __str_len(v);
-  if (typeof v !== "object" || v === null || v.$ref || v.$ht || "$fn" in v) return 16;
+  if (typeof v !== "object" || v === null || __opaque(v)) return 16;
   return Array.isArray(v) ? 32 + 16 * v.length : 64 + 16 * (v instanceof Map || v instanceof Set ? v.size : __fieldsOf(v).length + ("$v" in v ? v.a.length : 0));
 }
 function __arena_new() { return { $t: "Arena", $ref: 1, items: [] }; }

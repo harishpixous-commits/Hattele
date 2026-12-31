@@ -9,27 +9,27 @@
 // Values are plain JS values as the VM represents them: strings, numbers,
 // booleans, null, JS Map/Array, variants {$v, a} and VM closures {$fn, caps}.
 
-import { execFileSync } from "node:child_process";
 import { common } from "./common.ts";
 
 export interface HtHost {
   invokeCallable(cal: any, args: any[]): any;
+  host: Record<string, (...args: any[]) => any>;
 }
 
 function isCallableV(fn: any): boolean {
   return !!fn && typeof fn === "object" && "$fn" in fn;
 }
 
-interface HtView { $ht: "view"; h: string }
+interface HtView { $ht: "View"; h: string }
 
 function isView(v: any): v is HtView {
-  return !!v && typeof v === "object" && v.$ht === "view";
+  return !!v && typeof v === "object" && v.$ht === "View";
 }
 
 interface HtSub { deps: Set<any>; invalidate(): void }
 
 export class HtSignal {
-  $ht = "signal";
+  $ht = "Signal";
   v: any;
   subs = new Set<HtSub>();
   constructor(private rt: HtRuntime, init: any) { this.v = init; }
@@ -48,7 +48,7 @@ export class HtSignal {
 }
 
 export class HtComputed {
-  $ht = "signal";
+  $ht = "Signal";
   fn: any;
   deps = new Set<any>();
   subs = new Set<HtSub>();
@@ -76,7 +76,7 @@ export class HtComputed {
 }
 
 export class HtEffect {
-  $ht = "effect";
+  $ht = "Effect";
   deps = new Set<any>();
   pending = false;
   stopped = false;
@@ -108,7 +108,7 @@ export class HtEffect {
 }
 
 export class HtQuery {
-  $ht = "query";
+  $ht = "Query";
   key = "";
   stSig: HtSignal;
   dataSig: HtSignal;
@@ -209,7 +209,7 @@ export class HtRuntime {
     if (!this.hookCtx) { this.effect(fn); return null; }
     const i = this.hookCtx.idx++;
     const h = this.hookCtx.hooks;
-    if (h[i] && h[i].$ht === "effect") { h[i].fn = fn; return null; }
+    if (h[i] && h[i].$ht === "Effect") { h[i].fn = fn; return null; }
     const eff = new HtEffect(this, fn);
     h[i] = eff;
     eff.run();
@@ -232,7 +232,7 @@ export class HtRuntime {
   }
 
   // ---- views ----
-  view(h: string, s = ""): HtView { return { $ht: "view", h, s }; }
+  view(h: string, s = ""): HtView { return { $ht: "View", h, s }; }
   text(v: any) { return this.view(common.__ui_text(v), common.__disp(v)); }
   fragment(v: any): HtView {
     if (isView(v)) return v;
@@ -317,14 +317,14 @@ export class HtRuntime {
   }
   route(pattern: any, renderFn: any) {
     if (!isCallableV(renderFn)) throw new Error("route() expects a render closure");
-    return { $ht: "route", pattern: String(pattern), render: renderFn };
+    return { $ht: "Route", pattern: String(pattern), render: renderFn };
   }
   router(routes: any) {
     const path = this.routePath();
     const list = Array.isArray(routes) ? routes : [];
     for (let pass = 0; pass < 2; pass++) {
       for (const r of list) {
-        if (!r || r.$ht !== "route") continue;
+        if (!r || r.$ht !== "Route") continue;
         const isWild = r.pattern === "*" || r.pattern.endsWith("/*");
         if (pass === 0 && isWild) continue;
         if (pass === 1 && !isWild) continue;
@@ -363,7 +363,7 @@ export class HtRuntime {
     if (this.hookCtx) {
       const i = this.hookCtx.idx++;
       const h = this.hookCtx.hooks;
-      if (h[i] && h[i].$ht === "query" && h[i].key === key) return h[i];
+      if (h[i] && h[i].$ht === "Query" && h[i].key === key) return h[i];
       const q = new HtQuery(this, method, url, isJson, body);
       q.key = key;
       h[i] = q;
@@ -387,12 +387,9 @@ export class HtRuntime {
         url = String(base).replace(/\/+$/, "") + (url.startsWith("/") ? url : "/" + url);
       }
       const method = String(q.method ?? "GET").toUpperCase();
-      let out: string;
-      if (method === "GET" || method === "HEAD") {
-        out = String(execFileSync("curl", common.__curlArgs(url, ["-f"]), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
-      } else {
-        out = String(execFileSync("curl", common.__curlArgs(url, ["-f", "-X", method, "-H", "content-type: text/plain; charset=utf-8", "--data-binary", String(q.body ?? "")]), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
-      }
+      const { __allow, __curl, __curlSend } = this.host.host;
+      __allow("NET");
+      const out = method === "GET" || method === "HEAD" ? __curl(url, ["-f"], "") : __curlSend(url, ["-f", "-X", method], "text/plain; charset=utf-8", String(q.body ?? ""));
       q.errSig.set("");
       if (q.isJson) {
         const json = common.__json_parse(out);
@@ -403,7 +400,7 @@ export class HtRuntime {
       }
       q.stSig.set("ok");
     } catch (e: any) {
-      fail(String(e?.stderr ? String(e.stderr) : (e?.message ?? e)));
+      fail(String(e?.message ?? e));
     }
   }
 

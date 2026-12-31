@@ -31,6 +31,9 @@ export function runSource(source: string, opts: { release?: boolean; args?: stri
   }
 }
 
+/** The functions of src/host.ts as a program without limits has them. */
+export const host = new VM({ functions: [] } as any).host;
+
 /** Everything a program prints, then its error or exit code, without places in the source: `(in f, line 3)`. */
 export const plain = (text: string) => text.replace(/ \((in [^()]*, )?line \d+\)$/gm, "");
 

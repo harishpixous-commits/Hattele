@@ -1,0 +1,144 @@
+// What a program does outside of itself. test/host.test.ts runs it on every backend: they have to
+// print the same. Arguments: the address of a web server, the name of a folder, two free ports.
+
+fn say(what: str, r: Result<str, str>) { println!("{}: {:?}", what, r); }
+fn done(what: str, r: Result<(), str>) { println!("{}: {:?}", what, r); }
+
+fn files(dir: str) {
+    let at = |name: str| path_join(dir, name);
+    let short = |r: Result<str, str>| match r { Ok(t) => Ok(t), Err(e) => Err(e.replace(dir, "DIR")) };
+    let none = |r: Result<(), str>| match r { Ok(_) => Ok(()), Err(e) => Err(e.replace(dir, "DIR")) };
+    done("mkdir", none(mkdir(at("a/b"))));
+    done("mkdir again", none(mkdir(at("a/b"))));
+    done("write", none(write_file(at("a/x.txt"), "one\n")));
+    done("append", none(append_file(at("a/x.txt"), "två 😀")));
+    say("read", short(read_file(at("a/x.txt"))));
+    done("bytes", none(write_bytes(at("a/y.bin"), vec![0, 104, 105, 195, 255])));
+    println!("{:?} {:?}", read_bytes(at("a/y.bin")), read_file(at("a/y.bin")));
+    println!("{:?}", list_dir(at("a")));
+    println!("{} {} {}", path_exists(at("a")), path_exists(at("a/x.txt")), path_exists(at("a/none")));
+    println!("{} {} {}", is_dir(at("a")), is_dir(at("a/x.txt")), is_dir(at("a/none")));
+    say("no file", short(read_file(at("none.txt"))));
+    say("a folder", short(read_file(at("a"))));
+    say("no name", short(read_file("")));
+    done("below no folder", none(write_file(at("no/x.txt"), "x")));
+    done("write a folder", none(write_file(at("a"), "x")));
+    done("append to a folder", none(append_file(at("a"), "x")));
+    println!("list a file: {}", list_dir(at("a/x.txt")).is_err());
+    println!("list nothing: {} {}", list_dir(at("none")).is_err(), list_dir("").is_err());
+    done("folder where a file is", none(mkdir(at("a/x.txt"))));
+    done("remove a folder", none(remove_file(at("a/b"))));
+    done("remove", none(remove_file(at("a/x.txt"))));
+    done("remove again", none(remove_file(at("a/x.txt"))));
+    let r = file_response(at("a/y.bin"));
+    println!("{} {}", r.status, r.contentType);
+    write_file(at("index.html"), "<p>home</p>").unwrap();
+    write_file(at("a/page.css"), "p {}").unwrap();
+    for path in vec!["/", "/a/page.css", "/a/../a/./page.css", "/../../x", "/no/such/page", "\\a\\page.css", ""] {
+        let r = static_response(dir, path);
+        println!("{} {} {} {}", path, r.status, r.contentType, r.body);
+    }
+    println!("{} {}", static_response(at("a"), "/none").status, file_response(at("none")).body.replace(dir, "DIR"));
+}
+
+fn trimmed(r: Result<str, str>) -> Result<str, str> { match r { Ok(t) => Ok(t.trim()), Err(e) => Err(e.trim()) } }
+fn programs() {
+    say("echo", trimmed(run_command("echo a \"b  c\" d")));
+    say("exit code", run_command("exit 3"));
+    say("what it says about errors", trimmed(run_command("echo wrong 1>&2 && exit 1")));
+    say("what it prints comes first", trimmed(run_command("echo out&& echo wrong 1>&2 && exit 1")));
+}
+
+fn web(url: str) {
+    say("get", http_get(url + "/hello"));
+    say("not found", http_get(url + "/none"));
+    say("sent on", http_get(url + "/on"));
+    say("no pattern", http_get(url + "/echo?a=[1-2]{x,y}&ä=b c"));
+    say("other scheme", http_get("file:///etc/passwd"));
+    say("no scheme", http_get("example.com"));
+    say("post", http_post(url + "/echo", "@not a file", "text/plain"));
+    say("post and sent on", http_post(url + "/on", "x", "text/plain"));
+    println!("{}", http_post(url + "/length", "ä".repeat(200000), "text/x").unwrap());
+    say("a header more", http_post(url + "/echo", "x", "text/plain\r\nx-evil: 1"));
+}
+
+fn sockets(port: i64, other: i64) {
+    let l = tcp_listen(port).unwrap();
+    println!("taken: {}", tcp_listen(port).is_err());
+    let c = tcp_connect("127.0.0.1", port).unwrap();
+    let s = tcp_accept(l).unwrap();
+    println!("{:?} {:?}", tcp_send(c, "grüß dich"), tcp_recv(s, 100));
+    println!("{:?} {:?}", tcp_send(s, "back"), tcp_recv(c, 2));
+    println!("{:?}", tcp_recv(c, 0));
+    tcp_close(s);
+    println!("{:?}", tcp_recv(c, 10));
+    println!("{:?} {:?}", tcp_send(s, "x"), tcp_recv(s, 1));
+    tcp_close(s);
+    tcp_close(c);
+    tcp_close(l);
+    println!("{:?}", tcp_accept(l));
+    println!("{:?} {:?}", tcp_connect("127.0.0.1", 70000), tcp_listen(0 - 1));
+    let u = udp_bind(port).unwrap();
+    let v = udp_bind(other).unwrap();
+    println!("{:?}", udp_send(u, "localhost", other, "packet"));
+    let got = udp_recv_from(v, 100).unwrap();
+    println!("{:?} {:?} {}", got["data"], got["host"], got["port"] == Num(float(port)));
+    println!("{:?} {:?}", udp_send(v, "127.0.0.1", port, "12345"), udp_recv(u, 3));
+    tcp_close(u);
+    println!("{:?}", udp_send(u, "127.0.0.1", other, "x"));
+    println!("{:?} {:?} {:?} {}", l, u, vec![c], json_stringify(vec![c]));
+    println!("{} {}", c == c, c == s);
+}
+
+fn secrets() {
+    println!("{} {}", sha256_hex("ä"), hmac_sha256_hex("key", "text"));
+    println!("{}", pbkdf2_hex("password", "salt", 3));
+    println!("{} {}", secure_compare("same", "same"), secure_compare("same", "other"));
+    println!("{} {} {}", len(crypto_random_hex(5)), len(keygen_hex()), len(uuid_v4()));
+    let hash = password_hash("secret");
+    println!("{} {} {}", password_verify("secret", hash), password_verify("Secret", hash), password_verify("secret", "nonsense"));
+    let token = jwt_sign("key", "{\"sub\":\"ä\"}");
+    println!("{} {} {} {:?}", token, jwt_verify("key", token), jwt_verify("yek", token), jwt_claims(token));
+    let private = pq_keygen("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
+    let public = pq_public(private).unwrap();
+    let signature = pq_sign(private, "message").unwrap();
+    println!("{} {}", sha256_hex(public), sha256_hex(signature));
+    println!("{} {}", pq_verify(public, "message", signature), pq_verify(public, "massage", signature));
+    println!("{:?} {:?}", pq_keygen("abc"), pq_sign("abc", "x"));
+}
+
+fn around() {
+    set_env("HATTELE_TEST_NAME", "välue");
+    println!("{:?} {:?} {:?}", env("HATTELE_TEST_NAME"), env("HATTELE_TEST_NONE"), env_or("HATTELE_TEST_NONE", "other"));
+    let start = time_ms();
+    sleep_ms(30);
+    let slept = time_ms() - start;
+    println!("{} {}", slept >= 25, slept < 3000);
+    println!("{} {}", len(now_iso()), now_iso().ends_with("Z"));
+    let mut same = true;
+    for _ in 0..200 { let n = random_i64(3); if n < 0 || n > 2 { same = false; } }
+    println!("{}", same);
+    log_info("shown");
+    log_debug("not shown");
+}
+
+fn main() {
+    let a = args();
+    match a[0] {
+        "files" => files(a[1]),
+        "programs" => programs(),
+        "web" => web(a[1]),
+        "sockets" => sockets(int(a[1]), int(a[2])),
+        "secrets" => secrets(),
+        "around" => around(),
+        "rights" => {
+            println!("{:?} {:?} {:?}", read_file("x"), write_file("x", "y"), list_dir("a"));
+            println!("{:?} {:?} {:?}", run_command("echo hi"), http_get("http://127.0.0.1:1/"), tcp_connect("127.0.0.1", 1));
+            println!("{} {} {}", path_exists("."), is_dir("."), static_response(".", "/").status);
+            set_env("HATTELE_DENY_NET", "1");
+            set_env(a[1], a[2]);
+            println!("not reached");
+        }
+        _ => {}
+    }
+}

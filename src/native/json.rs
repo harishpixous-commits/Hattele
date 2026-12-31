@@ -134,6 +134,7 @@ fn __json_write(out: &mut String, v: &V) {
         V::Null | V::Closure(_) | V::Node(_) => out.push_str("null"),
         V::Obj(o) => {
             let o = o.borrow();
+            if __opaque(&o) { return out.push_str("null"); }
             if !o.variant { return __json_fields(out, &o.fields); }
             match o.name.as_str() {
                 "Null" | "None" => return out.push_str("null"),

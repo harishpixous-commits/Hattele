@@ -6,8 +6,9 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { transpile } from "../src/transpiler.ts";
-import { myAuthToken, pgConnParams, pgMd5Auth } from "../src/vm.ts";
-import { runSource } from "./helpers.ts";
+import { host, runSource } from "./helpers.ts";
+
+const { __myAuthToken: myAuthToken, __pgParams: pgConnParams, __pgMd5Auth: pgMd5Auth } = host;
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const ROOT = join(import.meta.dir, "..");

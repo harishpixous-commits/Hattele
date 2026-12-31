@@ -30,8 +30,7 @@ describe("built-ins", () => {
 
   test("web functions take web addresses, never a file or an option of curl", () => {
     const file = Bun.pathToFileURL(import.meta.path).href;
-    expect(runBoth(`fn main() { for url in vec!["${file}", "ftp://127.0.0.1/x"] { println!("{} {}", http_get(url).is_err(), http_post(url, "", "text/plain").is_err()); } }`)).toBe("true true\ntrue true");
-    expect(common.__curlArgs("-V", ["-f"]).slice(-3)).toEqual(["-f", "--", "-V"]);
+    expect(runBoth(`fn main() { for url in vec!["${file}", "ftp://127.0.0.1/x", "-V"] { println!("{} {}", http_get(url).is_err(), http_post(url, "", "text/plain").is_err()); } }`)).toBe("true true\ntrue true\ntrue true");
   });
 
   test("every built-in function can be compiled, and the JavaScript runtime has it", () => {
@@ -40,7 +39,7 @@ describe("built-ins", () => {
     // Strings are left out: some hold Python. A program takes from the runtime what it names, what that names, and so on.
     const js = transpile(res.program!, res.checker!, { sourceMap: false }).replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
     const has = new Set([...js.matchAll(/(?:function |class |const |let |var |catch \()(__[\w$]+)/g)].map((m) => m[1]));
-    expect([...new Set([...js.matchAll(/(?<![\w$.])__[\w$]+/g)].map((m) => m[0]))].filter((name) => !has.has(name))).toEqual([]);
+    expect([...new Set([...js.matchAll(/(?<![\w$.])__[\w$]+/g)].map((m) => m[0]))].filter((name) => !has.has(name) && name !== "__proto__")).toEqual([]);
   });
 
   test("a small program is a small JavaScript file that loads no module", () => {

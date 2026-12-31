@@ -62,8 +62,9 @@ true
   }, 180000);
 
   test("the sandbox blocks them and tainted code is rejected", () => {
-    expect(() => runSource(`fn main() { py_run("result = 1", 0); }`, { sandbox: true })).toThrow(/capability denied/);
-    expect(() => runSource(`fn main() { npm_call("node:path", "sep", vec![0]); }`, { denyExec: true })).toThrow(/capability denied/);
+    const denied = 'Err("capability denied: process execution blocked")\n';
+    expect(runSource(`fn main() { println!("{:?}", py_run("result = 1", 0)); }`, { sandbox: true }).stdout).toBe(denied);
+    expect(runSource(`fn main() { println!("{:?}", npm_call("node:path", "sep", vec![0])); }`, { denyExec: true }).stdout).toBe(denied);
     const codes = (src: string) => checkSource(src).diagnostics.map((d: any) => d.code);
     expect(codes(`fn main() { let c = input(); py_run(c, 0); }`)).toContain("tainted-sink");
     expect(codes(`fn main() { let c = input(); py_run("result = input", c); }`)).not.toContain("tainted-sink");

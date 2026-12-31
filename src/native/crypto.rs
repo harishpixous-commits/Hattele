@@ -214,7 +214,7 @@ fn __pq_key(b64: &str) -> Result<Vec<u8>, String> {
 fn __pq_place(hash: &[u8; 32], i: usize) -> usize { (i * 2 + ((hash[i >> 3] >> (7 - (i & 7))) & 1) as usize) * 32 }
 fn __pq_keygen(seed: &str) -> V {
     let hex = |i: usize| seed.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
-    if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) { return __result_err("pq_keygen seed must be 32 bytes (64 hex chars) - use keygen_hex()"); }
+    if seed.len() != 64 || !seed.bytes().all(|b| b.is_ascii_hexdigit()) { return __result_err("pq_keygen seed must be 32 bytes (64 hex chars), such as keygen_hex() gives"); }
     let seed: Vec<u8> = (0..64).step_by(2).filter_map(hex).collect();
     __result_ok(V::Str(__b64_encode(&(0..512u32).flat_map(|i| __sha256(&[&seed[..], &i.to_be_bytes()].concat())).collect::<Vec<u8>>())))
 }

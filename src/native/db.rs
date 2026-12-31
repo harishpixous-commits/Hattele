@@ -18,14 +18,14 @@ fn __rows(r: Rows) -> V { __result(r.map(|r| __arrv(r.0))) }
 fn __affected(r: Rows) -> V { __result(r.map(|r| V::Int(r.1))) }
 static __PG: Open<TcpStream> = OnceLock::new();
 static __MY: Open<TcpStream> = OnceLock::new();
-fn __pg_query(c: &V, sql: &str) -> V { __rows(__with_open(&__PG, c, "pg_query", |s| __pg_query_inner(s, sql))) }
-fn __pg_exec(c: &V, sql: &str) -> V { __affected(__with_open(&__PG, c, "pg_exec", |s| __pg_query_inner(s, sql))) }
-fn __pg_query_p(c: &V, sql: &str, params: &Arr) -> V { __rows(__with_open(&__PG, c, "pg_query_p", |s| __pg_extended_query(s, sql, &params.borrow()))) }
-fn __pg_exec_p(c: &V, sql: &str, params: &Arr) -> V { __affected(__with_open(&__PG, c, "pg_exec_p", |s| __pg_extended_query(s, sql, &params.borrow()))) }
-fn __my_query(c: &V, sql: &str) -> V { __rows(__with_open(&__MY, c, "my_query", |s| __my_query_inner(s, sql))) }
-fn __my_exec(c: &V, sql: &str) -> V { __affected(__with_open(&__MY, c, "my_exec", |s| __my_query_inner(s, sql))) }
-fn __my_query_p(c: &V, sql: &str, params: &Arr) -> V { __rows(__my_interpolate(sql, &params.borrow()).and_then(|q| __with_open(&__MY, c, "my_query_p", |s| __my_query_inner(s, &q)))) }
-fn __my_exec_p(c: &V, sql: &str, params: &Arr) -> V { __affected(__my_interpolate(sql, &params.borrow()).and_then(|q| __with_open(&__MY, c, "my_exec_p", |s| __my_query_inner(s, &q)))) }
+fn __pg_query(c: &V, sql: &str) -> V { __rows(__with_open(&__PG, c, |s| __pg_query_inner(s, sql))) }
+fn __pg_exec(c: &V, sql: &str) -> V { __affected(__with_open(&__PG, c, |s| __pg_query_inner(s, sql))) }
+fn __pg_query_p(c: &V, sql: &str, params: &Arr) -> V { __rows(__with_open(&__PG, c, |s| __pg_extended_query(s, sql, &params.borrow()))) }
+fn __pg_exec_p(c: &V, sql: &str, params: &Arr) -> V { __affected(__with_open(&__PG, c, |s| __pg_extended_query(s, sql, &params.borrow()))) }
+fn __my_query(c: &V, sql: &str) -> V { __rows(__with_open(&__MY, c, |s| __my_query_inner(s, sql))) }
+fn __my_exec(c: &V, sql: &str) -> V { __affected(__with_open(&__MY, c, |s| __my_query_inner(s, sql))) }
+fn __my_query_p(c: &V, sql: &str, params: &Arr) -> V { __rows(__my_interpolate(sql, &params.borrow()).and_then(|q| __with_open(&__MY, c, |s| __my_query_inner(s, &q)))) }
+fn __my_exec_p(c: &V, sql: &str, params: &Arr) -> V { __affected(__my_interpolate(sql, &params.borrow()).and_then(|q| __with_open(&__MY, c, |s| __my_query_inner(s, &q)))) }
 /// Says goodbye and closes the connection.
 fn __end(list: &'static Open<TcpStream>, c: &V, bye: &[u8]) { if let Some(mut s) = __open(list).remove(&__handle_id(c)) { let _ = s.write_all(bye); } }
 fn __pg_close(c: &V) { __end(&__PG, c, &[b'X', 0, 0, 0, 4]) }

@@ -29,7 +29,7 @@ compose mappings, Fly `internal_port`, ECS `containerPort`, etc.
 | Backend | Command | Binary | Use when |
 |---|---|---|---|
 | JS (Bun) | `hattele build --exe` / package default | ~110 MB exe, or `bun run app.mjs` in Docker (`oven/bun`) | You need SQLite DB, WebSockets, AES‑GCM, gzip/regex |
-| AOT (Rust) | `hattele build --aot` / `package --aot` | **~5 MB native exe**, ms startup | Smallest/fastest artifact; CLI tools and HTTP servers (single-threaded accept loop). `db_*`/`serve_ws`/AES/gzip/regex trap with a clear error — use JS backend for those |
+| AOT (Rust) | `hattele build --aot` / `package --aot` | **~5 MB native exe**, ms startup | Smallest/fastest artifact; CLI tools and HTTP or WebSocket servers (single-threaded accept loop). SQLite (`db_*`), gzip and regex trap with a clear error and AES‑GCM gives an `Err` — use the JS backend for those |
 
 ## Docker (any cloud)
 
@@ -171,3 +171,5 @@ your separately deployed backend (set the API base in your frontend build env).
   into source; `let secret` + taint checks in the compiler help keep them out
   of logs and error messages.
 - **Sandboxing untrusted Hattele code**: run with `--sandbox --timeout-ms … --max-memory …`.
+  For a compiled program set `HATTELE_DENY_NET=1`, `HATTELE_DENY_FS=1`, `HATTELE_DENY_FS_WRITE=1` or
+  `HATTELE_DENY_EXEC=1` in its environment; the program cannot take that back.

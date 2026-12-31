@@ -136,10 +136,10 @@ describe("secret values", () => {
 
 describe("capability sandbox", () => {
   test("--deny-exec blocks run_command on the VM", () => {
-    expect(() => runSource(`fn main() { println!("{}", run_command("echo hi").unwrap()); }`, { denyExec: true })).toThrow(/capability denied/);
+    expect(() => runSource(`fn main() { println!("{}", run_command("echo hi").unwrap()); }`, { denyExec: true })).toThrow(/capability denied: process execution blocked/);
   });
   test("--deny-fs blocks read_file on the VM", () => {
-    expect(() => runSource(`fn main() { println!("{:?}", read_file("/etc/hosts")); }`, { denyFs: true })).toThrow(/capability denied/);
+    expect(runSource(`fn main() { println!("{:?}", read_file("/etc/hosts")); }`, { denyFs: true }).stdout).toBe('Err("capability denied: filesystem access blocked")\n');
   });
 });
 

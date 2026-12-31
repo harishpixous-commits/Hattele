@@ -59,6 +59,7 @@ fn __disp_into(out: &mut String, v: &V, debug: bool) {
         V::Obj(o) => {
             let o = o.borrow();
             out.push_str(&o.name);
+            if __opaque(&o) { return; }
             if !o.fields.is_empty() {
                 out.push_str(" { ");
                 for (i, (k, x)) in o.fields.iter().enumerate() {
@@ -71,7 +72,7 @@ fn __disp_into(out: &mut String, v: &V, debug: bool) {
             } else if !o.items.is_empty() { __list_into(out, "(", &mut o.items.iter(), ")"); } else if !o.variant { out.push_str(" {}"); }
         }
         V::Closure(_) => out.push_str("<closure>"),
-        V::Node(_) => out.push_str("<signal>"),
+        V::Node(n) => out.push_str(if n.kind == "effect" { "<Effect>" } else { "<Signal>" }),
         V::Cell(c) => __disp_into(out, &c.borrow(), debug),
     }
 }
@@ -189,6 +190,8 @@ fn __eq(a: &V, b: &V) -> bool {
             let x = x.borrow(); let y = y.borrow();
             x.len() == y.len() && x.iter().all(|(k, v)| y.find(k).map_or(false, |i| __eq(v, &y.items[i].1)))
         }
+        // The same handle has another address in another thread.
+        (V::Obj(x), V::Obj(y)) if __opaque(&x.borrow()) => Rc::ptr_eq(x, y) || matches!((x.borrow().fields.first(), y.borrow().fields.first()), (Some((k, a)), Some((_, b))) if k == "id" && __eq(a, b)),
         (V::Obj(x), V::Obj(y)) => {
             let x = x.borrow(); let y = y.borrow();
             x.name == y.name && x.variant == y.variant && x.items.len() == y.items.len()
@@ -368,7 +371,7 @@ fn __clone(v: &V) -> V {
         V::Arr(a) => __arrv(a.borrow().iter().map(__clone).collect()),
         V::Map(m) => V::Map(pairs(m)),
         V::Set(m) => V::Set(pairs(m)),
-        V::Obj(o) if !o.borrow().name.starts_with("__") => {
+        V::Obj(o) if !__opaque(&o.borrow()) => {
             let o = o.borrow();
             let fields = o.fields.iter().map(|(k, x)| (k.clone(), __clone(x))).collect();
             V::Obj(Rc::new(RefCell::new(Obj { name: o.name.clone(), variant: o.variant, fields, items: o.items.iter().map(__clone).collect() })))

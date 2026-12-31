@@ -44,7 +44,9 @@ fn __variant_fields(name: &str, fields: Vec<(String, V)>) -> V { __obj(name, tru
 fn __closure(id: usize, caps: Vec<V>) -> V { V::Closure(Rc::new(Closure { id, caps })) }
 fn __cell(v: V) -> V { V::Cell(Rc::new(RefCell::new(v))) }
 fn __dict(m: HtMap) -> Dict { Rc::new(RefCell::new(m)) }
-fn __future(v: V) -> V { __objv("Future", vec![("value".to_string(), v)]) }
+/// A name in angle brackets says that this is no data but a handle, a view or a future: it equals only itself, and a copy is the same one.
+fn __opaque(o: &Obj) -> bool { o.name.starts_with('<') }
+fn __future(v: V) -> V { __objv("<Future>", vec![("value".to_string(), v)]) }
 fn __result_ok(v: V) -> V { __variant("Ok", vec![v]) }
 fn __result_err(msg: &str) -> V { __variant("Err", vec![__strv(msg)]) }
 fn __result(r: Result<V, String>) -> V { match r { Ok(v) => __result_ok(v), Err(e) => __result_err(&e) } }
@@ -116,7 +118,7 @@ fn __kind(v: &V) -> &'static str {
         V::Map(_) => "Map",
         V::Set(_) => "HashSet",
         V::Node(n) => if n.kind == "effect" { "Effect" } else { "Signal" },
-        V::Obj(o) => match o.borrow().name.as_str() { "Some" | "None" => "Option", "Ok" | "Err" => "Result", "__Query" => "Query", _ => "any" },
+        V::Obj(o) => match o.borrow().name.as_str() { "Some" | "None" => "Option", "Ok" | "Err" => "Result", "<Query>" => "Query", _ => "any" },
         _ => "any",
     }
 }
@@ -191,9 +193,9 @@ fn __try_op(v: V, line: i64) -> Result<V, V> {
     match name.as_str() { "Some" | "Ok" => Ok(__variant_arg0(&v)), "None" | "Err" => Err(v), _ => __trap("? operator used on a value that is not Option/Result", line) }
 }
 /// The value of a future, or the value itself.
-fn __ready(v: V) -> V { if matches!(&v, V::Obj(o) if o.borrow().name == "Future") { __get_field(&v, "value", 0) } else { v } }
+fn __ready(v: V) -> V { if matches!(&v, V::Obj(o) if o.borrow().name == "<Future>") { __get_field(&v, "value", 0) } else { v } }
 fn __await(v: &V, line: i64) -> V {
-    if !matches!(v, V::Obj(o) if o.borrow().name == "Future") { __trap("await on a non-future value", line); }
+    if !matches!(v, V::Obj(o) if o.borrow().name == "<Future>") { __trap("await on a non-future value", line); }
     __get_field(v, "value", line)
 }
 

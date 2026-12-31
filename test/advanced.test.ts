@@ -25,8 +25,8 @@ function runNative(source: string): string {
 
 describe("sandbox limits (VM)", () => {
   test("sandbox blocks exec and fs writes but allows reads/compute", () => {
-    expect(() => runSource(`fn main() { run_command("echo hi"); }`, { sandbox: true })).toThrow(/capability denied/);
-    expect(() => runSource(`fn main() { write_file("x.txt", "hi"); }`, { sandbox: true })).toThrow(/capability denied/);
+    expect(runSource(`fn main() { println!("{:?} {:?}", run_command("echo hi"), write_file("x.txt", "hi")); }`, { sandbox: true }).stdout)
+      .toBe('Err("capability denied: process execution blocked") Err("capability denied: filesystem writes blocked")\n');
     expect(runSource(`fn main() { println!("{}", 6 * 7); }`, { sandbox: true }).stdout).toContain("42");
   });
 

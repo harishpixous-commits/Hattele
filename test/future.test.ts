@@ -124,8 +124,8 @@ describe("browser target + bench json", () => {
 });
 
 describe("sandbox preset equivalence", () => {
-  test("--sandbox via runSource opts blocks exec+write+net(http trap is native-only msg differs)", () => {
-    expect(() => runSource(`fn main() { write_file("x.txt", "y"); }`, { sandbox: true })).toThrow(/capability denied/);
+  test("--sandbox via runSource opts blocks exec+write+net", () => {
+    expect(runSource(`fn main() { println!("{} {} {}", run_command("echo hi").is_err(), write_file("x.txt", "y").is_err(), http_get("http://127.0.0.1:1/") == Err("capability denied: network access blocked")); }`, { sandbox: true }).stdout).toBe("true true true\n");
     expect(runSource(`fn main() { println!("{}", sha256_hex("abc").len()); }`, { sandbox: true }).stdout).toContain("64");
   });
 });

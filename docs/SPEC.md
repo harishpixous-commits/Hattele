@@ -175,12 +175,16 @@ variant that is known to stay non-negative; without a lower bound the result is 
   that does not fit in `T`, is an `Err`. `int(s)` and `float(s)` stop the program there. None of the
   messages holds the text, which may be a secret. `int(x)` of a float is `x as i64`.
 - `clone()` copies all that a value holds, at any depth. Closures, signals and handles stay the ones
-  they are. `clamp(low, high)` needs `low <= high`. `min(a, b, ...)` and `max` take two or more values.
+  they are. A handle (a socket, a database, a channel, an arena, a signal, a view) is equal only to itself,
+  prints as its kind, like `<Tcp>`, and is `null` in JSON. After `tcp_close` or `db_close` every other
+  use of it is an error. `clamp(low, high)` needs `low <= high`. `min(a, b, ...)` and `max` take two or
+  more values.
 - An integer `pow`, `lcm`, `binom` or `sum` whose result is outside ±(2⁵³−1) stops the program, on every
   backend and in every build mode.
 - Every built-in that a backend has gives the same answer there (`test/builtins.ts` calls all that only
-  compute). One exception so far: an `effect` runs again as soon as a signal changes, but in JavaScript
-  only after the code that is running.
+  compute, `test/fixtures/host.ht` those for files, programs, HTTP, sockets and secrets). One exception so
+  far: an `effect` runs again as soon as a signal changes, but in JavaScript only after the code that is
+  running.
 - `sin cos tan exp ln log2 log10 sqrt powi powf` and `pow` of floats give the float nearest to the exact
   value. The functions of processors, C libraries and browsers do not, and differ from each other;
   `test/math.test.ts` holds the proof that these do.
@@ -219,8 +223,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
   another one (a virtualenv's, for example). These calls have effect `exec`, are blocked by
   `--deny-exec` and `--sandbox`, and reject tainted module, function and code arguments
   (data in `args` and `input` is allowed). The called library itself is not sandboxed.
-- Backend servers (native backend only): `serve(port, handler)` starts an HTTP server
-  (Bun runtime). `handler` receives a `Request` value with fields `method`, `path`,
+- Backend servers (JavaScript and native programs): `serve(port, handler)` starts an HTTP server.
+  `handler` receives a `Request` value with fields `method`, `path`,
   `query`, `body`, `headers`, and returns a response (it may be an `async fn` and may
   take as long as it needs): a `str` (200 text/plain), a
   `Json` value (200 application/json), or a `Response` built by `respond(status, body)`,
@@ -232,11 +236,14 @@ variant that is known to stay non-negative; without a lower bound the result is 
   the file if present under `dir`, else `dir/index.html` (client-route fallback,
   `..` segments stripped). The response helpers also work
   on the VM (pure values); `serve` itself traps on the VM with a clear error — run
-  backend programs with `--native` or as `--exe` builds. See `examples/backend.ht`,
+  backend programs with `--native`, or build them with `--exe` or `--aot`. See `examples/backend.ht`,
   `examples/webapp.ht`, `examples/spa_backend.ht`, and `docs/FRONTEND.md`.
 - HTTP client (all backends): `http_get(url) -> Result<str, str>` and
-  `http_post(url, body, contentType) -> Result<str, str>`. Only `http://` and `https://` addresses:
-  a `file://` address is an `Err`. They run `curl`, for at most 15 seconds.
+  `http_post(url, body, contentType) -> Result<str, str>`. They run `curl`, for at most 15 seconds, and
+  give the text of the page, also when its status says that it is an error (404, 500). A body has any size
+  and goes out as it is. An address begins with `http://` or `https://` (anything else is an `Err`), its
+  letters are only letters (no patterns, no options), and at most 20 redirects are followed, to such
+  addresses only. The settings in the user's `.curlrc` do not count.
 - UI in Hattele (all backends for HTML rendering; reactive/DOM builtins need
   the web/JS backend): `ui_text(s) -> str` (HTML-escapes text), `ui_attr(s) -> str`
   (escapes an attribute value), `ui_el(tag, attrs: Map<str, str>, children: Vec<str>) -> str`
@@ -297,12 +304,14 @@ variant that is known to stay non-negative; without a lower bound the result is 
   `my_query_p(my, sql, params)` / `my_exec_p(...)` use `?` placeholders with
   strict escaping. MySQL `caching_sha2_password` full auth is supported via RSA
   public-key exchange (PKCS#1 v1.5) on VM, JS and AOT backends.
-- Database (native backend only, synchronous SQLite via Bun): `db_open(path) -> Db`,
+- Database (VM and JavaScript; synchronous SQLite of Bun, or of Node 22 and newer): `db_open(path) -> Db`,
   `db_exec(db, sql) -> Result<(), str>` (DDL/multi-statement, incl.
   `PRAGMA journal_mode=WAL` for synced/WAL durability), `db_run(db, sql, params)`,
   `db_query(db, sql) -> Result<Vec<Map<str, Json>>, str>`, `db_query_p(...)` with
   `Vec<Json>` bound parameters, `db_close(db)`. All calls are synchronous; errors are
-  `Err(str)` values, never throws. On the VM these trap with a clear error.
+  `Err(str)` values, and only `db_open` stops the program when it cannot open the file. An `Arr` or `Obj` parameter is stored as its JSON text,
+  a `Bool` as 0 or 1. An integer outside ±(2⁵³−1) in a column is an `Err`: it is never rounded.
+  Native programs (`--aot`) have no SQLite and trap with a clear error.
 - AOT native backend: `hattele build --target rust` emits a single-file Rust program
   (erased-value runtime + one Rust fn per Hattele fn; `serve` implemented with
   std networking, single-threaded accept loop). `hattele build --aot` compiles it
@@ -415,8 +424,11 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
 - Sandbox & limits: `--sandbox` denies network, process execution, and filesystem
   writes; granular `--deny-net/--deny-fs/--deny-fs-write/--deny-exec`;
   `--max-steps N`, `--timeout-ms N`, `--max-memory <bytes|KB|MB>` bound VM execution
-  (step/time/memory traps). Native backend honors the deny flags via
-  `HATTELE_DENY_*` env gates; step/memory limits are VM-enforced.
+  (step/time/memory traps). `HATTELE_DENY_NET=1`, `HATTELE_DENY_FS=1`, `HATTELE_DENY_FS_WRITE=1` and
+  `HATTELE_DENY_EXEC=1` in the environment deny the same on every backend, compiled programs too, and
+  `set_env` can add such a denial but not take one back. A denied function gives
+  `Err("capability denied: …")`; one that has no `Result` stops the program, `path_exists` and `is_dir`
+  say `false`, and `file_response` answers 403. Step and memory limits exist only on the VM.
 - Effects: `#[effects("fs", "net", "exec")]` declares a function's capabilities.
   The checker computes each function's effective effects (direct builtins + everything it can run,
   also through a trait or as a value) and errors (`missing-effect`) when declared effects don't
@@ -491,6 +503,11 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
   - Binary I/O: `read_bytes` → `Result<Vec<i64>, str>` (byte values 0–255),
     `write_bytes(path, bytes)` (values masked to bytes), `append_file`;
     all three are `fs` effects and honor `--deny-fs`/`--deny-fs-write`.
+  - When a file function fails, its `Err` is `path: reason`, with the same reasons on every system and
+    backend: `no such file or directory`, `permission denied`, `it exists already`, `it is a directory`,
+    `it is not a directory`, `no space is left`, `the name is not valid`. `list_dir` is sorted.
+  - `run_command(line)` gives the line to the shell of the system. `Ok` has what it prints, of any size.
+    When it fails, the `Err` has what it printed, else what it wrote to stderr, else `exit code N`.
   - Web auth/session: `base64url_encode`/`base64url_decode`, HS256 JWT —
     `jwt_sign(secret, payloadJson)`, `jwt_verify(secret, token)` (constant-time
     compare, `alg` pinned to HS256), `jwt_claims(token)` (payload segment as
@@ -520,13 +537,15 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     `udp_recv_from(u, max)` → `Map<str, Json>` `{data, host, port}`.
     VM/JS backends use real blocking syscalls via Bun FFI (winsock/libc) —
     numeric IPv4 or `localhost` only there (no DNS resolver); the Rust AOT
-    backend uses `std::net` (DNS names supported). All are `net` effects.
+    backend uses `std::net` (DNS names supported). `tcp_recv` and `udp_recv` take
+    4096 bytes when `max` is not positive; a UDP packet is read whole and cut to `max`.
+    A closed socket gives `Err("this Tcp is closed")`, never the data of another one.
+    All are `net` effects.
   - HTTP/WebSocket serving now works in the **AOT backend** too (`serve` via
     std TCP, `serve_ws`/`ws_connect`/`ws_send`/`ws_recv_async`/`ws_close` via a
     std-only RFC 6455 implementation with SHA-1 handshake — `wss://` TLS is
-    not supported in AOT). SQLite `db_*` remains JS-backend-only in AOT
-    (no std SQLite in Rust std); use the Postgres/MySQL drivers below or
-    `--native` for embedded SQLite.
+    not supported in AOT). SQLite `db_*` is missing in AOT (Rust's std has none);
+    use the Postgres/MySQL drivers below or `--native` for embedded SQLite.
   - PostgreSQL: `pg_connect("host=.. port=.. user=.. password=.. dbname=..")`
     → `Result<Pg, str>`, `pg_query(pg, sql)` → rows as `Vec<Map<str, Json>>`
     (text values, SQL NULL → `Json::Null`), `pg_exec(pg, sql)` → affected
@@ -594,9 +613,8 @@ could not decide"; add stronger `requires`, `prove!`, or bounds, or accept the w
     headless SSR on every backend); no `#[derive]` (unneeded — `clone`/`==`/
     debug printing are structural builtins); HashSet equality is not
     order-insensitive (use `union`/`intersection`/`difference`/`contains`);
-    TLS clients are the JS backend (fetch/WebSocket) and AOT
-    `http_get`/`http_post` via curl (certificate-verifying; `wss://` in AOT
-    is not supported). Verification remains obligation-level
+    TLS clients are `http_get`/`http_post` via curl (certificate-verifying), and
+    fetch/WebSocket in the JS backend (`wss://` in AOT is not supported). Verification remains obligation-level
     (proved/failed/unknown), not machine-code proof.
 - `schema`: prints the machine-readable language schema (commands, builtins,
   types, effects, smart-memory APIs, harness, diagnostic codes) as JSON for agent tooling.

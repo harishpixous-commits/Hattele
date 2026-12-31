@@ -7,13 +7,14 @@
 // `hattele build --exe` bundles it into a standalone binary via Bun.
 
 import { COMMON, kindOf, methodFn } from "./common.ts";
+import { HOST } from "./host.ts";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { bindings, fieldKey, fitTarget, info, lower, methodTable, narrowInt, tailCalls, unique } from "./lower.ts";
 import { METHOD_SIGS } from "./signatures.ts";
 import { INT_RANGES, typeStr, baseType, family } from "./checker.ts";
 
 /**
- * What only this backend has; the built-ins that just compute are in common.ts. A built-in function is
+ * What only this backend has; most built-ins are in common.ts and host.ts. A built-in function is
  * `__<name>`. Every declaration begins a line and has one name, so that `runtime` can take them apart.
  */
 const PRELUDE = String.raw`
@@ -24,6 +25,9 @@ const __zlib = await import("node:zlib").catch(() => null);
 const __cp = await import("node:child_process").catch(() => null);
 const __sqlite = await import("bun:sqlite").catch(() => null);
 const __sqliteNode = __sqlite ? null : await import("node:sqlite").catch(() => null);
+const __bunFfi = await import("bun:ffi").catch(() => null);
+function __ffi() { return __bunFfi; }
+function __denied(kind) { return __proc?.env?.["HATTELE_DENY_" + kind] === "1"; }
 const __httpm = typeof Bun === "undefined" ? await import("node:http").catch(() => null) : null;
 function __outWrite(s) { if (__proc && __proc.stdout) __proc.stdout.write(s); else if (typeof console !== "undefined") console.log(String(s).replace(/\n$/, "")); }
 function __errWrite(s) { if (__proc && __proc.stderr) __proc.stderr.write(s); else if (typeof console !== "undefined") console.error(String(s).replace(/\n$/, "")); }
@@ -52,137 +56,14 @@ function __eprintRaw(fmt, ...args) { __errWrite(__fmt(fmt, ...args)); return nul
 function __unmatched() { throw new Error("non-exhaustive match"); }
 function __items(o) { return Array.isArray(o) ? o : Array.from(o); }
 function __panic(m) { throw new Error(__disp(m)); }
-function __denied(kind) { return !!(__proc && __proc.env && __proc.env["HATTELE_DENY_" + kind] === "1"); }
-function __sha256Buf(data) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.createHash("sha256").update(data).digest(); }
-function __secure_compare(a, b) {
-  const x = Buffer.from(String(a ?? "")), y = Buffer.from(String(b ?? ""));
-  return x.length === y.length && __crypto.timingSafeEqual(x, y);
+async function __sleep_async(ms) { return new Promise((done) => setTimeout(done, Math.max(0, ms), 0)); }
+/** The answer to a request, for which it waits as long as curl does. */
+async function __fetched(url, how) {
+  try { __allow("NET"); return __variant("Ok", await (await fetch(__webAddress(url), { ...how, signal: AbortSignal.timeout(15000) })).text()); }
+  catch (e) { return __variant("Err", String(e?.cause?.message || e?.message || e)); }
 }
-function __crypto_random_hex(n) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.randomBytes(Math.max(0, Math.trunc(Number(n) || 0))).toString("hex"); }
-function __keygen_hex() { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.randomBytes(32).toString("hex"); }
-function __hmac_sha256_hex(k, m) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.createHmac("sha256", String(k ?? "")).update(String(m ?? "")).digest("hex"); }
-function __pbkdf2_hex(pw, salt, iter) { if (!__crypto) throw new Error("crypto unavailable in this runtime"); return __crypto.pbkdf2Sync(String(pw ?? ""), String(salt ?? ""), Math.max(1, Math.trunc(Number(iter) || 1)), 32, "sha256").toString("hex"); }
-function __password_hash(pw) {
-  if (!__crypto) throw new Error("crypto unavailable in this runtime");
-  const salt = __crypto.randomBytes(16);
-  const iter = 210000;
-  const h = __crypto.pbkdf2Sync(String(pw ?? ""), salt, iter, 32, "sha256");
-  return "pbkdf2$" + iter + "$" + salt.toString("base64") + "$" + h.toString("base64");
-}
-function __password_verify(pw, stored) {
-  try {
-    const parts = __crypto && __passwordParts(stored);
-    if (!parts) return false;
-    const [rounds, salt, hash] = parts;
-    return __crypto.timingSafeEqual(hash, __crypto.pbkdf2Sync(pw, salt, rounds, 32, "sha256"));
-  } catch (e) { return false; }
-}
-function __aes_gcm_encrypt(keyHex, plaintext) {
-  try {
-    if (!__crypto) return __variant("Err", "crypto unavailable in this runtime");
-    const key = Buffer.from(String(keyHex ?? ""), "hex");
-    if (key.length !== 32) return __variant("Err", "aes_gcm key must be 32 bytes (64 hex chars) — use keygen_hex()");
-    const iv = __crypto.randomBytes(12);
-    const c = __crypto.createCipheriv("aes-256-gcm", key, iv);
-    const enc = Buffer.concat([c.update(String(plaintext ?? ""), "utf8"), c.final()]);
-    return __variant("Ok", Buffer.concat([iv, c.getAuthTag(), enc]).toString("base64"));
-  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __aes_gcm_decrypt(keyHex, dataB64) {
-  try {
-    if (!__crypto) return __variant("Err", "crypto unavailable in this runtime");
-    const key = Buffer.from(String(keyHex ?? ""), "hex");
-    if (key.length !== 32) return __variant("Err", "aes_gcm key must be 32 bytes (64 hex chars)");
-    const data = Buffer.from(String(dataB64 ?? ""), "base64");
-    if (data.length < 28) return __variant("Err", "ciphertext too short");
-    const d = __crypto.createDecipheriv("aes-256-gcm", key, data.subarray(0, 12));
-    d.setAuthTag(data.subarray(12, 28));
-    const plain = Buffer.concat([d.update(data.subarray(28)), d.final()]).toString("utf8");
-    return __variant("Ok", plain);
-  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __lamportPriv(seed) {
-  const out = [];
-  for (let i = 0; i < 512; i++) {
-    const ctr = Buffer.alloc(4);
-    ctr.writeUInt32BE(i);
-    out.push(__sha256Buf(Buffer.concat([seed, ctr])));
-  }
-  return out;
-}
-function __pq_keygen(seedHex) {
-  try {
-    const seed = Buffer.from(String(seedHex ?? ""), "hex");
-    if (seed.length !== 32) return __variant("Err", "pq_keygen seed must be 32 bytes (64 hex chars) — use keygen_hex()");
-    return __variant("Ok", Buffer.concat(__lamportPriv(seed)).toString("base64"));
-  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __pq_public(privB64) {
-  try {
-    const priv = Buffer.from(String(privB64 ?? ""), "base64");
-    if (priv.length !== 512 * 32) return __variant("Err", "invalid Lamport private key length");
-    const pubs = [];
-    for (let i = 0; i < 512; i++) pubs.push(__sha256Buf(priv.subarray(i * 32, (i + 1) * 32)));
-    return __variant("Ok", Buffer.concat(pubs).toString("base64"));
-  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __pq_sign(privB64, msg) {
-  try {
-    const priv = Buffer.from(String(privB64 ?? ""), "base64");
-    if (priv.length !== 512 * 32) return __variant("Err", "invalid Lamport private key length");
-    const digest = __sha256Buf(Buffer.from(String(msg ?? ""), "utf8"));
-    const parts = [];
-    for (let i = 0; i < 256; i++) {
-      const bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
-      parts.push(priv.subarray((i * 2 + bit) * 32, (i * 2 + bit + 1) * 32));
-    }
-    return __variant("Ok", Buffer.concat(parts).toString("base64"));
-  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __pq_verify(pubB64, msg, sigB64) {
-  try {
-    const pub = Buffer.from(String(pubB64 ?? ""), "base64");
-    const sig = Buffer.from(String(sigB64 ?? ""), "base64");
-    if (pub.length !== 512 * 32 || sig.length !== 256 * 32) return false;
-    const digest = __sha256Buf(Buffer.from(String(msg ?? ""), "utf8"));
-    for (let i = 0; i < 256; i++) {
-      const bit = (digest[i >> 3] >> (7 - (i & 7))) & 1;
-      const hashed = __sha256Buf(sig.subarray(i * 32, (i + 1) * 32));
-      const expected = pub.subarray((i * 2 + bit) * 32, (i * 2 + bit + 1) * 32);
-      if (!__crypto.timingSafeEqual(hashed, expected)) return false;
-    }
-    return true;
-  } catch (e) { return false; }
-}
-function __env(n) { const v = __proc && __proc.env ? __proc.env[String(n ?? "")] : undefined; return v === undefined ? "" : v; }
-function __env_or(n, d) { const v = __proc && __proc.env ? __proc.env[String(n ?? "")] : undefined; return v === undefined ? String(d ?? "") : v; }
-function __set_env(n, v) { __envPair(n, v); if (__proc && __proc.env) __proc.env[n] = v; return null; }
-function __sleep_ms(n) { const end = Date.now() + Math.max(0, Number(n) || 0); while (Date.now() < end) {} return null; }
-function __random_i64(n) { if (!Number.isInteger(n) || n <= 0) throw new Error("random_i64() expects a positive integer bound"); return Math.floor(Math.random() * n); }
-function __read_file(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readFileSync(String(p ?? ""), "utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __write_file(p, c) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.writeFileSync(String(p ?? ""), String(c ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __path_exists(p) { try { return !__denied("FS") && !!__fs && __fs.existsSync(String(p ?? "")); } catch (e) { return false; } }
-function __is_dir(p) { try { return !__denied("FS") && !!__fs && __fs.statSync(String(p ?? "")).isDirectory(); } catch (e) { return false; } }
-function __list_dir(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", __fs.readdirSync(String(p ?? "")).sort(__cmpStr)); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __mkdir(p) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.mkdirSync(String(p ?? ""), { recursive: true }); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __remove_file(p) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.unlinkSync(String(p ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __now_iso() { return new Date().toISOString(); }
-function __sha256_hex(s) { if (!__crypto) throw new Error("sha256_hex unavailable in this runtime"); return __crypto.createHash("sha256").update(String(s ?? "")).digest("hex"); }
-function __gzip_b64(s) { if (!__zlib) throw new Error("gzip unavailable in this runtime"); return __zlib.gzipSync(Buffer.from(String(s ?? ""), "utf8")).toString("base64"); }
-function __gunzip_b64(s) { try { if (!__zlib) return __variant("Err", "gzip unavailable in this runtime"); return __variant("Ok", __zlib.gunzipSync(Buffer.from(String(s ?? ""), "base64")).toString("utf8")); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-async function __sleep_async(ms) { return new Promise(function (res) { setTimeout(function () { res(0); }, Math.max(0, Number(ms) || 0)); }); }
-async function __http_get_async(url) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { const r = await fetch(__webAddress(url)); return __variant("Ok", await r.text()); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-async function __http_post_async(url, body, contentType) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try {
-    const r = await fetch(__webAddress(url), { method: "POST", headers: { "content-type": String(contentType ?? "text/plain") }, body: String(body ?? "") });
-    return __variant("Ok", await r.text());
-  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
+function __http_get_async(url) { return __fetched(url, {}); }
+function __http_post_async(url, body, type) { return __fetched(url, { method: "POST", headers: { "content-type": type }, body }); }
 async function __join_all(arr) { return Promise.all(arr); }
 function __ws_connect(url) {
   if (__denied("NET")) return Promise.resolve(__variant("Err", "capability denied: network access blocked"));
@@ -242,44 +123,6 @@ function __serve_ws(port, handler) {
   __outWrite("hattele websocket listening on port " + server.port + "\n");
   return null;
 }
-function __http_get(url) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try {
-    if (!__cp) return __variant("Err", "http client unavailable in this runtime");
-    const out = __cp.execFileSync("curl", __curlArgs(url, []), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    return __variant("Ok", String(out));
-  } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
-}
-function __http_post(url, body, contentType) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try {
-    if (!__cp) return __variant("Err", "http client unavailable in this runtime");
-    const out = __cp.execFileSync("curl", __postArgs(url, body, contentType), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-    return __variant("Ok", String(out));
-  } catch (e) { return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e)); }
-}
-function __foreign(name, cmds, argv, env, req) {
-  if (__denied("EXEC")) return __variant("Err", "capability denied: process execution blocked");
-  if (!__cp) return __variant("Err", "process spawning unavailable in this runtime");
-  const own = process.env[env];
-  for (const cmd of own ? [own] : name !== "npm_call" && process.platform === "win32" ? [...cmds].reverse() : cmds) {
-    const r = __cp.spawnSync(cmd, argv, { input: __json_stringify(req), encoding: "utf8", stdio: ["pipe", "pipe", "inherit"], maxBuffer: 1 << 30, windowsHide: true });
-    const out = r.error ? "" : String(r.stdout ?? "");
-    if (out[0] === "O") return __json_parse(out.slice(1));
-    if (out[0] === "E") return __variant("Err", out.slice(1));
-  }
-  return __variant("Err", name + ": could not run " + (own ?? cmds.join(" or ")));
-}
-function __run_command(cmd) {
-  if (__denied("EXEC")) return __variant("Err", "capability denied: process execution blocked");
-  try {
-    if (!__cp) return __variant("Err", "process spawning unavailable in this runtime");
-    const out = __cp.execSync(String(cmd ?? ""), { encoding: "utf8" });
-    return __variant("Ok", String(out));
-  } catch (e) {
-    return __variant("Err", (e && e.stdout) ? String(e.stdout) : String((e && e.message) || e));
-  }
-}
 function __serve(port, handler) {
   if (__denied("NET")) throw new Error("capability denied: network access blocked");
   if (typeof Bun !== "undefined") {
@@ -334,735 +177,6 @@ function __serve(port, handler) {
   server.listen(__port(port), function () { __outWrite("hattele listening on port " + port + "\n"); });
   return null;
 }
-function __db_open(path) {
-  if (__denied("FS")) throw new Error("capability denied: filesystem access blocked");
-  if (__denied("FS_WRITE") && String(path ?? "") !== ":memory:") throw new Error("capability denied: filesystem writes blocked");
-  if (__sqlite) return new __sqlite.Database(String(path ?? ""));
-  if (__sqliteNode) return new __sqliteNode.DatabaseSync(String(path ?? ""));
-  throw new Error("db_open() requires the Bun runtime (bun:sqlite) or Node >= 22 (node:sqlite) — run with --native or build with --exe");
-}
-function __db_exec(db, sql) { try { db.exec(String(sql ?? "")); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __db_run(db, sql, params) { try { db.prepare(String(sql ?? "")).run(...(params ?? []).map(__fromJson)); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __rowsToHattele(rows) {
-  return rows.map(function (row) {
-    const m = new Map();
-    for (const k of Object.keys(row)) m.set(k, __toJson(row[k], 0));
-    return m;
-  });
-}
-function __db_query(db, sql) { try { const q = db.query ? db.query(String(sql ?? "")) : db.prepare(String(sql ?? "")); return __variant("Ok", __rowsToHattele(q.all())); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __db_query_p(db, sql, params) { try { const q = db.query ? db.query(String(sql ?? "")) : db.prepare(String(sql ?? "")); return __variant("Ok", __rowsToHattele(q.all(...(params ?? []).map(__fromJson)))); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __db_close(db) { try { db.close(); } catch (e) {} return null; }
-function __static_response(dir, path) {
-  if (__denied("FS")) return __respond(403, "capability denied: filesystem access blocked");
-  const d = String(dir ?? "");
-  const raw = String(path ?? "");
-  const clean = raw.split(/[\\/]+/).filter(function (seg) { return seg !== "" && seg !== "." && seg !== ".."; }).join("/");
-  const candidate = clean ? d + "/" + clean : d + "/index.html";
-  try {
-    if (__fs && __fs.statSync(candidate).isFile()) return __response(200, __fs.readFileSync(candidate, "utf8"), __contentTypeFor(candidate));
-  } catch (e) {}
-  try { if (!__fs) throw new Error("fs unavailable"); return __html_response(__fs.readFileSync(d + "/index.html", "utf8")); }
-  catch (e) { return __respond(404, "not found: " + raw); }
-}
-function __contentTypeFor(p) {
-  const ext = String(p).slice(String(p).lastIndexOf(".") + 1).toLowerCase();
-  const types = { html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json", svg: "image/svg+xml", ico: "image/x-icon", txt: "text/plain; charset=utf-8", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", woff2: "font/woff2" };
-  return types[ext] || "application/octet-stream";
-}
-function __file_response(p) {
-  if (__denied("FS")) return __respond(403, "capability denied: filesystem access blocked");
-  const path = String(p ?? "");
-  try { if (!__fs) throw new Error("fs unavailable"); return __response(200, __fs.readFileSync(path, "utf8"), __contentTypeFor(path)); }
-  catch (e) { return __respond(404, "not found: " + path); }
-}
-const __LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
-function __log(level, msg) {
-  const least = __LOG_LEVELS[(__env("HATTELE_LOG_LEVEL") || "info").toLowerCase()] ?? 1;
-  if (__LOG_LEVELS[level] >= least) __errWrite(JSON.stringify({ ts: __date_format_ms(Date.now()), level, msg: __disp(msg) }) + "\n");
-  return null;
-}
-function __log_debug(msg) { return __log("debug", msg); }
-function __log_info(msg) { return __log("info", msg); }
-function __log_warn(msg) { return __log("warn", msg); }
-function __log_error(msg) { return __log("error", msg); }
-function __read_bytes(p) { try { if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); return __variant("Ok", [...__fs.readFileSync(String(p ?? ""))]); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __write_bytes(p, bytes) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); const bs = (Array.isArray(bytes) ? bytes : []).map(function (n) { return Number(n) & 0xff; }); __fs.writeFileSync(String(p ?? ""), typeof Buffer !== "undefined" ? Buffer.from(bs) : new Uint8Array(bs)); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __append_file(p, c) { try { if (__denied("FS_WRITE")) return __variant("Err", "capability denied: filesystem writes blocked"); if (__denied("FS")) return __variant("Err", "capability denied: filesystem access blocked"); if (!__fs) return __variant("Err", "fs unavailable in this runtime"); __fs.appendFileSync(String(p ?? ""), String(c ?? ""), "utf8"); return __variant("Ok", null); } catch (e) { return __variant("Err", String((e && e.message) || e)); } }
-function __jwtMac(secret, data) {
-  if (!__crypto || !__crypto.createHmac) throw new Error("tokens need node:crypto");
-  return __crypto.createHmac("sha256", secret).update(data).digest("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-function __jwt_sign(secret, payload) {
-  const data = __base64url_encode('{"alg":"HS256","typ":"JWT"}') + "." + __base64url_encode(payload);
-  return data + "." + __jwtMac(secret, data);
-}
-function __jwt_verify(secret, token) {
-  const at = token.lastIndexOf(".");
-  return __jwtIsHs256(token) && __secure_compare(__jwtMac(secret, token.slice(0, at)), token.slice(at + 1));
-}
-function __uuid_v4() {
-  if (!__crypto || !__crypto.randomBytes) throw new Error("uuid_v4 requires node:crypto");
-  const b = __crypto.randomBytes(16);
-  b[6] = (b[6] & 0x0f) | 0x40;
-  b[8] = (b[8] & 0x3f) | 0x80;
-  const h = b.toString("hex");
-  return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
-}
-// ---- synchronous blocking sockets via Bun FFI (winsock/libc) ----
-const __ffiSock = await (async function () {
-  try {
-    const ffi = await import("bun:ffi").catch(function () { return null; });
-    if (!ffi || !ffi.dlopen) return null;
-    const win = typeof process !== "undefined" && process.platform === "win32";
-    const U = win ? "u64" : "i32";
-    const defs = {
-      socket: { args: ["i32", "i32", "i32"], returns: U },
-      connect: { args: [U, "ptr", "i32"], returns: "i32" },
-      bind: { args: [U, "ptr", "i32"], returns: "i32" },
-      listen: { args: [U, "i32"], returns: "i32" },
-      accept: { args: [U, "ptr", "ptr"], returns: U },
-      send: { args: [U, "ptr", "i32", "i32"], returns: "i32" },
-      recv: { args: [U, "ptr", "i32", "i32"], returns: "i32" },
-      sendto: { args: [U, "ptr", "i32", "i32", "ptr", "i32"], returns: "i32" },
-      recvfrom: { args: [U, "ptr", "i32", "i32", "ptr", "ptr"], returns: "i32" },
-      setsockopt: { args: [U, "i32", "i32", "ptr", "i32"], returns: "i32" },
-    };
-    if (win) { defs.WSAStartup = { args: ["u16", "ptr"], returns: "i32" }; defs.closesocket = { args: [U], returns: "i32" }; }
-    else defs.close = { args: [U], returns: "i32" };
-    const libName = win ? "ws2_32.dll" : (typeof process !== "undefined" && process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6");
-    const lib = ffi.dlopen(libName, defs);
-    if (win) lib.symbols.WSAStartup(0x0202, new Uint8Array(512));
-    return { win: win, socket: lib.symbols.socket, connect: lib.symbols.connect, bind: lib.symbols.bind, listen: lib.symbols.listen, accept: lib.symbols.accept, send: lib.symbols.send, recv: lib.symbols.recv, sendto: lib.symbols.sendto, recvfrom: lib.symbols.recvfrom, setsockopt: lib.symbols.setsockopt, closeSock: win ? lib.symbols.closesocket : lib.symbols.close };
-  } catch (e) { return null; }
-})();
-function __needSock() { if (!__ffiSock) throw new Error("sockets require the Bun runtime (bun:ffi synchronous sockets)"); return __ffiSock; }
-function __sockInvalid(fd) { return __ffiSock.win ? fd === 0xffffffffffffffffn : fd < 0; }
-function __ipv4(host) {
-  if (host === "localhost") return [127, 0, 0, 1];
-  const parts = String(host).split(".");
-  if (parts.length === 4 && parts.every(function (p) { return /^\d{1,3}$/.test(p) && parseInt(p, 10) <= 255; })) return parts.map(function (p) { return parseInt(p, 10); });
-  throw new Error("cannot resolve host '" + host + "' on this backend (numeric IPv4 or localhost only)");
-}
-function __sockaddr(host, port) {
-  const b = new Uint8Array(16);
-  const dv = new DataView(b.buffer);
-  dv.setUint16(0, 2, true);
-  dv.setUint16(2, __port(port), false);
-  b.set(__ipv4(host), 4);
-  return b;
-}
-function __sockCreate(type) { const lib = __needSock(); const fd = lib.socket(2, type, 0); if (__sockInvalid(fd)) throw new Error("socket() failed"); return fd; }
-function __sockConnect(host, port) {
-  const lib = __needSock();
-  const fd = __sockCreate(1);
-  try { if (lib.connect(fd, __sockaddr(host, port), 16) !== 0) throw new Error("connect failed: " + host + ":" + port); }
-  catch (e) { try { lib.closeSock(fd); } catch (_e) {} throw e; }
-  return fd;
-}
-function __sockListen(port) {
-  const lib = __needSock();
-  const fd = __sockCreate(1);
-  try {
-    lib.setsockopt(fd, lib.win ? 0xffff : 1, 2, new Int32Array([1]), 4);
-    if (lib.bind(fd, __sockaddr("0.0.0.0", port), 16) !== 0) throw new Error("bind failed on port " + port + " (already in use?)");
-    if (lib.listen(fd, 16) !== 0) throw new Error("listen failed on port " + port);
-  } catch (e) { try { lib.closeSock(fd); } catch (_e) {} throw e; }
-  return fd;
-}
-function __sockAccept(lfd) { const lib = __needSock(); const fd = lib.accept(lfd, null, null); if (__sockInvalid(fd)) throw new Error("accept failed"); return fd; }
-function __sockSendAll(fd, bytes) {
-  const lib = __needSock();
-  let off = 0;
-  while (off < bytes.length) { const n = lib.send(fd, bytes.subarray(off), bytes.length - off, 0); if (n <= 0) throw new Error("send failed"); off += n; }
-}
-function __sockRecv(fd, max) {
-  const lib = __needSock();
-  const buf = new Uint8Array(Math.max(1, max));
-  const n = lib.recv(fd, buf, buf.length, 0);
-  if (n > 0) return { data: buf.subarray(0, n), eof: false };
-  if (n === 0) return { data: new Uint8Array(0), eof: true };
-  throw new Error("recv failed");
-}
-function __sockClose(fd) { try { __needSock().closeSock(fd); } catch (e) {} }
-function __sockUdpBind(port) {
-  const lib = __needSock();
-  const fd = __sockCreate(2);
-  try { if (lib.bind(fd, __sockaddr("0.0.0.0", port), 16) !== 0) throw new Error("udp bind failed on port " + port + " (already in use?)"); }
-  catch (e) { try { lib.closeSock(fd); } catch (_e) {} throw e; }
-  return fd;
-}
-function __sockUdpSend(fd, host, port, bytes) {
-  const lib = __needSock();
-  const n = lib.sendto(fd, bytes, bytes.length, 0, __sockaddr(host, port), 16);
-  if (n < 0) throw new Error("udp send failed: " + host + ":" + port);
-}
-function __sockUdpRecvFrom(fd, max) {
-  const lib = __needSock();
-  const buf = new Uint8Array(Math.max(1, max));
-  const addr = new Uint8Array(16);
-  const lenArr = new Int32Array([16]);
-  const n = lib.recvfrom(fd, buf, buf.length, 0, addr, lenArr);
-  if (n < 0) throw new Error("udp recv failed");
-  const dv = new DataView(addr.buffer);
-  return { data: buf.subarray(0, n), host: addr[4] + "." + addr[5] + "." + addr[6] + "." + addr[7], port: dv.getUint16(2, false) };
-}
-function __fdReader(fd) { return { fd: fd, buf: new Uint8Array(0) }; }
-function __readExact(r, n) {
-  while (r.buf.length < n) {
-    const chunk = __sockRecv(r.fd, Math.max(4096, n - r.buf.length));
-    if (chunk.eof) throw new Error("unexpected EOF from server");
-    const nb = new Uint8Array(r.buf.length + chunk.data.length);
-    nb.set(r.buf, 0);
-    nb.set(chunk.data, r.buf.length);
-    r.buf = nb;
-  }
-  const out = new Uint8Array(r.buf.subarray(0, n));
-  r.buf = r.buf.subarray(n);
-  return out;
-}
-function __concatBytes(parts) {
-  let total = 0;
-  for (const p of parts) total += p.length;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) { out.set(p, off); off += p.length; }
-  return out;
-}
-function __cstr(s) { return Buffer.from(String(s) + "\0", "utf8"); }
-function __tcpResult(who, fn) {
-  try { return __variant("Ok", fn()); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __tcp_connect(host, port) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("tcp_connect", function () { return { $t: "Tcp", $ref: 1, fd: __sockConnect(host, port) }; }); }
-function __tcp_listen(port) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("tcp_listen", function () { return { $t: "TcpListener", $ref: 1, fd: __sockListen(port) }; }); }
-function __tcp_accept(l) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("tcp_accept", function () { return { $t: "Tcp", $ref: 1, fd: __sockAccept(l.fd) }; }); }
-function __tcp_send(c, data) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("tcp_send", function () { const b = __utf8Bytes(String(data ?? "")); __sockSendAll(c.fd, new Uint8Array(b)); return b.length; }); }
-function __tcp_recv(c, max) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("tcp_recv", function () { const r = __sockRecv(c.fd, Math.max(1, Math.trunc(Number(max) || 4096))); return __utf8String([...r.data]); }); }
-function __tcp_close(v) { if (v && (v.$t === "Tcp" || v.$t === "TcpListener" || v.$t === "Udp")) __sockClose(v.fd); return null; }
-function __udp_bind(port) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("udp_bind", function () { return { $t: "Udp", $ref: 1, fd: __sockUdpBind(port) }; }); }
-function __udp_send(u, host, port, data) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("udp_send", function () { const b = new Uint8Array(__utf8Bytes(String(data ?? ""))); __sockUdpSend(u.fd, host, port, b); return b.length; }); }
-function __udp_recv(u, max) { if (__denied("NET")) return __variant("Err", "capability denied: network access blocked"); return __tcpResult("udp_recv", function () { const r = __sockUdpRecvFrom(u.fd, Math.max(1, Math.trunc(Number(max) || 4096))); return __utf8String([...r.data]); }); }
-function __udp_recv_from(u, max) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  return __tcpResult("udp_recv_from", function () {
-    const r = __sockUdpRecvFrom(u.fd, Math.max(1, Math.trunc(Number(max) || 4096)));
-    const m = new Map();
-    m.set("data", __variant("Str", __utf8String([...r.data])));
-    m.set("host", __variant("Str", r.host));
-    m.set("port", __variant("Num", r.port));
-    return m;
-  });
-}
-// ---- PostgreSQL wire protocol (JS mirror of the VM implementation) ----
-function __pgParams(s) {
-  const p = { host: "127.0.0.1", port: 5432, user: "postgres", password: "", database: "" };
-  for (const tok of String(s).split(/\s+/)) {
-    if (!tok) continue;
-    const eq = tok.indexOf("=");
-    if (eq <= 0) continue;
-    const k = tok.slice(0, eq);
-    const v = tok.slice(eq + 1);
-    if (k === "host" || k === "user" || k === "password") p[k] = v;
-    else if (k === "dbname" || k === "database") p.database = v;
-    else if (k === "port") p.port = parseInt(v, 10) || 5432;
-  }
-  if (!p.database) p.database = p.user;
-  return p;
-}
-function __pgSendMsg(fd, type, payload) {
-  const head = new Uint8Array(5);
-  head[0] = type.charCodeAt(0);
-  new DataView(head.buffer).setUint32(1, payload.length + 4, false);
-  __sockSendAll(fd, __concatBytes([head, payload]));
-}
-function __pgReadMsg(r) {
-  const head = __readExact(r, 5);
-  const len = new DataView(head.buffer, head.byteOffset, 5).getUint32(1, false);
-  if (len < 4 || len > 64 * 1024 * 1024) throw new Error("invalid PostgreSQL message length");
-  return { type: String.fromCharCode(head[0]), payload: __readExact(r, len - 4) };
-}
-function __pgErrText(payload) {
-  const fields = {};
-  let i = 0;
-  while (i < payload.length && payload[i] !== 0) {
-    const code = String.fromCharCode(payload[i]);
-    const end = payload.indexOf(0, i + 1);
-    fields[code] = Buffer.from(payload.subarray(i + 1, end)).toString("utf8");
-    i = end + 1;
-  }
-  return fields.M || fields.S || "PostgreSQL error";
-}
-function __pgMd5Auth(password, user, salt) {
-  const inner = __crypto.createHash("md5").update(password + user).digest("hex");
-  const outer = __crypto.createHash("md5").update(Buffer.from(inner, "utf8")).update(Buffer.from(salt)).digest("hex");
-  return "md5" + outer;
-}
-function __pgConnect(host, port, user, password, database) {
-  if (!__crypto) throw new Error("pg_connect requires node:crypto");
-  const fd = __sockConnect(host, port);
-  const reader = __fdReader(fd);
-  try {
-    const params = __concatBytes([__cstr("user"), __cstr(user), __cstr("database"), __cstr(database), new Uint8Array([0])]);
-    const body = new Uint8Array(8 + params.length);
-    const dv = new DataView(body.buffer);
-    dv.setUint32(0, body.length, false);
-    dv.setUint32(4, 196608, false);
-    body.set(params, 8);
-    __sockSendAll(fd, body);
-    let clientNonce = "", clientFirstBare = "", authMessage = "", salted = null;
-    for (;;) {
-      const msg = __pgReadMsg(reader);
-      if (msg.type === "R") {
-        const code = new DataView(msg.payload.buffer, msg.payload.byteOffset, 4).getInt32(0, false);
-        if (code === 0) continue;
-        if (code === 3) { __pgSendMsg(fd, "p", __cstr(password)); continue; }
-        if (code === 5) { __pgSendMsg(fd, "p", __cstr(__pgMd5Auth(password, user, msg.payload.subarray(4, 8)))); continue; }
-        if (code === 10) {
-          clientNonce = __crypto.randomBytes(18).toString("base64");
-          const escUser = user.replace(/=/g, "=3D").replace(/,/g, "=2C");
-          clientFirstBare = "n=" + escUser + ",r=" + clientNonce;
-          const gs2 = "n,," + clientFirstBare;
-          const lenHead = new Uint8Array(4);
-          new DataView(lenHead.buffer).setInt32(0, Buffer.byteLength(gs2), false);
-          __pgSendMsg(fd, "p", __concatBytes([__cstr("SCRAM-SHA-256"), lenHead, Buffer.from(gs2, "utf8")]));
-          continue;
-        }
-        if (code === 11) {
-          const serverFirst = Buffer.from(msg.payload.subarray(4)).toString("utf8");
-          const parts = {};
-          for (const kv of serverFirst.split(",")) { const eq = kv.indexOf("="); if (eq > 0) parts[kv.slice(0, eq)] = kv.slice(eq + 1); }
-          const combined = parts.r || "";
-          if (!combined.startsWith(clientNonce)) throw new Error("SCRAM server nonce mismatch");
-          salted = __crypto.pbkdf2Sync(password, Buffer.from(parts.s || "", "base64"), parseInt(parts.i || "4096", 10), 32, "sha256");
-          const hmac = function (key, data) { return __crypto.createHmac("sha256", key).update(data).digest(); };
-          const clientKey = hmac(salted, "Client Key");
-          const storedKey = __crypto.createHash("sha256").update(clientKey).digest();
-          const clientFinalNoProof = "c=biws,r=" + combined;
-          authMessage = clientFirstBare + "," + serverFirst + "," + clientFinalNoProof;
-          const clientSig = hmac(storedKey, authMessage);
-          const proof = Buffer.alloc(32);
-          for (let i = 0; i < 32; i++) proof[i] = clientKey[i] ^ clientSig[i];
-          __pgSendMsg(fd, "p", Buffer.from(clientFinalNoProof + ",p=" + proof.toString("base64"), "utf8"));
-          continue;
-        }
-        if (code === 12) {
-          if (!salted) throw new Error("SCRAM state error");
-          const serverFinal = Buffer.from(msg.payload.subarray(4)).toString("utf8");
-          const parts = {};
-          for (const kv of serverFinal.split(",")) { const eq = kv.indexOf("="); if (eq > 0) parts[kv.slice(0, eq)] = kv.slice(eq + 1); }
-          if (parts.e) throw new Error("SCRAM authentication failed: " + parts.e);
-          const serverKey = __crypto.createHmac("sha256", salted).update("Server Key").digest();
-          const expected = __crypto.createHmac("sha256", serverKey).update(authMessage).digest("base64");
-          if (parts.v !== expected) throw new Error("SCRAM server signature mismatch");
-          continue;
-        }
-        throw new Error("unsupported PostgreSQL authentication method " + code);
-      } else if (msg.type === "E") {
-        const text = __pgErrText(msg.payload);
-        for (;;) { const m2 = __pgReadMsg(reader); if (m2.type === "Z") break; }
-        throw new Error(text);
-      } else if (msg.type === "Z") {
-        return { $t: "Pg", $ref: 1, fd: fd, reader: reader, user: user };
-      }
-    }
-  } catch (e) { try { __sockClose(fd); } catch (_e) {} throw e; }
-}
-function __pgQuery(pg, sql) {
-  __pgSendMsg(pg.fd, "Q", __cstr(String(sql ?? "")));
-  let fields = [];
-  const rows = [];
-  let affected = 0;
-  let errText = "";
-  for (;;) {
-    const msg = __pgReadMsg(pg.reader);
-    if (msg.type === "T") {
-      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
-      const n = dv.getInt16(0, false);
-      let off = 2;
-      fields = [];
-      for (let i = 0; i < n; i++) {
-        const end = msg.payload.indexOf(0, off);
-        fields.push(Buffer.from(msg.payload.subarray(off, end)).toString("utf8"));
-        off = end + 1 + 18;
-      }
-    } else if (msg.type === "D") {
-      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
-      const n = dv.getInt16(0, false);
-      let off = 2;
-      const row = new Map();
-      for (let i = 0; i < n; i++) {
-        const len = dv.getInt32(off, false); off += 4;
-        if (len < 0) row.set(fields[i] || ("col" + i), __variant("Null"));
-        else { row.set(fields[i] || ("col" + i), __variant("Str", Buffer.from(msg.payload.subarray(off, off + len)).toString("utf8"))); off += len; }
-      }
-      rows.push(row);
-    } else if (msg.type === "C") {
-      const tag = Buffer.from(msg.payload).toString("utf8").replace(/\0.*$/, "");
-      const lastTok = tag.trim().split(/\s+/).pop() || "";
-      const n = parseInt(lastTok, 10);
-      affected = Number.isNaN(n) ? 0 : n;
-    } else if (msg.type === "E") {
-      errText = __pgErrText(msg.payload);
-    } else if (msg.type === "Z") break;
-  }
-  if (errText) throw new Error(errText);
-  return { rows: rows, affected: affected };
-}
-function __pg_connect(s) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { const p = __pgParams(String(s ?? "")); return __variant("Ok", __pgConnect(p.host, p.port, p.user, p.password, p.database)); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __pg_query(pg, sql) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __pgQuery(pg, String(sql ?? "")).rows); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __pg_exec(pg, sql) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __pgQuery(pg, String(sql ?? "")).affected); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __pg_close(pg) { try { __pgSendMsg(pg.fd, "X", new Uint8Array(0)); } catch (e) {} __sockClose(pg.fd); return null; }
-// ---- MySQL text protocol (JS mirror) ----
-function __myAuthToken(plugin, password, scramble) {
-  if (!password) return new Uint8Array(0);
-  const xor = function (a, b) { const o = Buffer.alloc(a.length); for (let i = 0; i < a.length; i++) o[i] = a[i] ^ b[i % b.length]; return o; };
-  if (plugin === "caching_sha2_password") {
-    const s1 = __crypto.createHash("sha256").update(password).digest();
-    const s2 = __crypto.createHash("sha256").update(s1).digest();
-    const s3 = __crypto.createHash("sha256").update(s2).update(Buffer.from(scramble)).digest();
-    return xor(s1, s3);
-  }
-  const s1 = __crypto.createHash("sha1").update(password).digest();
-  const s2 = __crypto.createHash("sha1").update(s1).digest();
-  const s3 = __crypto.createHash("sha1").update(Buffer.from(scramble)).update(s2).digest();
-  return xor(s1, s3);
-}
-function __myReadPacket(r) {
-  const chunks = [];
-  for (;;) {
-    const head = __readExact(r, 4);
-    const len = head[0] | (head[1] << 8) | (head[2] << 16);
-    chunks.push(__readExact(r, len));
-    if (len < 0xffffff) break;
-  }
-  return __concatBytes(chunks);
-}
-function __mySendPacket(fd, seq, payload) {
-  const head = new Uint8Array(4);
-  head[0] = payload.length & 0xff;
-  head[1] = (payload.length >> 8) & 0xff;
-  head[2] = (payload.length >> 16) & 0xff;
-  head[3] = seq & 0xff;
-  __sockSendAll(fd, __concatBytes([head, payload]));
-}
-function __myErr(payload) {
-  const dv = new DataView(payload.buffer, payload.byteOffset, payload.length);
-  const code = dv.getUint16(1, true);
-  return new Error("MySQL error " + code + ": " + Buffer.from(payload.subarray(9)).toString("utf8"));
-}
-function __lenencRead(b, off) {
-  const first = b[off];
-  if (first < 0xfb) return { value: BigInt(first), next: off + 1 };
-  if (first === 0xfb) return { value: null, next: off + 1 };
-  if (first === 0xfc) return { value: BigInt(b[off + 1] | (b[off + 2] << 8)), next: off + 3 };
-  if (first === 0xfd) return { value: BigInt(b[off + 1] | (b[off + 2] << 8) | (b[off + 3] << 16)), next: off + 4 };
-  let v = 0n;
-  for (let i = 0; i < 8; i++) v |= BigInt(b[off + 1 + i]) << BigInt(8 * i);
-  return { value: v, next: off + 9 };
-}
-function __lenencStr(b, off) {
-  const r = __lenencRead(b, off);
-  if (r.value === null) return { value: null, next: r.next };
-  const len = Number(r.value);
-  return { value: Buffer.from(b.subarray(r.next, r.next + len)).toString("utf8"), next: r.next + len };
-}
-function __lenencIntBytes(v) {
-  if (v < 251) return new Uint8Array([v]);
-  if (v < 65536) return new Uint8Array([0xfc, v & 0xff, (v >> 8) & 0xff]);
-  if (v < 16777216) return new Uint8Array([0xfd, v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff]);
-  const b = new Uint8Array(9);
-  b[0] = 0xfe;
-  let x = BigInt(v);
-  for (let i = 0; i < 8; i++) { b[1 + i] = Number(x & 0xffn); x >>= 8n; }
-  return b;
-}
-function __myConnect(host, port, user, password, database) {
-  if (!__crypto) throw new Error("my_connect requires node:crypto");
-  const fd = __sockConnect(host, port);
-  const reader = __fdReader(fd);
-  try {
-    const greeting = __myReadPacket(reader);
-    if (greeting[0] === 0xff) throw __myErr(greeting);
-    let off = 1;
-    const nul = greeting.indexOf(0, off);
-    off = nul + 1 + 4;
-    const part1 = greeting.subarray(off, off + 8);
-    off += 8 + 1;
-    off += 2 + 1 + 2 + 2;
-    const authLen = greeting[off];
-    off += 1 + 10;
-    const part2len = Math.max(13, authLen - 8);
-    const part2raw = greeting.subarray(off, off + part2len);
-    off += part2len;
-    let plugin = "mysql_native_password";
-    if (off < greeting.length) {
-      const end = greeting.indexOf(0, off);
-      const p = Buffer.from(greeting.subarray(off, end < 0 ? greeting.length : end)).toString("utf8");
-      if (p) plugin = p;
-    }
-    const scrambleEnd = part2raw.indexOf(0);
-    const scramble = __concatBytes([new Uint8Array(part1), new Uint8Array(scrambleEnd < 0 ? part2raw : part2raw.subarray(0, scrambleEnd))]);
-    const doLogin = function (pluginName, scr, seq) {
-      const token = __myAuthToken(pluginName, password, scr);
-      const flags = 0x0200 | 0x8000 | 0x00080000 | (database ? 0x0008 : 0);
-      const head = new Uint8Array(32);
-      const dv = new DataView(head.buffer);
-      dv.setUint32(0, flags, true);
-      dv.setUint32(4, 1024 * 1024, true);
-      head[8] = 33;
-      const parts = [head, __cstr(user), __lenencIntBytes(token.length), token];
-      if (database) parts.push(__cstr(database));
-      parts.push(__cstr(pluginName));
-      __mySendPacket(fd, seq, __concatBytes(parts));
-      return __myReadPacket(reader);
-    };
-    let resp = doLogin(plugin, scramble, 1);
-    let seq = 2;
-    let curScramble = new Uint8Array(scramble);
-    for (;;) {
-      if (resp[0] === 0x00) return { $t: "My", $ref: 1, fd: fd, reader: reader };
-      if (resp[0] === 0xff) throw __myErr(resp);
-      if (resp[0] === 0xfe) {
-        const end = resp.indexOf(0, 1);
-        const newPlugin = Buffer.from(resp.subarray(1, end)).toString("utf8") || "mysql_native_password";
-        let data = resp.subarray(end + 1);
-        const dnul = data.indexOf(0);
-        if (dnul >= 0) data = data.subarray(0, dnul);
-        curScramble = new Uint8Array(data);
-        const token = __myAuthToken(newPlugin, password, new Uint8Array(data));
-        __mySendPacket(fd, seq, __concatBytes([__lenencIntBytes(token.length), token]));
-        seq++;
-        resp = __myReadPacket(reader);
-        continue;
-      }
-      if (resp[0] === 0x01 && resp[1] === 3) { resp = __myReadPacket(reader); seq++; continue; }
-      if (resp[0] === 0x01 && resp[1] === 4) {
-        __mySendPacket(fd, seq, new Uint8Array([0x02]));
-        seq++;
-        const keyPkt = __myReadPacket(reader);
-        if (keyPkt[0] === 0xff) throw __myErr(keyPkt);
-        const pem = Buffer.from(keyPkt.subarray(1)).toString("utf8");
-        const encrypted = __myRsaToken(password, curScramble, pem);
-        __mySendPacket(fd, seq, encrypted);
-        seq++;
-        resp = __myReadPacket(reader);
-        continue;
-      }
-      throw new Error("unexpected MySQL handshake response");
-    }
-  } catch (e) { try { __sockClose(fd); } catch (_e) {} throw e; }
-}
-function __myTextQuery(my, sql) {
-  __mySendPacket(my.fd, 0, __concatBytes([new Uint8Array([0x03]), Buffer.from(String(sql ?? ""), "utf8")]));
-  let pkt = __myReadPacket(my.reader);
-  if (pkt[0] === 0xff) throw __myErr(pkt);
-  if (pkt[0] === 0x00) {
-    const r = __lenencRead(pkt, 1);
-    return { rows: [], affected: r.value === null ? 0 : Number(r.value) };
-  }
-  const colCount = Number(__lenencRead(pkt, 0).value || 0);
-  const fields = [];
-  for (let i = 0; i < colCount; i++) {
-    const def = __myReadPacket(my.reader);
-    let off = 0;
-    let name = "";
-    for (let f = 0; f < 6; f++) {
-      const rr = __lenencStr(def, off);
-      off = rr.next;
-      if (f === 4) name = rr.value || "";
-    }
-    fields.push(name);
-  }
-  pkt = __myReadPacket(my.reader);
-  if (pkt[0] === 0xff) throw __myErr(pkt);
-  const rows = [];
-  for (;;) {
-    pkt = __myReadPacket(my.reader);
-    if (pkt[0] === 0xff) throw __myErr(pkt);
-    if (pkt[0] === 0xfe && pkt.length < 9) break;
-    let off = 0;
-    const row = new Map();
-    for (let c = 0; c < colCount; c++) {
-      const rr = __lenencStr(pkt, off);
-      off = rr.next;
-      row.set(fields[c] || ("col" + c), rr.value === null ? __variant("Null") : __variant("Str", rr.value));
-    }
-    rows.push(row);
-  }
-  return { rows: rows, affected: rows.length };
-}
-function __my_connect(s) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try {
-    const raw = String(s ?? "");
-    const p = __pgParams(raw);
-    const hasDb = /\b(?:dbname|database)=/.test(raw);
-    return __variant("Ok", __myConnect(p.host, p.port === 5432 ? 3306 : p.port, p.user, p.password, hasDb ? p.database : ""));
-  } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __my_query(my, sql) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __myTextQuery(my, String(sql ?? "")).rows); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __my_exec(my, sql) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __myTextQuery(my, String(sql ?? "")).affected); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __my_close(my) { try { __mySendPacket(my.fd, 0, new Uint8Array([0x01])); } catch (e) {} __sockClose(my.fd); return null; }
-// ---- bound parameters + MySQL RSA full auth (JS mirrors of the VM code) ----
-function __pgExtendedQuery(pg, sql, params) {
-  const i16 = function (n) { const b = new Uint8Array(2); new DataView(b.buffer).setInt16(0, n, false); return b; };
-  const i32 = function (n) { const b = new Uint8Array(4); new DataView(b.buffer).setInt32(0, n, false); return b; };
-  __pgSendMsg(pg.fd, "P", __concatBytes([__cstr(""), __cstr(String(sql ?? "")), i16(0)]));
-  const bindParts = [__cstr(""), __cstr(""), i16(0), i16(params.length)];
-  for (const p of params) {
-    const t = __pgParamText(p);
-    if (t === null) bindParts.push(i32(-1));
-    else { const bytes = Buffer.from(t, "utf8"); bindParts.push(i32(bytes.length), bytes); }
-  }
-  bindParts.push(i16(0));
-  __pgSendMsg(pg.fd, "B", __concatBytes(bindParts));
-  __pgSendMsg(pg.fd, "D", __concatBytes([new Uint8Array([0x50]), __cstr("")]));
-  __pgSendMsg(pg.fd, "E", __concatBytes([__cstr(""), i32(0)]));
-  __pgSendMsg(pg.fd, "S", new Uint8Array(0));
-  let fields = [];
-  const rows = [];
-  let affected = 0;
-  let errText = "";
-  for (;;) {
-    const msg = __pgReadMsg(pg.reader);
-    if (msg.type === "T") {
-      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
-      const n = dv.getInt16(0, false);
-      let off = 2;
-      fields = [];
-      for (let i = 0; i < n; i++) {
-        const end = msg.payload.indexOf(0, off);
-        fields.push(Buffer.from(msg.payload.subarray(off, end)).toString("utf8"));
-        off = end + 1 + 18;
-      }
-    } else if (msg.type === "D") {
-      const dv = new DataView(msg.payload.buffer, msg.payload.byteOffset, msg.payload.length);
-      const n = dv.getInt16(0, false);
-      let off = 2;
-      const row = new Map();
-      for (let i = 0; i < n; i++) {
-        const len = dv.getInt32(off, false); off += 4;
-        if (len < 0) row.set(fields[i] || ("col" + i), __variant("Null"));
-        else { row.set(fields[i] || ("col" + i), __variant("Str", Buffer.from(msg.payload.subarray(off, off + len)).toString("utf8"))); off += len; }
-      }
-      rows.push(row);
-    } else if (msg.type === "C") {
-      const tag = Buffer.from(msg.payload).toString("utf8").replace(/\0.*$/, "");
-      const lastTok = tag.trim().split(/\s+/).pop() || "";
-      const n = parseInt(lastTok, 10);
-      affected = Number.isNaN(n) ? 0 : n;
-    } else if (msg.type === "E") {
-      errText = __pgErrText(msg.payload);
-    } else if (msg.type === "Z") break;
-  }
-  if (errText) throw new Error(errText);
-  return { rows: rows, affected: affected };
-}
-function __pg_query_p(pg, sql, params) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __pgExtendedQuery(pg, String(sql ?? ""), Array.isArray(params) ? params : []).rows); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __pg_exec_p(pg, sql, params) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __pgExtendedQuery(pg, String(sql ?? ""), Array.isArray(params) ? params : []).affected); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __my_query_p(my, sql, params) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __myTextQuery(my, __myInterpolate(String(sql ?? ""), Array.isArray(params) ? params : [])).rows); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __my_exec_p(my, sql, params) {
-  if (__denied("NET")) return __variant("Err", "capability denied: network access blocked");
-  try { return __variant("Ok", __myTextQuery(my, __myInterpolate(String(sql ?? ""), Array.isArray(params) ? params : [])).affected); }
-  catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-function __derReadTlv(buf, off) {
-  const tag = buf[off];
-  let pos = off + 1;
-  let len = buf[pos++];
-  if (len & 0x80) { const nb = len & 0x7f; len = 0; for (let i = 0; i < nb; i++) len = (len << 8) | buf[pos++]; }
-  return { tag: tag, start: pos, end: pos + len, next: pos + len };
-}
-function __parseRsaPem(pem) {
-  const b64 = String(pem).replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
-  const der = Buffer.from(b64, "base64");
-  const bigintOf = function (bytes) {
-    let b = bytes;
-    while (b.length > 1 && b[0] === 0) b = b.subarray(1);
-    let v = 0n;
-    for (const x of b) v = (v << 8n) | BigInt(x);
-    return v;
-  };
-  const outer = __derReadTlv(der, 0);
-  let off = outer.start;
-  const algId = __derReadTlv(der, off);
-  off = algId.next;
-  const bitStr = __derReadTlv(der, off);
-  const rsaDer = der.subarray(bitStr.start + 1, bitStr.end);
-  const seq = __derReadTlv(rsaDer, 0);
-  let p = seq.start;
-  const nTlv = __derReadTlv(rsaDer, p);
-  const n = bigintOf(rsaDer.subarray(nTlv.start, nTlv.end));
-  p = nTlv.next;
-  const eTlv = __derReadTlv(rsaDer, p);
-  const e = bigintOf(rsaDer.subarray(eTlv.start, eTlv.end));
-  let k = 0;
-  { let t = n; while (t > 0n) { k++; t >>= 8n; } }
-  return { n: n, e: e, k: Math.max(1, k) };
-}
-function __rsaEncrypt(msg, n, e, k) {
-  const psLen = k - msg.length - 3;
-  if (psLen < 8) throw new Error("password too long for RSA public key");
-  const padded = new Uint8Array(k);
-  padded[1] = 0x02;
-  for (let i = 0; i < psLen; i++) {
-    let b = 0;
-    while (b === 0) b = __crypto.randomBytes(1)[0];
-    padded[2 + i] = b;
-  }
-  padded[2 + psLen] = 0x00;
-  padded.set(msg, 3 + psLen);
-  let m = 0n;
-  for (const x of padded) m = (m << 8n) | BigInt(x);
-  let base = m % n;
-  let exp = e;
-  let result = 1n;
-  while (exp > 0n) { if (exp & 1n) result = (result * base) % n; base = (base * base) % n; exp >>= 1n; }
-  const out = new Uint8Array(k);
-  let c = result;
-  for (let i = k - 1; i >= 0; i--) { out[i] = Number(c & 0xffn); c >>= 8n; }
-  return out;
-}
-function __myRsaToken(password, scramble, pem) {
-  const parsed = __parseRsaPem(pem);
-  const pw = Buffer.concat([Buffer.from(String(password), "utf8"), Buffer.from([0])]);
-  const xored = new Uint8Array(pw.length);
-  for (let i = 0; i < pw.length; i++) xored[i] = pw[i] ^ (scramble.length ? scramble[i % scramble.length] : 0);
-  return __rsaEncrypt(xored, parsed.n, parsed.e, parsed.k);
-}
 // ---- channels + spawn (tokio-style mpsc; JS spawn is eager/cooperative) ----
 function __channel_new() { return { $t: "Chan", $ref: 1, q: [], closed: false }; }
 function __chanCheck(c, who) { if (!c || typeof c !== "object" || c.$t !== "Chan") throw new Error(who + "() expects a Chan from channel_new()"); return c; }
@@ -1115,7 +229,7 @@ async function __web_fetch(method, url, body) {
 }
 // ---- Hattele reactive UI framework runtime (signals, VDOM, router, forms, SSR) ----
 class __HtSignal {
-  constructor(v) { this.v = v; this.subs = new Set(); this.$ht = "signal"; }
+  constructor(v) { this.v = v; this.subs = new Set(); this.$ht = "Signal"; }
   get() { __htTrack(this); return this.v; }
   peek() { return this.v; }
   set(nv) {
@@ -1127,7 +241,7 @@ class __HtSignal {
   update(fn) { return this.set(fn(this.v)); }
 }
 class __HtComputed {
-  constructor(fn) { this.fn = fn; this.$ht = "signal"; this.deps = new Set(); this.subs = new Set(); this.dirty = true; this.value = undefined; }
+  constructor(fn) { this.fn = fn; this.$ht = "Signal"; this.deps = new Set(); this.subs = new Set(); this.dirty = true; this.value = undefined; }
   get() { __htTrack(this); this.ensure(); return this.value; }
   peek() { this.ensure(); return this.value; }
   set() { throw new Error("computed signal is read-only; use .get()"); }
@@ -1149,7 +263,7 @@ class __HtComputed {
 }
 class __HtEffect {
   constructor(fn, root, defer) {
-    this.fn = fn; this.$ht = "effect"; this.deps = new Set(); this.root = !!root;
+    this.fn = fn; this.$ht = "Effect"; this.deps = new Set(); this.root = !!root;
     this.pending = false; this.stopped = false;
     if (root) return;
     if (!defer) this.run();
@@ -1246,7 +360,7 @@ function __use_effect(fn) {
   if (!__uiHookCtx) { __effect(fn); return null; }
   var i = __uiHookCtx.idx++;
   var h = __uiHookCtx.hooks;
-  if (h[i] && h[i].$ht === "effect") { h[i].fn = fn; return null; }
+  if (h[i] && h[i].$ht === "Effect") { h[i].fn = fn; return null; }
   var eff = new __HtEffect(fn, false, true);
   h[i] = eff;
   eff.pending = true;
@@ -1269,7 +383,7 @@ function __untracked(fn) {
 }
 
 // ---- view tree (virtual DOM) ----
-function __htTextV(s) { return { $ht: "vnode", t: 0, s: String(s ?? ""), dom: null, key: null }; }
+function __htTextV(s) { return { $ht: "View", t: 0, s: String(s ?? ""), dom: null, key: null }; }
 function __text(s) { return __htTextV(__disp(s)); }
 /** The attributes of an element; an input that shows a signal takes no value or checked of its own. */
 function __htAttrs(attrs, without) {
@@ -1278,14 +392,14 @@ function __htAttrs(attrs, without) {
   return o;
 }
 function __el(tag, attrs, children) { return __htEl(tag, __htAttrs(attrs), children); }
-function __htEl(tag, props, children) { return { $ht: "vnode", t: 1, tag: __tagName("el", tag), props, events: null, children: __htNorm(children, []), key: null, dom: null }; }
-function __fragment(children) { return { $ht: "vnode", t: 2, children: __htNorm(children, []), key: null, dom: null }; }
+function __htEl(tag, props, children) { return { $ht: "View", t: 1, tag: __tagName("el", tag), props, events: null, children: __htNorm(children, []), key: null, dom: null }; }
+function __fragment(children) { return { $ht: "View", t: 2, children: __htNorm(children, []), key: null, dom: null }; }
 function __htNorm(v, out) {
   out = out || [];
   if (v === null || v === undefined || v === false || v === true) return out;
   if (Array.isArray(v)) { for (var x of v) __htNorm(x, out); return out; }
   if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") { out.push(__htTextV(typeof v === "string" ? v : __disp(v))); return out; }
-  if (typeof v === "object" && v.$ht === "vnode") {
+  if (typeof v === "object" && v.$ht === "View") {
     if (v.t === 2) { for (var c of v.children) __htNorm(c, out); }
     else out.push(v);
     return out;
@@ -1419,7 +533,7 @@ function __router_mode(mode) {
 }
 function __route(pattern, renderFn) {
   if (typeof renderFn !== "function") throw new Error("route() expects a render closure");
-  return { $ht: "route", pattern: String(pattern), render: renderFn };
+  return { $ht: "Route", pattern: String(pattern), render: renderFn };
 }
 function __router(routes) {
   __htInitRouterEvents();
@@ -1428,7 +542,7 @@ function __router(routes) {
   var list = Array.isArray(routes) ? routes : [];
   for (var pass = 0; pass < 2; pass++) {
     for (var r of list) {
-      if (!r || r.$ht !== "route") continue;
+      if (!r || r.$ht !== "Route") continue;
       var isWild = r.pattern === "*" || r.pattern.endsWith("/*");
       if (pass === 0 && isWild) continue;
       if (pass === 1 && !isWild) continue;
@@ -1476,7 +590,7 @@ function __htQuery(method, url, isJson, body) {
   var data = new __HtSignal(isJson ? __variant("Null") : "");
   var err = new __HtSignal("");
   var q = {
-    $ht: "query", stateSig: st, dataSig: data, errorSig: err, count: 0,
+    $ht: "Query", stateSig: st, dataSig: data, errorSig: err, count: 0,
     state: function () { return st.get(); },
     data: function () { return data.get(); },
     error: function () { return err.get(); },
@@ -1520,7 +634,7 @@ function __htUseQuery(method, url, isJson, body) {
     var i = __uiHookCtx.idx++;
     var h = __uiHookCtx.hooks;
     var key = String(method) + "|" + String(url) + "|" + String(body) + "|" + (isJson ? "1" : "0");
-    if (h[i] && h[i].$ht === "query" && h[i].key === key) return h[i];
+    if (h[i] && h[i].$ht === "Query" && h[i].key === key) return h[i];
     var q = __htQuery(method, url, isJson, body);
     q.key = key;
     h[i] = q;
@@ -1910,7 +1024,7 @@ const has = (x: any, test: (n: any) => boolean): boolean => !!x && typeof x === 
 let declarations: Map<string, string> | undefined;
 /** The part of the runtime that a program uses: what it names, what that names, and so on. */
 function runtime(program: string): string {
-  declarations ??= new Map((COMMON + PRELUDE).split(/\n(?=[a-z/])/).filter((js) => /^[a-z]/.test(js)).map((js) => [/__\w+/.exec(js)![0], js.trimEnd()]));
+  declarations ??= new Map((COMMON + HOST + PRELUDE).split(/\n(?=[a-z/])/).filter((js) => /^[a-z]/.test(js)).map((js) => [/__\w+/.exec(js)![0], js.trimEnd()]));
   const used = new Set<string>(), todo = [program];
   for (const js of todo) for (const [name] of js.matchAll(/__\w+/g)) if (declarations.has(name) && !used.has(name)) { used.add(name); todo.push(declarations.get(name)!); }
   return [...declarations].filter(([name]) => used.has(name)).map(([, js]) => js.replace(/^ *\/\/.*\n/gm, "")).join("\n");

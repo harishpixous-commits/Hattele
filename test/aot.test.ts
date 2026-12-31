@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { answerCalls, builtinAnswers, builtinCalls, builtinProgram, everyBuiltin } from "./builtins.ts";
 import { fuzzProgram } from "./fuzz_program.ts";
+import { HOST_FILE, hostRun } from "./host.ts";
 import { outcome, plain, runSource } from "./helpers.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -84,6 +85,16 @@ describe("AOT native backend (rustc)", () => {
     }, 300000);
   }
 
+  test("files, programs, HTTP, sockets and secrets: native code prints and fails like the VM", async () => {
+    if (!HAS_RUSTC) return;
+    const dir = join(tmpdir(), `hattele-aot-host-${process.pid}`);
+    try {
+      const { exe, status, stderr } = buildAot(dir, HOST_FILE);
+      expect(status === 0 ? "" : stderr).toBe("");
+      expect(await hostRun([exe])).toEqual(await hostRun([process.execPath, CLI, "run", HOST_FILE, "--"]));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 300000);
+
   test("every built-in: native code gives the answer of the VM", async () => {
     if (!HAS_RUSTC) return;
     // Not in native code yet: regular expressions and gzip. How much room a Map has is up to its allocator.
@@ -116,8 +127,10 @@ describe("AOT native backend (rustc)", () => {
       "Err(\"capability denied: process execution blocked\") Err(\"capability denied: network access blocked\")",
       "Err(\"capability denied: network access blocked\") 403", "Err(\"assertion failed: no luck\") Ok(5)", ""].join("\n");
     try {
-      const js = spawnSync(process.execPath, ["run", CLI, "run", "--native", "--deny-fs", "--deny-exec", "--deny-net", file], { encoding: "utf8" });
-      expect(js.stdout.replace(/\r\n/g, "\n") + js.stderr).toBe(want);
+      for (const backend of [[], ["--native"]]) {
+        const r = spawnSync(process.execPath, ["run", CLI, "run", ...backend, "--deny-fs", "--deny-exec", "--deny-net", file], { encoding: "utf8" });
+        expect(r.stdout.replace(/\r\n/g, "\n") + r.stderr).toBe(want);
+      }
       if (!HAS_RUSTC) return;
       const { exe, status, stderr } = buildAot(dir, file);
       expect(status === 0 ? "" : stderr).toBe("");

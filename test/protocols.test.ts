@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { myInterpolate, myParamLiteral, myRsaToken, parseRsaPublicKeyPem, pgParamText } from "../src/vm.ts";
-import { checkSource } from "./helpers.ts";
+import { common } from "../src/common.ts";
+import { checkSource, host } from "./helpers.ts";
+
+const { __myInterpolate: myInterpolate, __myParamLiteral: myParamLiteral, __pgParamText: pgParamText } = common, { __myRsaToken: myRsaToken, __parseRsaPem: parseRsaPublicKeyPem } = host;
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const ROOT = join(import.meta.dir, "..");
