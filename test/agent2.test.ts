@@ -467,6 +467,120 @@ describe("proof certificates", () => {
   }, 60000);
 });
 
+describe("blood-inspired round: proptest, model checking, task_scope, backtrace", () => {
+  test("check_property shrinks failures to the minimal counterexample (VM + native)", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const { compileSource } = await import("../src/cli.ts");
+    const { transpile } = await import("../src/transpiler.ts");
+    const src = `
+      fn main() {
+        match check_property(|x: i64| { let n = prop_int(0, 1000); n < 100 }, 500, 7) {
+          Ok(_) => println!("unexpected-ok"),
+          Err(_) => println!("failed"),
+        }
+        match check_property(|x: i64| { let n = prop_int(0, 1000); n < 100000 }, 50, 7) {
+          Ok(runs) => println!("ok {}", runs),
+          Err(_) => println!("unexpected-err"),
+        }
+      }`;
+    expect(runSource(src).stdout).toBe("failed\nok 50\n");
+    const res = compileSource(src);
+    if (!res.ok || !res.program || !res.checker) throw new Error("compile failed: " + JSON.stringify(res.diagnostics));
+    const dir = tmpDir();
+    const f = join(dir, "cp.mjs");
+    writeFileSync(f, transpile(res.program, res.checker));
+    try {
+      const r = spawnSync(process.execPath, ["run", f], { encoding: "utf8", cwd: dir });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe("failed\nok 50\n");
+    } finally { safeRm(dir); }
+  }, 120000);
+
+  test("check_model finds shortest counterexample trace; task_scope joins results", async () => {
+    const { runSource } = await import("./helpers.ts");
+    const out = runSource(`
+      fn main() {
+        match check_model(2, 4, vec![0], |state, action| { vec![state[0] + action] }, |state| state[0] < 3) {
+          Ok(_) => println!("unexpected-ok"),
+          Err(_) => println!("violated"),
+        }
+        let scoped = task_scope(vec![|| 40, || 2]).unwrap();
+        println!("{}", scoped[0] + scoped[1]);
+      }`).stdout;
+    expect(out).toBe("violated\n42\n");
+  }, 60000);
+
+  test("#[proptest] runs through hattele test and shrinks to the boundary", () => {
+    const dir = tmpDir();
+    const file = join(dir, "prop.ht");
+    writeFileSync(file, `
+#[proptest]
+fn small_enough() {
+    let n = prop_int(0, 1000);
+    assert!(n < 100);
+}
+fn main() {}
+`);
+    const okFile = join(dir, "propok.ht");
+    writeFileSync(okFile, `
+#[proptest]
+fn wide_enough() {
+    let n = prop_int(0, 1000);
+    assert!(n < 100000);
+}
+fn main() {}
+`);
+    try {
+      const bad = spawnCli(["test", file, "--runs", "200", "--seed", "7"], dir);
+      expect(bad.status).toBe(1);
+      expect(bad.stdout + bad.stderr).toContain("input=100");
+      const good = spawnCli(["test", okFile, "--runs", "50", "--seed", "7"], dir);
+      expect(good.status).toBe(0);
+      expect(good.stdout).toContain("ok wide_enough");
+    } finally { safeRm(dir); }
+  }, 120000);
+
+  test("run --backtrace prints the call stack on trap", () => {
+    const dir = tmpDir();
+    const file = join(dir, "bt.ht");
+    writeFileSync(file, `
+fn boom(x: i64) -> i64 { if x == 0 { panic!("zero"); } 100 / x }
+fn mid(x: i64) -> i64 { boom(x) + 1 }
+fn main() { println!("{}", mid(0)); }
+`);
+    try {
+      const r = spawnCli(["run", file, "--backtrace"], dir);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("at boom");
+      expect(r.stderr).toContain("at mid");
+      expect(r.stderr).toContain("at main");
+      const plain = spawnCli(["run", file], dir);
+      expect(plain.stderr).not.toContain("at boom");
+    } finally { safeRm(dir); }
+  }, 120000);
+
+  test("AOT runs checklib_demo identically", async () => {
+    const { readdirSync: rd } = await import("node:fs");
+    const { homedir: hd } = await import("node:os");
+    const exeName = process.platform === "win32" ? "rustc.exe" : "rustc";
+    const candidates = [join(hd(), ".cargo", "bin", exeName)];
+    try {
+      const tcDir = join(hd(), ".rustup", "toolchains");
+      for (const tc of rd(tcDir)) candidates.push(join(tcDir, tc, "bin", exeName));
+    } catch { /* no rustup */ }
+    if (!candidates.some((c) => existsSync(c))) return;
+    const dir = tmpDir();
+    const out = join(dir, process.platform === "win32" ? "checklib.exe" : "checklib");
+    try {
+      const build = spawnCli(["build", join(ROOT, "examples", "checklib_demo.ht"), "--aot", "-o", out], dir);
+      expect(build.status).toBe(0);
+      const r = spawnSync(out, [], { encoding: "utf8", cwd: dir });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe("abs_diff_ok=true\nbounded_counter_ok=true\nscoped=[42,\"done\"]\n");
+    } finally { safeRm(dir); }
+  }, 900000);
+});
+
 describe("hattele watch", () => {
   test("re-checks on change: ok -> FAILED -> ok", async () => {
     const dir = tmpDir();

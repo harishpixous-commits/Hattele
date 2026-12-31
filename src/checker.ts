@@ -1329,6 +1329,8 @@ export class Checker {
       dom_mount: "()", dom_set: "()", dom_text: "()", dom_value: "str", dom_attr: "()", dom_on: "()", dom_remove: "()", dom_append: "()",
       web_fetch: "Future<Result<str, str>>",
       channel_new: "Chan", chan_send: "()", chan_close: "()",
+      prop_int: "i64", prop_str: "str", prop_bool: "bool", prop_vec_i64: "Vec<i64>",
+      check_property: "Result<i64, str>", check_model: "Result<i64, str>", task_scope: "Result<Vec<Json>, str>",
     };
     if (name === "str") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "str"; }
     if (name === "int") { e.args.forEach((a: any) => this.infer(a, "unknown", scopes, ctx)); return "i64"; }

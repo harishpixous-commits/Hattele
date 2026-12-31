@@ -18,6 +18,7 @@ import { Lexer } from "./lexer.ts";
 import { parseSource } from "./parser.ts";
 import { Checker, collectCheckableFns, parseEffectsAttr, typeStr, baseType, type Diag, type Obligation } from "./checker.ts";
 import { analyzeMemory } from "./smartmem.ts";
+import { genValue, mulberry32, shrinkCandidates } from "./checklib.ts";
 import { collectFailures, evaluateCase, normalizeStdout, truncateText, validateArgs, validateCases, type CaseRun, type HarnessCase } from "./harness.ts";
 import { cpus, homedir } from "node:os";
 import { Compiler, NATIVES, setCheckerUtils, type Bundle } from "./compiler.ts";
@@ -413,7 +414,7 @@ async function readStdinText(): Promise<string> {
   } catch { return ""; }
 }
 
-interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; http: boolean; ssr: boolean; noSsr: boolean; registry: string | null; watchInterval: number; watchRun: boolean; certOut: string | null; certCheck: string | null; registryUrl: string | null }
+interface Flags { files: string[]; args: string[]; release: boolean; strict: boolean; noVerify: boolean; lenient: boolean; json: boolean; exe: boolean; check: boolean; out: string | null; input: string | null; native: boolean; target: string | null; denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; parallel: boolean; aot: boolean; sandbox: boolean; maxSteps: number | null; timeoutMs: number | null; maxMemoryBytes: number | null; library: boolean; fuzzRuns: number | null; fuzzSeed: number; platform: string | null; image: string | null; showMemStats: boolean; casesFile: string | null; harnessBench: boolean; triple: string | null; coverage: boolean; port: number | null; host: string | null; http: boolean; ssr: boolean; noSsr: boolean; registry: string | null; watchInterval: number; watchRun: boolean; certOut: string | null; certCheck: string | null; registryUrl: string | null; backtrace: boolean }
 
 function findBun(): string {
   // Running as `bun run src/cli.ts` → execPath is bun itself.
@@ -452,7 +453,7 @@ export function parseBytes(s: string): number | null {
 }
 
 function parseFlags(argv: string[]): Flags {
-  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, http: false, ssr: false, noSsr: false, registry: null, watchInterval: 0, watchRun: false, certOut: null, certCheck: null, registryUrl: null };
+  const f: Flags = { files: [], args: [], release: false, strict: false, noVerify: false, lenient: false, json: false, exe: false, check: false, out: null, input: null, native: false, target: null, denyNet: false, denyFs: false, denyFsWrite: false, denyExec: false, parallel: false, aot: false, sandbox: false, maxSteps: null, timeoutMs: null, maxMemoryBytes: null, library: false, fuzzRuns: null, fuzzSeed: 42, platform: null, image: null, showMemStats: false, casesFile: null, harnessBench: false, triple: null, coverage: false, port: null, host: null, http: false, ssr: false, noSsr: false, registry: null, watchInterval: 0, watchRun: false, certOut: null, certCheck: null, registryUrl: null, backtrace: false };
   let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -486,6 +487,7 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "--coverage") f.coverage = true;
     else if (a === "--registry") f.registry = argv[++i] ?? null;
     else if (a.startsWith("--registry=")) f.registry = a.slice("--registry=".length);
+    else if (a === "--backtrace") f.backtrace = true;
     else if (a === "--interval") f.watchInterval = parseInt(argv[++i] ?? "", 10) || 0;
     else if (a === "--run") f.watchRun = true;
     else if (a === "--cert-out") f.certOut = argv[++i] ?? null;
@@ -514,7 +516,7 @@ function parseFlags(argv: string[]): Flags {
   return f;
 }
 
-function vmOptsFromFlags(flags: Flags): { denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; maxSteps?: number; timeoutMs?: number; maxMemoryBytes?: number } {
+function vmOptsFromFlags(flags: Flags): { denyNet: boolean; denyFs: boolean; denyFsWrite: boolean; denyExec: boolean; maxSteps?: number; timeoutMs?: number; maxMemoryBytes?: number; backtrace?: boolean } {
   return {
     denyNet: flags.denyNet || flags.sandbox,
     denyFs: flags.denyFs,
@@ -523,6 +525,7 @@ function vmOptsFromFlags(flags: Flags): { denyNet: boolean; denyFs: boolean; den
     maxSteps: flags.maxSteps ?? undefined,
     timeoutMs: flags.timeoutMs ?? undefined,
     maxMemoryBytes: flags.maxMemoryBytes ?? undefined,
+    backtrace: flags.backtrace || undefined,
   };
 }
 
@@ -576,7 +579,11 @@ async function cmdRun(flags: Flags, files: string[]): Promise<number> {
     }
     process.stdout.write(vm.stdout);
     process.stderr.write(vm.stderr);
-    if (e instanceof VmTrap) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+    if (e instanceof VmTrap) {
+      process.stderr.write(`error: ${e.message}\n`);
+      if (e.frames?.length) for (const fr of e.frames) process.stderr.write(`  at ${fr.fn} (line ${fr.line})\n`);
+      return 1;
+    }
     process.stderr.write(`error: ${e?.stack ?? e}\n`);
     return 1;
   }
@@ -1260,7 +1267,11 @@ async function cmdDebug(flags: Flags, files: string[]): Promise<number> {
   } catch (e: any) {
     process.stdout.write(vm.stdout);
     if (e?.message === "__debug_quit") return 0;
-    if (e instanceof VmTrap) { process.stderr.write(`error: ${e.message}\n`); return 1; }
+    if (e instanceof VmTrap) {
+      process.stderr.write(`error: ${e.message}\n`);
+      if (e.frames?.length) for (const fr of e.frames) process.stderr.write(`  at ${fr.fn} (line ${fr.line})\n`);
+      return 1;
+    }
     process.stderr.write(`error: ${e?.stack ?? e}\n`);
     return 1;
   }
@@ -1822,7 +1833,7 @@ function collectTestFns(program: any): any[] {
   const out: any[] = [];
   const visit = (items: any[]) => {
     for (const item of items ?? []) {
-      if (item.k === "fn" && (item.attrs ?? []).some((a: string) => a === "test" || a.startsWith("test"))) out.push(item);
+      if (item.k === "fn" && (item.attrs ?? []).some((a: string) => a === "test" || a.startsWith("test") || a === "proptest" || a.startsWith("proptest"))) out.push(item);
       else if (item.k === "mod" && item.inline) visit(item.inline);
       else if (item.k === "impl") for (const sub of item.items) if (sub.k === "fn" && (sub.attrs ?? []).some((a: string) => a === "test")) out.push(sub);
     }
@@ -1899,7 +1910,73 @@ async function cmdTest(flags: Flags, files: string[]): Promise<number> {
         results.push({ name: node.name, ok: false, ms: 0, error: "test function not compiled" });
         continue;
       }
+      const isProp = (node.attrs ?? []).some((a: string) => a === "proptest" || a.startsWith("proptest"));
       try {
+        if (isProp) {
+          const specs = vm.probePropSpecs(idx);
+          if (!specs.length) {
+            results.push({ name: node.name, ok: false, ms: performance.now() - t0, error: "proptest made no prop_* calls" });
+            continue;
+          }
+          const runs = flags.fuzzRuns ?? 100;
+          const seed = flags.fuzzSeed ?? 42;
+          const rand = mulberry32(seed);
+          let failure: { input: unknown; error: string } | null = null;
+          let ranCases = 0;
+          const runCase = (vals: unknown[]): boolean | string => {
+            ranCases++;
+            vm.setPropValues(vals as any[]);
+            try {
+              vm.invokeSync(idx, vals as any[], []);
+              return true;
+            } catch (e: any) {
+              return String(e?.message ?? e);
+            } finally {
+              vm.setPropValues(null);
+            }
+          };
+          for (let r = 0; r < runs; r++) {
+            const values = specs.map((s) => genValue(s as any, rand));
+            const verdict = runCase(values);
+            if (verdict !== true) {
+              let best = [...values];
+              const fails = (trial: unknown[]): boolean => runCase(trial) !== true;
+              let improved = true;
+              let guard = 0;
+              while (improved && guard++ < 64) {
+                improved = false;
+                for (let i = 0; i < best.length; i++) {
+                  if (typeof best[i] === "number") {
+                    const cur = best[i] as number;
+                    const at = (v: number) => { const t = [...best]; t[i] = v; return fails(t); };
+                    if (cur > 0 && at(0)) {
+                      let lo = 0;
+                      let hi = cur;
+                      while (hi - lo > 1) { const mid = lo + Math.floor((hi - lo) / 2); if (at(mid)) hi = mid; else lo = mid; }
+                      if (hi !== cur) { const t = [...best]; t[i] = hi; best = t; improved = true; continue; }
+                    }
+                  }
+                  for (const cand of shrinkCandidates(best[i] as any)) {
+                    const trial = [...best];
+                    trial[i] = cand;
+                    if (fails(trial)) {
+                      if (JSON.stringify(trial[i]) !== JSON.stringify(best[i])) { best = trial; improved = true; }
+                      break;
+                    }
+                  }
+                }
+              }
+              failure = { input: best.length === 1 ? best[0] : best, error: String(verdict) };
+              break;
+            }
+          }
+          if (failure) {
+            results.push({ name: node.name, ok: false, ms: performance.now() - t0, error: `proptest failed: input=${JSON.stringify(failure.input)} error=${failure.error} (seed=${seed}, cases=${ranCases})` });
+          } else {
+            results.push({ name: node.name, ok: true, ms: performance.now() - t0 });
+          }
+          continue;
+        }
         vm.invokeSync(idx, [], []);
         results.push({ name: node.name, ok: true, ms: performance.now() - t0 });
       } catch (e: any) {

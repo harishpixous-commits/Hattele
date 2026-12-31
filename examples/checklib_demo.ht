@@ -1,0 +1,28 @@
+fn abs_diff_ok() -> bool {
+    check_property(|x: i64| {
+        let a = prop_int(-1000, 1000);
+        let b = prop_int(-1000, 1000);
+        abs(a + b) <= abs(a) + abs(b)
+    }, 200, 42).is_ok()
+}
+
+fn bounded_counter_ok() -> bool {
+    check_model(3, 6, vec![0], |state, action| {
+        let v = state[0] + action;
+        if v > 5 {
+            vec![0]
+        } else {
+            vec![v]
+        }
+    }, |state| state[0] >= 0 && state[0] <= 5).is_ok()
+}
+
+fn scoped_work() -> Result<Vec<Json>, str> {
+    task_scope(vec![|| Json::Num(6 * 7), || Json::Str("done")])
+}
+
+fn main() {
+    println!("abs_diff_ok={}", abs_diff_ok());
+    println!("bounded_counter_ok={}", bounded_counter_ok());
+    println!("scoped={}", json_stringify(scoped_work().unwrap()));
+}

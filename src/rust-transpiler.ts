@@ -1336,6 +1336,269 @@ fn __thread_join_v(v: &V) -> V {
         Err(_) => __result_err("thread panicked"),
     }
 }
+// ---- property testing + model checking + task scopes (AOT mirror of checklib) ----
+struct PropSpecR { kind: u8, lo: i64, hi: i64, alphabet: String, max_len: usize }
+thread_local! {
+    static __PROP_SPECS: RefCell<Option<Vec<PropSpecR>>> = RefCell::new(None);
+    static __PROP_VALUES: RefCell<Option<Vec<V>>> = RefCell::new(None);
+    static __PROP_CURSOR: RefCell<usize> = RefCell::new(0);
+}
+fn __prop_placeholder(kind: u8, lo: i64) -> V {
+    match kind { 0 => V::Int(lo), 2 => V::Str(String::new()), 3 => __arrv(vec![]), _ => V::Bool(false) }
+}
+fn __prop_value(spec: PropSpecR) -> V {
+    let probing = __PROP_SPECS.with(|s| s.borrow().is_some());
+    let delivering = __PROP_VALUES.with(|s| s.borrow().is_some());
+    if probing {
+        let kind = spec.kind;
+        let lo = spec.lo;
+        let slot = __PROP_CURSOR.with(|c| { let mut c = c.borrow_mut(); let v = *c; *c += 1; v });
+        if !delivering {
+            __PROP_SPECS.with(|s| {
+                let mut b = s.borrow_mut();
+                if let Some(list) = b.as_mut() {
+                    // recording phase: register the slot's spec on first sight
+                    if slot >= list.len() { list.push(spec); }
+                }
+            });
+            return __prop_placeholder(kind, lo);
+        }
+        return __PROP_VALUES.with(|vals| {
+            let b = vals.borrow();
+            match b.as_ref() {
+                Some(list) if !list.is_empty() => list[slot % list.len()].clone(),
+                _ => __prop_placeholder(kind, lo),
+            }
+        });
+    }
+    __prop_placeholder(spec.kind, spec.lo)
+}
+fn __prop_spec_int(lo: i64, hi: i64) -> V { __prop_value(PropSpecR { kind: 0, lo, hi, alphabet: String::new(), max_len: 0 }) }
+fn __prop_spec_str(alphabet: &str, max_len: i64) -> V { __prop_value(PropSpecR { kind: 2, lo: 0, hi: 0, alphabet: alphabet.to_string(), max_len: if max_len < 0 { 0 } else { max_len as usize } }) }
+fn __prop_spec_bool() -> V { __prop_value(PropSpecR { kind: 1, lo: 0, hi: 0, alphabet: String::new(), max_len: 0 }) }
+fn __prop_spec_vec(lo: i64, hi: i64, max_len: i64) -> V { __prop_value(PropSpecR { kind: 3, lo, hi, alphabet: String::new(), max_len: if max_len < 0 { 0 } else { max_len as usize } }) }
+fn __mulberry32(seed: u64) -> impl FnMut() -> f64 {
+    let mut a = seed;
+    move || {
+        a = a.wrapping_add(0x6D2B79F5);
+        let mut t = ((a ^ (a >> 15)) as u32).wrapping_mul((a | 1) as u32) as u64;
+        let u = ((t ^ (t >> 7)) as u32).wrapping_mul((t | 61) as u32) as u64;
+        t = ((t ^ u) as u32 as u64) ^ t;
+        (((t ^ (t >> 14)) as u32) as f64) / 4294967296.0
+    }
+}
+fn __gen_prop_value(spec: &PropSpecR, rand: &mut impl FnMut() -> f64) -> V {
+    match spec.kind {
+        0 => V::Int(spec.lo + (rand() * ((spec.hi - spec.lo + 1) as f64)) as i64),
+        1 => V::Bool(rand() < 0.5),
+        3 => {
+            let n = (rand() * ((spec.max_len + 1) as f64)) as usize;
+            __arrv((0..n).map(|_| V::Int(spec.lo + (rand() * ((spec.hi - spec.lo + 1) as f64)) as i64)).collect())
+        }
+        _ => {
+            let chars: Vec<char> = spec.alphabet.chars().collect();
+            let alpha: Vec<char> = if chars.is_empty() { vec!['a', 'b', 'c'] } else { chars };
+            let n = (rand() * ((spec.max_len + 1) as f64)) as usize;
+            let mut s = String::new();
+            for _ in 0..n { s.push(alpha[(rand() * alpha.len() as f64) as usize % alpha.len()]); }
+            V::Str(s)
+        }
+    }
+}
+fn __shrink_candidates(target: &V) -> Vec<V> {
+    match target {
+        V::Int(n) => {
+            let mut out: Vec<V> = vec![V::Int(0)];
+            let mut v = n / 2;
+            while v != 0 { out.push(V::Int(v)); v /= 2; }
+            if *n > 0 { out.push(V::Int(n - 1)); } else if *n < 0 { out.push(V::Int(n + 1)); }
+            out.retain(|x| !matches!(x, V::Int(m) if m == n));
+            out
+        }
+        V::Bool(b) => if *b { vec![V::Bool(false)] } else { vec![] },
+        V::Str(s) => {
+            let chars: Vec<char> = s.chars().collect();
+            let mut lens: Vec<usize> = vec![0];
+            let mut n = chars.len() / 2;
+            while n >= 1 { lens.push(n); if n == 1 { break; } n /= 2; }
+            if chars.len() > 1 { lens.push(chars.len() - 1); }
+            lens.dedup();
+            lens.retain(|l| *l != chars.len());
+            lens.iter().map(|l| V::Str(chars[..*l].iter().collect())).collect()
+        }
+        V::Arr(a) => {
+            let items = a.borrow().clone();
+            let mut out: Vec<V> = vec![__arrv(vec![])];
+            let mut n = items.len() / 2;
+            while n >= 1 { out.push(__arrv(items[..n].to_vec())); if n == 1 { break; } n /= 2; }
+            if !items.is_empty() { out.push(__arrv(items[..items.len() - 1].to_vec())); }
+            for i in 0..items.len() {
+                if let V::Int(x) = items[i] {
+                    let mut c = items.clone();
+                    c[i] = V::Int(x / 2);
+                    out.push(__arrv(c));
+                }
+            }
+            out.retain(|x| !__eq(x, target));
+            out
+        }
+        _ => vec![],
+    }
+}
+fn __invoke_template(template: &V, vals: Vec<V>) -> Result<(), String> {
+    __PROP_CURSOR.with(|c| { *c.borrow_mut() = 0; });
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __call_value(template, vals))) {
+        Ok(V::Bool(true)) => Ok(()),
+        Ok(V::Int(1)) => Ok(()),
+        Ok(V::Bool(false)) => Err("property returned false".to_string()),
+        Ok(V::Int(0)) => Err("property returned false".to_string()),
+        Ok(other) => Err(__disp(&other)),
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<String>() { s.clone() }
+                else if let Some(s) = payload.downcast_ref::<&str>() { s.to_string() }
+                else { "panic in property template".to_string() };
+            Err(msg)
+        }
+    }
+}
+fn __v_json(v: &V) -> String { __json_stringify(v) }
+fn __check_property_v(template: V, runs_arg: i64, seed_arg: i64) -> V {
+    let runs = if runs_arg < 1 { 100usize } else { runs_arg as usize };
+    let seed = seed_arg as u64;
+    __PROP_SPECS.with(|s| { *s.borrow_mut() = Some(Vec::new()); });
+    __PROP_VALUES.with(|s| { *s.borrow_mut() = None; });
+    __PROP_CURSOR.with(|c| { *c.borrow_mut() = 0; });
+    let _ = __invoke_template(&template, vec![]);
+    let specs: Vec<PropSpecR> = __PROP_SPECS.with(|s| s.borrow_mut().take().unwrap_or_default());
+    if specs.is_empty() {
+        return __result_err("check_property: template made no prop_* calls (add prop_int/prop_str/prop_bool/prop_vec_i64 calls)");
+    }
+    let mut rand = __mulberry32(seed);
+    let template_c = template.clone();
+    let fails = |vals: &Vec<V>| -> bool {
+        __PROP_VALUES.with(|s| { *s.borrow_mut() = Some(vals.clone()); });
+        __PROP_CURSOR.with(|c| { *c.borrow_mut() = 0; });
+        let r = __invoke_template(&template_c, vals.clone());
+        __PROP_VALUES.with(|s| { *s.borrow_mut() = None; });
+        r.is_err()
+    };
+    for r in 0..runs {
+        let values: Vec<V> = specs.iter().map(|sp| __gen_prop_value(sp, &mut rand)).collect();
+        if fails(&values) {
+            let mut best = values.clone();
+            let mut improved = true;
+            let mut guard = 0;
+            while improved && guard < 64 {
+                guard += 1;
+                improved = false;
+                for i in 0..best.len() {
+                    if let V::Int(cur) = best[i] {
+                        if cur > 0 {
+                            let mut at0 = best.clone();
+                            at0[i] = V::Int(0);
+                            if fails(&at0) {
+                                let (mut lo, mut hi) = (0i64, cur);
+                                while hi - lo > 1 {
+                                    let mid = lo + (hi - lo) / 2;
+                                    let mut t = best.clone();
+                                    t[i] = V::Int(mid);
+                                    if fails(&t) { hi = mid; } else { lo = mid; }
+                                }
+                                if hi != cur { best[i] = V::Int(hi); improved = true; continue; }
+                            }
+                        }
+                    }
+                    for cand in __shrink_candidates(&best[i].clone()) {
+                        let mut trial = best.clone();
+                        trial[i] = cand;
+                        if fails(&trial) {
+                            if !__eq(&trial[i], &best[i]) { best = trial; improved = true; }
+                            break;
+                        }
+                    }
+                }
+            }
+            let shown = if best.len() == 1 { __v_json(&best[0]) } else { __v_json(&__arrv(best.clone())) };
+            return __result_err(&format!("property failed: input={} (seed={}, runs={})", shown, seed, r + 1));
+        }
+    }
+    __result_ok(V::Int(runs as i64))
+}
+fn __v_state_vec(v: &V) -> Vec<V> {
+    match v { V::Arr(a) => a.borrow().clone(), other => vec![other.clone()] }
+}
+fn __check_model_v(width_arg: i64, depth_arg: i64, initial: V, step_fn: V, inv_fn: V) -> V {
+    let mut width = width_arg;
+    let init_state = __v_state_vec(&initial);
+    if width < init_state.len() as i64 { width = init_state.len() as i64; }
+    if width <= 0 { return __result_err("check_model: width must be positive (or pass a Vec state)"); }
+    let max_depth = if depth_arg < 0 { 0usize } else { depth_arg as usize };
+    let inv_err = |state: &Vec<V>| -> Option<String> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __call_value(&inv_fn, vec![__arrv(state.clone())]))) {
+            Ok(V::Bool(true)) => None,
+            Ok(V::Int(1)) => None,
+            Ok(V::Bool(false)) => Some("invariant returned false".to_string()),
+            Ok(V::Int(0)) => Some("invariant returned false".to_string()),
+            Ok(other) => Some(__disp(&other)),
+            Err(payload) => {
+                if let Some(s) = payload.downcast_ref::<String>() { Some(s.clone()) }
+                else if let Some(s) = payload.downcast_ref::<&str>() { Some(s.to_string()) }
+                else { Some("panic in invariant".to_string()) }
+            }
+        }
+    };
+    if let Some(e) = inv_err(&init_state) {
+        return __result_err(&format!("invariant violated: trace=[] state={} error={} (states=1)", __v_json(&__arrv(init_state)), e));
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(__v_json(&__arrv(init_state.clone())));
+    let mut frontier: Vec<(Vec<V>, Vec<i64>)> = vec![(init_state, vec![])];
+    let mut states: i64 = 1;
+    for depth in 0..max_depth {
+        let mut next: Vec<(Vec<V>, Vec<i64>)> = Vec::new();
+        for (state, trace) in &frontier {
+            for a in 0..width {
+                let ns_raw = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __call_value(&step_fn, vec![__arrv(state.clone()), V::Int(a)]))) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let ns = __v_state_vec(&ns_raw);
+                let key = __v_json(&__arrv(ns.clone()));
+                if seen.contains(&key) { continue; }
+                seen.insert(key);
+                states += 1;
+                let mut ntrace = trace.clone();
+                ntrace.push(a);
+                if let Some(e) = inv_err(&ns) {
+                    let tr: Vec<String> = ntrace.iter().map(|x| x.to_string()).collect();
+                    return __result_err(&format!("invariant violated: trace=[{}] state={} error={} (states={})", tr.join(","), __v_json(&__arrv(ns)), e, states));
+                }
+                next.push((ns, ntrace));
+                let _ = depth;
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() { break; }
+    }
+    __result_ok(V::Int(states))
+}
+fn __task_scope_v(fns: &V) -> V {
+    let list = match fns { V::Arr(a) => a.borrow().clone(), _ => vec![] };
+    let mut results: Vec<V> = Vec::new();
+    for f in &list {
+        let cloned = __v_deep_clone(f);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __call_value(&cloned, vec![]))) {
+            Ok(v) => results.push(v),
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<String>() { s.clone() }
+                    else if let Some(s) = payload.downcast_ref::<&str>() { s.to_string() }
+                    else { "panic in task".to_string() };
+                return __result_err(&msg);
+            }
+        }
+    }
+    __result_ok(__arrv(results))
+}
 fn __my_query_v(v: &V, sql: &str) -> V {
     if __denied("NET") { return __result_err("capability denied: network access blocked"); }
     let id = __handle_id(v);
@@ -6254,6 +6517,13 @@ class RustTranspiler {
       case "chan_close": return `__chan_close_v(&(${a[0] ?? "V::Null"}))`;
       case "spawn": return `__spawn_v(${a[0] ?? "V::Null"})`;
       case "thread_join": return `__thread_join_v(&(${a[0] ?? "V::Null"}))`;
+      case "prop_int": return `__prop_spec_int(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line}))`;
+      case "prop_str": return `__prop_spec_str(&${s(0)}, __as_i64(&(${a[1] ?? "V::Int(8)"}), ${line}))`;
+      case "prop_bool": return `__prop_spec_bool()`;
+      case "prop_vec_i64": return `__prop_spec_vec(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[2] ?? "V::Int(6)"}), ${line}))`;
+      case "check_property": return `__check_property_v(${a[0] ?? "V::Null"}, __as_i64(&(${a[1] ?? "V::Int(100)"}), ${line}), __as_i64(&(${a[2] ?? "V::Int(42)"}), ${line}))`;
+      case "check_model": return `__check_model_v(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line}), ${a[2] ?? "V::Null"}, ${a[3] ?? "V::Null"}, ${a[4] ?? "V::Null"})`;
+      case "task_scope": return `__task_scope_v(&(${a[0] ?? "V::Null"}))`;
       case "gcd": return `V::Int(__math_gcd(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line})))`;
       case "lcm": return `V::Int(__math_lcm(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line}), __as_i64(&(${a[1] ?? "V::Int(0)"}), ${line})))`;
       case "is_prime": return `V::Bool(__math_is_prime(__as_i64(&(${a[0] ?? "V::Int(0)"}), ${line})))`;

@@ -1557,6 +1557,176 @@ function __threadJoin(th) {
   if (!th || typeof th !== "object" || th.$t !== "Thread") throw new Error("thread_join() expects a Thread from spawn()");
   return th.error !== undefined ? __variant("Err", th.error) : __variant("Ok", th.result);
 }
+// ---- property testing + model checking + task scopes (JS mirror of checklib) ----
+let __propSpecs = null;
+let __propValues = null;
+let __propCursor = 0;
+function __mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function __genPropValue(spec, rand) {
+  if (spec.kind === "int") return spec.lo + Math.floor(rand() * (spec.hi - spec.lo + 1));
+  if (spec.kind === "bool") return rand() < 0.5;
+  if (spec.kind === "vec") {
+    const n = Math.floor(rand() * (spec.maxLen + 1));
+    const out = [];
+    for (let i = 0; i < n; i++) out.push(spec.lo + Math.floor(rand() * (spec.hi - spec.lo + 1)));
+    return out;
+  }
+  const alphabet = spec.alphabet && spec.alphabet.length ? spec.alphabet : "abc";
+  const chars = [...alphabet];
+  const n = Math.floor(rand() * (spec.maxLen + 1));
+  let s = "";
+  for (let i = 0; i < n; i++) s += chars[Math.floor(rand() * chars.length)] ?? "a";
+  return s;
+}
+function __shrinkCandidates(target) {
+  if (typeof target === "number") {
+    const out = [0];
+    let v = Math.trunc(target / 2);
+    while (v !== 0) { out.push(v); v = Math.trunc(v / 2); }
+    if (target > 0) out.push(target - 1);
+    else if (target < 0) out.push(target + 1);
+    return [...new Set(out)].filter(function (x) { return x !== target; });
+  }
+  if (typeof target === "boolean") return [false].filter(function (x) { return x !== target; });
+  if (typeof target === "string") {
+    const out = [""];
+    for (let n = Math.floor(target.length / 2); n >= 1; n = Math.floor(n / 2)) { out.push(target.slice(0, n)); if (n === 1) break; }
+    if (target.length > 1) out.push(target.slice(0, -1));
+    return [...new Set(out)].filter(function (x) { return x !== target; });
+  }
+  const out = [[]];
+  for (let n = Math.floor(target.length / 2); n >= 1; n = Math.floor(n / 2)) { out.push(target.slice(0, n)); if (n === 1) break; }
+  if (target.length > 0) out.push(target.slice(0, -1));
+  out.push(...target.map(function (v, i) { return target.map(function (x, j) { return j === i ? Math.trunc(x / 2) : x; }); }));
+  const seen = new Set();
+  return out.filter(function (x) { const k = JSON.stringify(x); if (k === JSON.stringify(target) || seen.has(k)) return false; seen.add(k); return true; });
+}
+function __propValueOf(spec) {
+  if (__propSpecs || __propValues) {
+    // ordered slots: the Nth prop_* call in an invocation gets slot N's value
+    const slot = __propCursor++;
+    if (__propValues === null && slot >= __propSpecs.length) __propSpecs.push(spec);
+    if (__propValues && slot < __propValues.length) return __propValues[slot];
+    if (__propValues && __propValues.length) return __propValues[slot % __propValues.length];
+    return spec.kind === "vec" ? [] : spec.kind === "str" ? "" : spec.kind === "bool" ? false : (spec.lo ?? 0);
+  }
+  return spec.kind === "vec" ? [] : spec.kind === "str" ? "" : spec.kind === "bool" ? false : (spec.lo ?? 0);
+}
+function __propInt(lo, hi) { return __propValueOf({ kind: "int", lo: Math.trunc(Number(lo) || 0), hi: Math.trunc(Number(hi) || 0) }); }
+function __propStr(alphabet, maxLen) { return __propValueOf({ kind: "str", alphabet: String(alphabet ?? "abc"), maxLen: Math.max(0, Math.trunc(Number(maxLen) || 8)) }); }
+function __propBool() { return __propValueOf({ kind: "bool" }); }
+function __propVec(lo, hi, maxLen) { return __propValueOf({ kind: "vec", lo: Math.trunc(Number(lo) || 0), hi: Math.trunc(Number(hi) || 0), maxLen: Math.max(0, Math.trunc(Number(maxLen) || 6)) }); }
+function __checkProperty(template, runsArg, seedArg) {
+  const runs = Math.max(1, Math.trunc(Number(runsArg) || 100));
+  const seed = Math.trunc(Number(seedArg) || 42);
+  const invoke = function (vals) {
+    try {
+      __propCursor = 0;
+      const r = template(...vals);
+      return r === true || r === 1 ? true : r === false || r === 0 ? false : String(r);
+    } catch (e) { return String((e && e.message) || e); }
+  };
+  __propSpecs = [];
+  __propValues = null;
+  invoke([]);
+  const specs = __propSpecs;
+  __propValues = null;
+  __propSpecs = null;
+  if (!specs.length) return __variant("Err", "check_property: template made no prop_* calls (add prop_int/prop_str/prop_bool/prop_vec_i64 calls)");
+  const rand = __mulberry32(seed);
+  const fails = function (vals) {
+    __propValues = [...vals];
+    try { return invoke([...vals]) !== true; } finally { __propValues = null; }
+  };
+  for (let r = 0; r < runs; r++) {
+    const values = specs.map(function (s) { return __genPropValue(s, rand); });
+    if (fails(values)) {
+      let best = [...values];
+      let improved = true;
+      let guard = 0;
+      while (improved && guard++ < 64) {
+        improved = false;
+        for (let i = 0; i < best.length; i++) {
+          if (typeof best[i] === "number") {
+            const cur = best[i];
+            const trialAt = function (v) { const t = [...best]; t[i] = v; return fails(t); };
+            if (cur > 0 && trialAt(0)) {
+              let lo = 0;
+              let hi = cur;
+              while (hi - lo > 1) { const mid = lo + Math.floor((hi - lo) / 2); if (trialAt(mid)) hi = mid; else lo = mid; }
+              if (hi !== cur) { const t = [...best]; t[i] = hi; best = t; improved = true; continue; }
+            }
+          }
+          for (const cand of __shrinkCandidates(best[i])) {
+            const trial = [...best];
+            trial[i] = cand;
+            if (fails(trial)) { if (JSON.stringify(trial[i]) !== JSON.stringify(best[i])) { best = trial; improved = true; } break; }
+          }
+        }
+      }
+      const shown = best.length === 1 ? best[0] : best;
+      return __variant("Err", "property failed: input=" + JSON.stringify(shown) + " (seed=" + seed + ", runs=" + (r + 1) + ")");
+    }
+  }
+  return __variant("Ok", runs);
+}
+function __checkModel(widthArg, depthArg, initial, stepFn, invFn) {
+  let width = Math.trunc(Number(widthArg) || 0);
+  const wrap = function (s) { return Array.isArray(s) ? s : [s]; };
+  if (Array.isArray(initial)) width = Math.max(width, initial.length);
+  if (!(width > 0)) return __variant("Err", "check_model: width must be positive (or pass a Vec state)");
+  const maxDepth = Math.max(0, Math.trunc(Number(depthArg) || 0));
+  const checkInv = function (state) {
+    let v;
+    try { v = invFn(state); } catch (e) { return String((e && e.message) || e); }
+    return v === true || v === 1 ? null : v === false || v === 0 ? "invariant returned false" : String(v);
+  };
+  const init = wrap(initial);
+  let invErr = checkInv(init);
+  if (invErr !== null) return __variant("Err", "invariant violated: trace=[] state=" + JSON.stringify(init) + " error=" + invErr + " (states=1)");
+  const seen = new Set([JSON.stringify(init)]);
+  let frontier = [{ state: init, trace: [] }];
+  let states = 1;
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const next = [];
+    for (const node of frontier) {
+      for (let a = 0; a < width; a++) {
+        let ns;
+        try { ns = stepFn(node.state, a); } catch (e) { continue; }
+        const wrapped = wrap(ns);
+        const k = JSON.stringify(wrapped);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        states++;
+        const trace = [...node.trace, a];
+        invErr = checkInv(wrapped);
+        if (invErr !== null) return __variant("Err", "invariant violated: trace=" + JSON.stringify(trace) + " state=" + JSON.stringify(wrapped) + " error=" + invErr + " (states=" + states + ")");
+        next.push({ state: wrapped, trace: trace });
+      }
+    }
+    frontier = next;
+    if (!frontier.length) break;
+  }
+  return __variant("Ok", states);
+}
+function __taskScope(fns) {
+  const list = Array.isArray(fns) ? fns : [];
+  const results = [];
+  for (const f of list) {
+    try { results.push(f()); }
+    catch (e) { return __variant("Err", String((e && e.message) || e)); }
+  }
+  return __variant("Ok", results);
+}
 // ---- math stdlib ----
 function __mathGcd(a, b) { var x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); while (y) { var t = x % y; x = y; y = t; } return x; }
 function __mathLcm(a, b) { var x = Math.abs(Math.trunc(Number(a))), y = Math.abs(Math.trunc(Number(b))); if (!x || !y) return 0; return (x / __mathGcd(x, y)) * y; }
@@ -3770,6 +3940,13 @@ class Transpiler {
       case "chan_close": return `__chanClose(${args[0] ?? "null"})`;
       case "spawn": return `__spawn(${args[0] ?? "null"})`;
       case "thread_join": return `__threadJoin(${args[0] ?? "null"})`;
+      case "prop_int": return `__propInt(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
+      case "prop_str": return `__propStr(${args[0] ?? '"abc"'}, ${args[1] ?? "8"})`;
+      case "prop_bool": return `__propBool()`;
+      case "prop_vec_i64": return `__propVec(${args[0] ?? "0"}, ${args[1] ?? "0"}, ${args[2] ?? "6"})`;
+      case "check_property": return `__checkProperty(${args[0] ?? "null"}, ${args[1] ?? "100"}, ${args[2] ?? "42"})`;
+      case "check_model": return `__checkModel(${args[0] ?? "0"}, ${args[1] ?? "0"}, ${args[2] ?? "null"}, ${args[3] ?? "null"}, ${args[4] ?? "null"})`;
+      case "task_scope": return `__taskScope(${args[0] ?? "[]"})`;
       case "gcd": return `__mathGcd(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
       case "lcm": return `__mathLcm(${args[0] ?? "0"}, ${args[1] ?? "0"})`;
       case "is_prime": return `__mathIsPrime(${args[0] ?? "0"})`;

@@ -12,9 +12,11 @@ import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { INT_RANGES } from "./checker.ts";
 import { HtRuntime } from "./ht-runtime.ts";
+import { runModelCheck, runProperty } from "./checklib.ts";
 
 export class VmTrap extends Error {
   line?: number;
+  frames?: { fn: string; line: number }[];
   constructor(msg: string, line?: number) { super(msg); this.line = line; }
 }
 class ExitSignal extends Error { constructor(public code: number) { super("exit"); } }
@@ -34,6 +36,7 @@ export interface RunOptions {
   maxMemoryBytes?: number;
   timeoutMs?: number;
   profile?: boolean;
+  backtrace?: boolean;
 }
 
 interface Frame {
@@ -1568,6 +1571,85 @@ export class VM {
     throw new VmTrap("attempt to call a non-function value");
   }
 
+  private _propSpecs: { kind: string; lo?: number; hi?: number; alphabet?: string; maxLen?: number }[] | null = null;
+  private _propValues: any[] | null = null;
+  private _propCursor = 0;
+
+  propValue(spec: { kind: string; lo?: number; hi?: number; alphabet?: string; maxLen?: number }): any {
+    if (this._propSpecs || this._propValues) {
+      // ordered slots: the Nth prop_* call in an invocation gets slot N's value
+      const slot = this._propCursor++;
+      if (this._propValues === null && slot >= this._propSpecs.length) this._propSpecs.push(spec);
+      if (this._propValues && slot < this._propValues.length) return this._propValues[slot];
+      if (this._propValues && this._propValues.length) return this._propValues[slot % this._propValues.length];
+      // probe run placeholder: spec.lo for ints, [] for vecs, "" / false otherwise
+      return spec.kind === "int" ? (spec.lo ?? 0) : spec.kind === "vec" ? [] : spec.kind === "str" ? "" : false;
+    }
+    return spec.kind === "int" ? (spec.lo ?? 0) : spec.kind === "str" ? "" : spec.kind === "vec" ? [] : false;
+  }
+
+  probePropSpecs(fnIdx: number): { kind: string; lo?: number; hi?: number; alphabet?: string; maxLen?: number }[] {
+    this._propSpecs = [];
+    this._propValues = null;
+    try { this.invokeSync(fnIdx, [], []); } catch { /* probe may argue with zero inputs; specs still recorded */ }
+    const specs = this._propSpecs;
+    this._propSpecs = null;
+    this._propValues = null;
+    return specs;
+  }
+
+  setPropValues(values: any[] | null): void {
+    this._propValues = values;
+    this._propCursor = 0;
+  }
+
+  runCheckProperty(template: any, runsArg: any, seedArg: any): any {
+    const runs = Math.max(1, Math.trunc(Number(runsArg) || 100));
+    const seed = Math.trunc(Number(seedArg) || 42);
+    const invoke = (vals: any[]): boolean | string => {
+      try {
+        this._propCursor = 0;
+        const r = this.invokeCallable(template, vals);
+        return r === true || r === 1 ? true : r === false || r === 0 ? false : String(r);
+      } catch (e: any) {
+        return String(e?.message ?? e);
+      }
+    };
+    // probe run: supply placeholder zeros while the template's prop_* calls
+    // record their specs (and receive the matching placeholder); generated
+    // values are then passed as template arguments in spec order.
+    this._propSpecs = [];
+    this._propValues = null;
+    invoke([]);
+    const specs = this._propSpecs;
+    this._propValues = null;
+    if (!specs.length) return makeVariant("Err", ["check_property: template made no prop_* calls (add prop_int/prop_str/prop_bool/prop_vec_i64 calls)"]);
+    return runProperty(specs as any, runs, seed, (vals) => {
+      this._propValues = vals;
+      try { return invoke(vals); }
+      finally { this._propValues = null; }
+    });
+  }
+
+  runCheckModel(widthArg: any, depthArg: any, initial: any, stepFn: any, invFn: any): any {
+    let width = Math.trunc(Number(widthArg) || 0);
+    if (Array.isArray(initial)) width = Math.max(width, initial.length);
+    if (!(width > 0)) return makeVariant("Err", ["check_model: width must be positive (or pass a Vec state)"]);
+    const maxDepth = Math.max(0, Math.trunc(Number(depthArg) || 0));
+    const wrapState = (s: any): any => Array.isArray(s) ? s : [s];
+    const call = (fn: any, args: any[]): any => this.invokeCallable(fn, args);
+    return runModelCheck({
+      width,
+      maxDepth,
+      initial: wrapState(initial),
+      step: (state: any, action: number) => call(stepFn, [state, action]),
+      invariant: (state: any) => {
+        const r = call(invFn, [state]);
+        return r === true || r === 1 ? true : r === false || r === 0 ? "invariant returned false" : String(r);
+      },
+    });
+  }
+
   invokeSync(fnIdx: number, args: any[], upvals: any[]): any {
     const fn = this.bundle.functions[fnIdx];
     if (!fn) throw new VmTrap(`no such function #${fnIdx}`);
@@ -2057,6 +2139,9 @@ export class VM {
       }
     } catch (e) {
       if (e instanceof ExitSignal) throw e;
+      if (this.opts.backtrace && e instanceof VmTrap && !e.frames) {
+        e.frames = frames.map((f) => ({ fn: f.fn.name, line: f.fn.lines?.[f.ip] ?? 0 })).reverse().slice(0, 64);
+      }
       throw e;
     }
   }
@@ -2731,6 +2816,46 @@ export class VM {
         if (flag === 2) return makeVariant("Err", [text]);
         try { return makeVariant("Ok", [chanDecode(JSON.parse(text))]); }
         catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+      }
+      case "prop_int": {
+        const lo = Math.trunc(Number(args[0]) || 0);
+        const hi = Math.trunc(Number(args[1]) || 0);
+        return this.propValue({ kind: "int", lo, hi });
+      }
+      case "prop_str": {
+        const alphabet = String(args[0] ?? "abc");
+        const maxLen = Math.max(0, Math.trunc(Number(args[1]) || 8));
+        return this.propValue({ kind: "str", alphabet, maxLen });
+      }
+      case "prop_bool": {
+        return this.propValue({ kind: "bool" });
+      }
+      case "prop_vec_i64": {
+        const lo = Math.trunc(Number(args[0]) || 0);
+        const hi = Math.trunc(Number(args[1]) || 0);
+        const maxLen = Math.max(0, Math.trunc(Number(args[2]) || 6));
+        return this.propValue({ kind: "vec", lo, hi, maxLen });
+      }
+      case "check_property": {
+        const r = this.runCheckProperty(args[0], args[1], args[2]);
+        if (r && typeof r === "object" && "$v" in r) return r;
+        if (r.ok) return makeVariant("Ok", [r.runs]);
+        return makeVariant("Err", [`property failed: input=${JSON.stringify(r.failure?.input)} error=${r.failure?.error} (seed=${r.seed}, runs=${r.runs})`]);
+      }
+      case "check_model": {
+        const r = this.runCheckModel(args[0], args[1], args[2], args[3], args[4]);
+        if (r && typeof r === "object" && "$v" in r) return r;
+        if (r.ok) return makeVariant("Ok", [r.states]);
+        return makeVariant("Err", [`invariant violated: trace=${JSON.stringify(r.counterexample?.trace)} state=${JSON.stringify(r.counterexample?.state)} error=${r.counterexample?.invariantError} (states=${r.states})`]);
+      }
+      case "task_scope": {
+        const fns = Array.isArray(args[0]) ? args[0] : [];
+        const results: any[] = [];
+        for (const f of fns) {
+          try { results.push(this.invokeCallable(f, [])); }
+          catch (e: any) { return makeVariant("Err", [String(e?.message ?? e)]); }
+        }
+        return makeVariant("Ok", [results]);
       }
       case "http_get": {
         try { return makeVariant("Ok", [String(execFileSync("curl", ["-sS", "-m", "15", String(args[0] ?? "")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }))]); }

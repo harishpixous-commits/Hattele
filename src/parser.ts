@@ -516,9 +516,69 @@ export class Parser {
       const item = this.parseItem(inner ? [] : attrs);
       if (doc) item.doc = doc;
       if (item.k === "use") imports.push(item);
-      else items.push(item);
+      else items.push(...this.expandDerives(item));
     }
     return { k: "program", items, imports, crateAttrs };
+  }
+
+  // #[derive(Clone, PartialEq)] on a struct/enum: synthesize ordinary impls
+  // in the parser so checker/compiler/backends see regular methods.
+  expandDerives(item: any): any[] {
+    const deriveAttr = (item.attrs ?? []).find((a: string) => a.startsWith("derive"));
+    if (!deriveAttr) return [item];
+    const names = [...deriveAttr.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)].map((m) => m[0]).slice(1); // skip "derive" itself
+    const sp = item.sp;
+    const selfTy = { k: "tname", name: item.name };
+    const fieldOf = (recv: string, fname: string): any => ({ k: "field", obj: { k: "name", name: recv, sp }, name: fname, sp });
+    const methods: any[] = [];
+    const isStruct = item.k === "struct";
+    const fieldNames: string[] = item.fields ? item.fields.filter((f: any) => !f.ghost).map((f: any) => f.name)
+      : item.tupleFields ? item.tupleFields.map((_: any, i: number) => String(i)) : [];
+    const retField = (fname: string) => fieldOf("self", fname).obj && (isStruct ? fieldOf("self", fname) : { k: "index", obj: { k: "field", obj: { k: "name", name: "self", sp }, name: "a", sp }, idx: { k: "lit", v: parseInt(fname, 10), litKind: "int", sp }, sp });
+    for (const d of names) {
+      if (d === "Clone") {
+        // field-wise: each field's clone() is the structural builtin (fields
+        // are values, never `self`), so this never recurses into the derive.
+        let body: any;
+        if (isStruct && item.tupleFields) {
+          body = { k: "block", stmts: [], tail: { k: "structlit", path: [item.name], fields: fieldNames.map((f, fi) => ({ name: String(fi), value: { k: "method", obj: retField(f), name: "clone", args: [], sp }, sp })), sp }, sp };
+        } else if (isStruct) {
+          body = { k: "block", stmts: [], tail: { k: "structlit", path: [item.name], fields: fieldNames.map((f) => ({ name: f, value: { k: "method", obj: fieldOf("self", f), name: "clone", args: [], sp }, sp })), sp }, sp };
+        } else {
+          body = { k: "block", stmts: [], tail: { k: "name", name: "self", sp }, sp };
+        }
+        methods.push({
+          k: "fn", name: "clone", generics: [],
+          params: [{ name: "self", ty: null, selfKind: "ref" }],
+          ret: selfTy, contracts: { requires: [], ensures: [], decreases: null, invariant: null },
+          body, attrs: [], pub: false, unsafe: false, sp,
+        });
+      } else if (d === "PartialEq") {
+        let condExpr: any = { k: "lit", v: true, litKind: "bool", sp };
+        for (const f of fieldNames) {
+          const eq = { k: "binary", op: "==", l: fieldOf("self", f), r: fieldOf("other", f), sp };
+          condExpr = condExpr.k === "lit" && condExpr.v === true && f === fieldNames[0] ? eq : { k: "binary", op: "&&", l: condExpr, r: eq, sp };
+        }
+        methods.push({
+          k: "fn", name: "eq", generics: [],
+          params: [
+            { name: "self", ty: null, selfKind: "ref" },
+            { name: "other", ty: { k: "tref", inner: selfTy, mut: false }, selfKind: null },
+          ],
+          ret: { k: "tname", name: "bool" }, contracts: { requires: [], ensures: [], decreases: null, invariant: null },
+          body: { k: "block", stmts: [], tail: condExpr, sp }, attrs: [], pub: false, unsafe: false, sp,
+        });
+      } else if (d === "Eq") {
+        // marker: equality is total on Hattele values; nothing to generate
+      } else if (d === "Debug" || d === "Default") {
+        this.err(`#[derive(${d})] is not supported (supported: Clone, PartialEq, Eq)`, item.sp ?? this.peek());
+      } else {
+        this.err(`unknown derive '${d}' (supported: Clone, PartialEq, Eq)`, item.sp ?? this.peek());
+      }
+    }
+    if (!methods.length) return [item];
+    const implItem = { k: "impl", forType: selfTy, traitName: null, generics: [], items: methods, attrs: [], sp };
+    return [item, implItem];
   }
 
   parseItem(attrs: string[]): any {
@@ -567,7 +627,7 @@ export class Parser {
       if (this.eat(";")) return { k: "mod", name: this.name(nm), inline: null, attrs, sp: span(nm) };
       this.expect("{");
       const items: any[] = [];
-      while (!this.at("}") && !this.at("eof")) items.push(this.parseItem(this.parseAttrs()));
+      while (!this.at("}") && !this.at("eof")) items.push(...this.expandDerives(this.parseItem(this.parseAttrs())));
       this.expect("}");
       return { k: "mod", name: this.name(nm), inline: items, attrs, sp: span(nm) };
     }
