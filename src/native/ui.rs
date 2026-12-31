@@ -44,81 +44,162 @@ fn __ui_classes(names: &Arr) -> String { __texts(names).iter().map(|n| __trim(n)
 fn __web_only(name: &str, line: i64) -> V { __trap(&format!("{}() requires a web/browser target (build with --target web or run hattele dev; use render_to_string for server-side HTML)", name), line) }
 
 // ---- UI: signals, computed values, effects ----
-/// subs are the computed values and effects that have read this one, deps what this one has read.
-struct Node { kind: &'static str, value: RefCell<V>, f: V, dirty: Cell<bool>, stopped: Cell<bool>, deps: RefCell<Vec<Rc<Node>>>, subs: RefCell<Vec<std::rc::Weak<Node>>> }
-/// held: batches and renders that run; effects wait until they have ended.
-struct Ui { running: Option<Rc<Node>>, effects: Vec<Rc<Node>>, waiting: Vec<Rc<Node>>, held: i64, rendering: i64, settling: bool, path: Option<String>, hash: bool, root: Option<V> }
-thread_local! { static __UI: RefCell<Ui> = RefCell::new(Ui { running: None, effects: vec![], waiting: vec![], held: 0, rendering: 0, settling: false, path: None, hash: false, root: None }); }
+// The same steps as in src/ui.ts, which says more about them.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Signal, Computed, Effect }
+/// What a reader keeps of a value: itself, or of a list or a struct, which can change inside, how many there have been. Nothing is the same as an error.
+enum Seen { Value(V), Count(u64), Failed }
+/// What a computed value or an effect has read, in that order; many finds one of many.
+#[derive(Default)]
+struct Deps { list: Vec<(Rc<Node>, Seen)>, many: std::collections::HashSet<*const Node> }
+impl Deps {
+    fn has(&self, s: &Rc<Node>) -> bool { if self.list.len() < 16 { self.list.iter().any(|(d, _)| Rc::ptr_eq(d, s)) } else { self.many.contains(&Rc::as_ptr(s)) } }
+    fn put(&mut self, s: &Rc<Node>, seen: Seen) {
+        self.list.push((s.clone(), seen));
+        if self.list.len() == 16 { self.many = self.list.iter().map(|(d, _)| Rc::as_ptr(d)).collect(); } else if self.list.len() > 16 { self.many.insert(Rc::as_ptr(s)); }
+    }
+}
+/// clock: when a computed value was last found to be right, -1 when it has none; an effect that has run has 0. subs are those who hear when it changes, made the effects that this one has made.
+struct Node { id: u64, kind: Kind, value: RefCell<V>, f: V, version: Cell<u64>, clock: Cell<i64>, told: Cell<bool>, busy: Cell<bool>, stopped: Cell<bool>, turn: Cell<u64>, runs: Cell<u32>, deps: RefCell<Deps>, subs: RefCell<HashMap<*const Node, Rc<Node>>>, made: RefCell<Vec<Rc<Node>>> }
+/// running: the computed value or effect that runs, to which all that is read belongs. waiting: effects that have to run, in the order in which they were made. held: batches and renderings that go on; effects wait until they have ended. clock counts the changes of all signals, turn the times that effects ran because of one. place: the path, once somebody has asked for it.
+#[derive(Default)]
+struct Ui { running: Option<Rc<Node>>, waiting: std::collections::BTreeMap<u64, Rc<Node>>, held: i64, rendering: i64, settling: bool, clock: i64, turn: u64, nodes: u64, hash: bool, place: Option<Rc<Node>>, root: Option<V>, lost: bool }
+thread_local! { static __UI: RefCell<Ui> = RefCell::default(); }
 fn __ui<T>(f: impl FnOnce(&mut Ui) -> T) -> T { __UI.with(|u| f(&mut u.borrow_mut())) }
-fn __node(kind: &'static str, value: V, f: V) -> Rc<Node> { Rc::new(Node { kind, value: RefCell::new(value), f, dirty: Cell::new(kind == "computed"), stopped: Cell::new(false), deps: RefCell::new(vec![]), subs: RefCell::new(vec![]) }) }
+fn __node(kind: Kind, value: V, f: V) -> Rc<Node> {
+    let id = __ui(|u| { u.nodes += 1; u.nodes });
+    Rc::new(Node { id, kind, value: RefCell::new(value), f, version: Cell::new(0), clock: Cell::new(-1), told: Cell::new(false), busy: Cell::new(false), stopped: Cell::new(false), turn: Cell::new(0), runs: Cell::new(0), deps: RefCell::default(), subs: RefCell::default(), made: RefCell::default() })
+}
 fn __as_node(v: &V) -> &Rc<Node> { match v { V::Node(n) => n, _ => __not_a("signal", v) } }
-fn __signal(x: V) -> V { V::Node(__node("signal", x, V::Null)) }
+fn __signal(x: V) -> V { V::Node(__node(Kind::Signal, x, V::Null)) }
 fn __state(x: V) -> V { __signal(x) }
-fn __computed(f: V) -> V { V::Node(__node("computed", V::Null, f)) }
-/// n hears no longer of what it has read.
-fn __forget(n: &Rc<Node>) {
-    for d in std::mem::take(&mut *n.deps.borrow_mut()) { d.subs.borrow_mut().retain(|s| s.strong_count() > 0 && !std::ptr::eq(s.as_ptr(), Rc::as_ptr(n))); }
+fn __computed(f: V) -> V { V::Node(__node(Kind::Computed, V::Null, f)) }
+/// Can nobody see a difference? Of a list or a struct that cannot be said: it may have changed inside.
+fn __same(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Float(x), V::Float(y)) => x == y || (x.is_nan() && y.is_nan()),
+        (V::Null | V::Int(_) | V::Bool(_) | V::Str(_) | V::Float(_), _) => __eq(a, b),
+        _ => false,
+    }
+}
+fn __seen(s: &Node) -> Seen { match &*s.value.borrow() { v @ (V::Null | V::Int(_) | V::Float(_) | V::Bool(_) | V::Str(_)) => Seen::Value(v.clone()), _ => Seen::Count(s.version.get()) } }
+fn __follow(s: &Rc<Node>, reader: &Rc<Node>) {
+    if s.subs.borrow().is_empty() { for (d, _) in &s.deps.borrow().list { __follow(d, s); } }
+    s.subs.borrow_mut().insert(Rc::as_ptr(reader), reader.clone());
+}
+fn __unfollow(s: &Rc<Node>, reader: &Rc<Node>) {
+    let heard = s.subs.borrow_mut().remove(&Rc::as_ptr(reader)).is_some();
+    if heard && s.subs.borrow().is_empty() { for (d, _) in &s.deps.borrow().list { __unfollow(d, s); } }
+}
+/// Something that n has read may have another value now.
+fn __tell(n: &Rc<Node>) {
+    if n.told.replace(true) { return; }
+    if n.kind == Kind::Computed { for reader in n.subs.borrow().values() { __tell(reader); } } else { __ui(|u| u.waiting.insert(n.id, n.clone())); }
+}
+/// Has something that n has read another value? It is asked in the order in which n has read it, up to the first that has.
+fn __outdated(n: &Rc<Node>) -> bool {
+    let read: Vec<Rc<Node>> = n.deps.borrow().list.iter().map(|(s, _)| s.clone()).collect();
+    read.iter().enumerate().any(|(i, s)| {
+        __refresh(s);
+        let deps = n.deps.borrow();
+        match deps.list.get(i) { Some((_, Seen::Value(v))) => !__same(&s.value.borrow(), v), Some((_, Seen::Count(k))) => s.version.get() != *k, _ => true }
+    })
+}
+/// Computes the value of a computed signal again if it can be another one.
+fn __refresh(n: &Rc<Node>) {
+    if n.kind != Kind::Computed { return; }
+    if n.busy.get() { __trap("a computed signal needs its own value", 0); }
+    let (clock, own) = (__ui(|u| u.clock), n.clock.get());
+    if own == clock || (own >= 0 && !n.subs.borrow().is_empty() && !n.told.get()) { return; }
+    n.told.set(false);
+    n.clock.set(-1);
+    __holding(|| if own < 0 || __outdated(n) { let v = __run(n); *n.value.borrow_mut() = v; n.version.set(n.version.get() + 1); });
+    n.clock.set(clock);
+    __settle();
 }
 /// Runs f; what it reads belongs to n.
 fn __run_for<T>(n: Option<Rc<Node>>, f: impl FnOnce() -> T) -> T {
     let before = __ui(|u| std::mem::replace(&mut u.running, n));
     __finally(f, || __ui(|u| u.running = before))
 }
-fn __run_node(n: &Rc<Node>) -> V { __forget(n); __run_for(Some(n.clone()), || __call_value(&n.f, &mut [])) }
-fn __node_value(n: &Rc<Node>) -> V {
-    if n.kind == "computed" && n.dirty.get() { let v = __run_node(n); *n.value.borrow_mut() = v; n.dirty.set(false); }
-    n.value.borrow().clone()
+/// Runs the closure of n and notes what it reads. The effects that it made the last time end.
+fn __run(n: &Rc<Node>) -> V {
+    for e in n.made.take() { __stop(&e); }
+    let before = n.deps.take();
+    n.busy.set(true);
+    __finally(|| __run_for(Some(n.clone()), || __call_value(&n.f, &mut [])), || {
+        n.busy.set(false);
+        let hears = n.kind == Kind::Effect || !n.subs.borrow().is_empty();
+        for (s, _) in &before.list { if !hears || !n.deps.borrow().has(s) { __unfollow(s, n); } }
+        if n.stopped.get() { __stop(n); }
+    })
 }
-fn __Signal_peek(s: &V) -> V { __node_value(__as_node(s)) }
 fn __Signal_get(s: &V) -> V {
     let n = __as_node(s);
-    if let Some(r) = __ui(|u| u.running.clone()) {
-        if !r.deps.borrow().iter().any(|d| Rc::ptr_eq(d, n)) { r.deps.borrow_mut().push(n.clone()); n.subs.borrow_mut().push(Rc::downgrade(&r)); }
-    }
-    __node_value(n)
+    let failed = Cell::new(true);
+    __finally(|| { __refresh(n); failed.set(false); }, || if let Some(r) = __ui(|u| u.running.clone()) {
+        if !failed.get() && r.deps.borrow().has(n) { return; }
+        r.deps.borrow_mut().put(n, if failed.get() { Seen::Failed } else { __seen(n) });
+        if r.kind == Kind::Effect || !r.subs.borrow().is_empty() { __follow(n, &r); }
+    });
+    let v = n.value.borrow().clone();
+    v
 }
+fn __Signal_peek(s: &V) -> V { let n = __as_node(s); __refresh(n); let v = n.value.borrow().clone(); v }
 /// The signal behind s, which must not be a computed one.
-fn __writable(s: &V, line: i64) -> &Rc<Node> { let n = __as_node(s); if n.kind == "computed" { __trap("computed signal is read-only; use .get()", line); } n }
+fn __writable(s: &V, line: i64) -> &Rc<Node> { let n = __as_node(s); if n.kind == Kind::Computed { __trap("computed signal is read-only; use .get()", line); } n }
 fn __Signal_set(s: &V, x: V, line: i64) {
     let n = __writable(s, line);
-    let same = match (&*n.value.borrow(), &x) {
-        (V::Float(a), V::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
-        (a @ (V::Int(_) | V::Bool(_) | V::Str(_) | V::Null), b) => __eq(a, b),
-        _ => false,
-    };
+    let same = __same(&x, &n.value.borrow());
     *n.value.borrow_mut() = x;
-    if !same { __changed(n); __settle(); }
+    if same { return; }
+    n.version.set(n.version.get() + 1);
+    __ui(|u| u.clock += 1);
+    for reader in n.subs.borrow().values() { __tell(reader); }
+    __settle();
 }
 fn __Signal_update(s: &V, f: &V, line: i64) { let now = __writable(s, line).value.borrow().clone(); __Signal_set(s, __call_value(f, &mut [now]), line); }
-/// Computed values that have read n are computed again, effects run again.
-fn __changed(n: &Rc<Node>) {
-    let subs: Vec<Rc<Node>> = n.subs.borrow().iter().filter_map(|s| s.upgrade()).collect();
-    for s in subs {
-        if s.stopped.get() || s.dirty.replace(true) { continue; }
-        if s.kind == "computed" { __changed(&s); } else { __ui(|u| u.waiting.push(s)); }
-    }
+/// Runs an effect for the first time, or when something that it has read has another value.
+fn __update(e: &Rc<Node>) -> bool {
+    e.told.set(false);
+    if e.stopped.get() || (e.clock.get() == 0 && !__outdated(e)) { return false; }
+    e.clock.set(0);
+    __run(e);
+    true
 }
-/// Runs the effects that wait.
+/// Runs the effects that wait, and those that wait because of them.
 fn __settle() {
     if __ui(|u| u.held > 0 || u.settling || u.waiting.is_empty()) { return; }
-    __ui(|u| u.settling = true);
-    __finally(|| {
-        for round in 0.. {
-            let list = __ui(|u| std::mem::take(&mut u.waiting));
-            if list.is_empty() { break; }
-            if round == 100 { __trap("effects do not come to an end: they have run 100 times", 0); }
-            for e in list { if e.dirty.replace(false) && !e.stopped.get() { __run_node(&e); } }
+    let turn = __ui(|u| { u.settling = true; u.turn += 1; u.turn });
+    __finally(|| while let Some((_, e)) = __ui(|u| u.waiting.pop_first()) {
+        if e.turn.replace(turn) != turn { e.runs.set(0); }
+        if !__update(&e) { continue; }
+        e.runs.set(e.runs.get() + 1);
+        if e.runs.get() > 100 {
+            for x in __ui(|u| std::mem::take(&mut u.waiting)).into_values() { x.told.set(false); }
+            __trap("effects do not come to an end: one has run 100 times", 0);
         }
     }, || __ui(|u| u.settling = false));
 }
+/// Runs f; effects wait.
+fn __holding<T>(f: impl FnOnce() -> T) -> T { __ui(|u| u.held += 1); __finally(f, || __ui(|u| u.held -= 1)) }
+/// Runs f; the effects of what it changes wait until it has ended.
+fn __hold<T>(f: impl FnOnce() -> T) -> T { let v = __holding(f); __settle(); v }
 fn __effect(f: V) -> V {
-    let e = __node("effect", V::Null, f);
-    if __ui(|u| u.rendering == 0) { __ui(|u| u.effects.push(e.clone())); __run_node(&e); }
+    let e = __node(Kind::Effect, V::Null, f);
+    if __ui(|u| u.rendering > 0) { e.stopped.set(true); return V::Node(e); }
+    if let Some(r) = __ui(|u| u.running.clone()) { r.made.borrow_mut().push(e.clone()); }
+    __hold(|| { __update(&e); });
     V::Node(e)
 }
 fn __use_effect(f: V) { __effect(f); }
-fn __Effect_stop(e: &V) { let e = __as_node(e); e.stopped.set(true); __forget(e); __ui(|u| u.effects.retain(|x| !Rc::ptr_eq(x, e))); }
-fn __batch(f: &V) { __ui(|u| u.held += 1); __finally(|| { __call_value(f, &mut []); }, || __ui(|u| u.held -= 1)); __settle(); }
+fn __stop(e: &Rc<Node>) {
+    e.stopped.set(true);
+    for (s, _) in e.deps.take().list { __unfollow(&s, e); }
+    for inner in e.made.take() { __stop(&inner); }
+}
+fn __Effect_stop(e: &V) { __stop(__as_node(e)); }
+fn __batch(f: &V) { __hold(|| { __call_value(f, &mut []); }); }
 fn __untracked(f: &V) -> V { __run_for(None, || __call_value(f, &mut [])) }
 
 // ---- UI: views ----
@@ -223,9 +304,25 @@ fn __scoped(scope: &str, css: &str, children: &Arr) -> V {
 }
 
 // ---- UI: routes ----
-fn __route_path() -> String { __ui(|u| u.path.clone()).or_else(|| std::env::var("HATTELE_PATH").ok().filter(|p| !p.is_empty())).unwrap_or_else(|| "/".to_string()) }
+/// The signal with the path of the app; () as long as nobody has asked for it.
+fn __where() -> V {
+    if let Some(n) = __ui(|u| u.place.clone()) { return V::Node(n); }
+    let n = __node(Kind::Signal, V::Null, V::Null);
+    __ui(|u| u.place = Some(n.clone()));
+    V::Node(n)
+}
 fn __absolute(to: &str) -> String { if to.starts_with('/') { to.to_string() } else { format!("/{}", to) } }
-fn __navigate(to: &str) { let to = __absolute(to); __ui(|u| u.path = Some(to)); }
+fn __route_path() -> String {
+    let at = __where();
+    if __same(&__Signal_peek(&at), &V::Null) { *__as_node(&at).value.borrow_mut() = V::Str(__absolute(&std::env::var("HATTELE_PATH").unwrap_or_default())); }
+    __disp(&__Signal_get(&at))
+}
+/// What comes after a "#" is a place in the page, unless that is where the path is.
+fn __navigate(to: &str) {
+    let to = __absolute(to);
+    let path = if __ui(|u| u.hash) { &to[..] } else { to.split('#').next().unwrap_or("/") };
+    __Signal_set(&__where(), __strv(path), 0);
+}
 fn __router_mode(mode: &str) { __ui(|u| u.hash = mode == "hash"); }
 fn __link(to: &str, attrs: &Dict, children: &Arr, line: i64) -> V {
     let mut m = __attrs(&attrs.borrow(), line);
@@ -243,7 +340,7 @@ fn __match_route(pattern: &str, path: &str) -> Option<V> {
     if if rest { have.len() < want.len() } else { have.len() != want.len() } { return None; }
     let set = |k: &str, v: String| { __as_dict(&params).borrow_mut().put(__strv(k), V::Str(v)); };
     for (w, h) in want.iter().zip(&have) {
-        if let Some(name) = w.strip_prefix(':') { set(name, __unescape_url(h)); } else if w != "*" && w != h { return None; }
+        if let Some(name) = w.strip_prefix(':') { set(name, __unescape_url(h)); } else if w != "*" && w != h && *w != __unescape_url(h) { return None; }
     }
     if rest { set("*", have[want.len()..].iter().map(|h| __unescape_url(h)).collect::<Vec<String>>().join("/")); }
     Some(params)
@@ -257,6 +354,7 @@ fn __router(routes: &Arr) -> V {
             if let Some(params) = __match_route(&pattern, &path) { return __call_value(&__record_part(&r, 1), &mut [params]); }
         }
     }
+    __ui(|u| u.lost = true);
     __element("div", &__pairs(&[("class", "ht-not-found")]), "", &__escape(&format!("404: {}", path)))
 }
 
@@ -276,81 +374,87 @@ fn __Query_error(q: &V) -> V { __Signal_get(&__record_part(q, 2)) }
 fn __Query_reload(q: &V) {
     if __ui(|u| u.rendering > 0) { return; }
     let text = |i: usize| __disp(&__record_part(q, i));
-    let set = |i: usize, v: V| __Signal_set(&__record_part(q, i), v, 0);
-    let (method, mut url) = (text(3).to_uppercase(), text(4));
-    let done = if url.starts_with("http://") || url.starts_with("https://") { Ok(()) } else {
+    let (method, mut url, body) = (text(3).to_uppercase(), text(4), text(5));
+    let lower = url.to_ascii_lowercase();
+    let whole = if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) { Err(format!("invalid HTTP method {}", __quote(&method))) } else if lower.starts_with("http://") || lower.starts_with("https://") { Ok(()) } else {
         match std::env::var("HATTELE_BASE_URL") {
             Ok(base) if !base.is_empty() => { url = format!("{}{}", base.trim_end_matches('/'), __absolute(&url)); Ok(()) }
             _ => Err(format!("query: relative URL {} needs an absolute URL or HATTELE_BASE_URL outside the browser", __quote(&url))),
         }
     };
-    let body = text(5);
-    let answer = done.and_then(|_| {
-        if method == "GET" || method == "HEAD" { return __curl(&["-f"], &url, ""); }
-        __curl_send(&["-f", "-X", &method], &url, "text/plain; charset=utf-8", &body)
+    let answer = whole.and_then(|_| match &method[..] {
+        "GET" => __curl(&["-f"], &url, ""),
+        "HEAD" => __curl(&["-f", "-I"], &url, "").map(|_| String::new()),
+        _ => __curl_send(&["-f", "-X", &method], &url, "text/plain; charset=utf-8", &body),
     }).map(V::Str).and_then(|t| {
         if !__truthy(&__record_part(q, 6)) { return Ok(t); }
         let v = __json_parse(__as_text(&t));
         if __is_var(&v, "Ok") { Ok(__variant_arg0(&v)) } else { Err(__disp(&__variant_arg0(&v))) }
     });
-    match answer {
+    let set = |i: usize, v: V| __Signal_set(&__record_part(q, i), v, 0);
+    __hold(|| match answer {
         Ok(v) => { set(2, __strv("")); set(1, v); set(0, __strv("ok")); }
         Err(e) => { set(2, V::Str(e)); set(0, __strv("error")); }
-    }
+    });
 }
+/// The HTML of an app. It is made once: no effects run and no queries ask, and what the app changes on the way counts afterwards.
 fn __render_to_string(f: &V) -> String {
-    let path = __ui(|u| { u.held += 1; u.rendering += 1; u.path.clone() });
-    let html = __finally(|| __run_for(None, || __html_of(&__call_value(f, &mut []))), || __ui(|u| { u.held -= 1; u.rendering -= 1; u.path = path; }));
-    __settle();
-    html
+    let (at, path) = (__where(), __Signal_peek(&__where()));
+    __hold(|| {
+        __ui(|u| u.rendering += 1);
+        __finally(|| __run_for(None, || __html_of(&__call_value(f, &mut []))), || { __ui(|u| u.rendering -= 1); __Signal_set(&at, path, 0); })
+    })
 }
 /// There is no page to put the app into: it is what a server that renders pages will show.
 fn __mount(_selector: &str, f: V) { __ui(|u| u.root = Some(f)); }
 fn __hydrate(selector: &str, f: V) { __mount(selector, f); }
 
 // ---- UI: a server for the pages of the app ----
-/// What the app shows for a path.
-fn __page(path: &str) -> String {
-    match __ui(|u| { u.path = Some(__absolute(path)); u.root.clone() }) { Some(f) => __render_to_string(&f), None => String::new() }
+/// What the app shows for a path, and the status: 404 where it has no route.
+fn __page(path: &str) -> (i64, String) {
+    let (at, before, root) = (__where(), __Signal_peek(&__where()), __ui(|u| { u.lost = false; u.root.clone() }));
+    __hold(|| {
+        __Signal_set(&at, V::Str(__absolute(path)), 0);
+        let html = __finally(|| root.map_or_else(String::new, |f| __render_to_string(&f)), || __Signal_set(&at, before, 0));
+        (if __ui(|u| u.lost) { 404 } else { 200 }, html)
+    })
 }
-/// A file next to the program that a page may ask for. What the server is made of is none.
-fn __page_file(dir: &std::path::Path, path: &str) -> Option<Vec<u8>> {
-    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+/// A file next to the program that a page may ask for: nothing hidden, and nothing that the server itself is made of.
+fn __page_file(dir: &std::path::Path, own: &str, path: &str) -> Option<Vec<u8>> {
+    let parts: Vec<&str> = path.split(['/', '\\']).collect();
     let name = parts.last()?.to_lowercase();
-    if parts.iter().any(|p| p.starts_with('.') || p.contains([':', '\0'])) || name == "server.mjs" || name == "index.html" || name.ends_with(".ht") { return None; }
+    if ["", own, "server.mjs", "index.html"].contains(&&name[..]) || name.ends_with(".ht") { return None; }
+    // Windows drops a dot or a space at the end of a name, and ":" leads to other streams of a file.
+    if parts.iter().any(|p| p.starts_with('.') || p.contains([':', '\0']) || p.ends_with(['.', ' '])) { return None; }
     let file = parts.iter().fold(dir.to_path_buf(), |d, p| d.join(p));
-    if std::env::current_exe().map_or(false, |own| own == file) || !file.is_file() { return None; }
-    std::fs::read(file).ok()
+    if file.is_file() { std::fs::read(file).ok() } else { None }
 }
+/// Answers like the server that src/pages.ts makes for Node and Bun.
 fn __serve_pages(port: i64, title: &str) {
     let args: Vec<String> = std::env::args().collect();
-    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let port = arg("--port").or_else(|| std::env::var("PORT").ok()).and_then(|p| p.parse::<i64>().ok()).unwrap_or(port);
-    let host = arg("--host").unwrap_or_else(|| "127.0.0.1".to_string());
-    let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
-    let listener = match __port(port).and_then(|p| TcpListener::bind((host.as_str(), p)).map_err(|e| e.to_string())) {
-        Ok(l) => l,
-        Err(e) => { __err_write(&format!("hattele ssr server: cannot bind {}:{}: {}\n", host, port, e)); std::process::exit(1) }
-    };
-    __out_write(&format!("hattele ssr server listening on http://{}:{}\n", host, listener.local_addr().map_or(port, |a| a.port() as i64)));
+    let given = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned().filter(|v| !v.is_empty());
+    let host = given("--host").unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = given("--port").or_else(|| std::env::var("PORT").ok().filter(|p| !p.is_empty())).unwrap_or_else(|| port.to_string());
+    let number = port.parse::<u16>().map_err(|_| format!("port {} is not between 0 and 65535", port));
+    let listener = number.and_then(|p| TcpListener::bind((host.as_str(), p)).map_err(|e| e.to_string())).unwrap_or_else(|e| {
+        __err_write(&format!("hattele ssr server: cannot bind {}:{}: {}\n", host, port, e));
+        std::process::exit(1)
+    });
+    __out_write(&format!("hattele ssr server listening on http://{}:{}\n", host, listener.local_addr().map_or(port, |a| a.port().to_string())));
+    let program = std::env::current_exe().unwrap_or_default();
+    let own = program.file_name().map_or_else(String::new, |n| n.to_string_lossy().to_lowercase());
+    let dir = program.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let code = std::fs::read(dir.join("app.mjs")).unwrap_or_default();
+    let head = format!("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n</head>\n<body>\n<div id=\"app\">", __escape(title));
+    let tail = "</div>\n<script type=\"module\" src=\"/app.mjs\"></script>\n</body>\n</html>\n";
     let fresh = [("cache-control".to_string(), "no-store".to_string())];
     __http_serve(listener, |q| {
         let path = __unescape_url(&q.path);
+        if path == "/app.mjs" { return __http_answer(q, 200, __content_type(&path), &fresh, &code); }
+        if let Some(data) = __page_file(&dir, &own, &path) { return __http_answer(q, 200, __content_type(&path), &[], &data); }
         if path == "/favicon.ico" { return __http_answer(q, 204, "text/plain", &[], b""); }
-        if path == "/app.mjs" {
-            return match std::fs::read(dir.join("app.mjs")) {
-                Ok(code) => __http_answer(q, 200, __content_type("app.mjs"), &fresh, &code),
-                Err(_) => __http_answer(q, 404, __content_type(".txt"), &[], b"app.mjs not found"),
-            };
-        }
-        if let Some(data) = __page_file(&dir, &path) { return __http_answer(q, 200, __content_type(&path), &[], &data); }
         let target = if q.query.is_empty() { q.path.clone() } else { format!("{}?{}", q.path, q.query) };
-        match __guarded(1, || __page(&target)) {
-            Ok(html) => {
-                let head = format!("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n</head>\n<body>\n<div id=\"app\">", __escape(title));
-                __http_answer(q, 200, __content_type(".html"), &fresh, [&head, &html, "</div>\n<script type=\"module\" src=\"/app.mjs\"></script>\n</body>\n</html>\n"].concat().as_bytes())
-            }
-            Err(e) => __http_answer(q, 500, "text/plain", &[], format!("internal error: {}", e).as_bytes()),
-        }
+        let (status, html) = __guarded(1, || __page(&target)).unwrap_or_else(|e| { __err_write(&format!("error in the page: {}\n", e)); (500, String::new()) });
+        __http_answer(q, status, __content_type(".html"), &fresh, [&head, &html, tail].concat().as_bytes())
     });
 }

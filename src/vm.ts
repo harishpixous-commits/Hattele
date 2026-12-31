@@ -1,5 +1,5 @@
 // Hattele stack VM — executes compiler bytecode with frame arrays (no env objects),
-// built-ins shared with the JavaScript backend (common.ts, host.ts), checked arithmetic (debug) / wrapping
+// built-ins shared with the JavaScript backend (common.ts, host.ts, ui.ts), checked arithmetic (debug) / wrapping
 // (release), closure cells, and runtime contract checks in debug builds.
 
 import { OP, type Bundle, type CompiledFn, I64_MIN, I64_MAX } from "./compiler.ts";
@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import * as childProcess from "node:child_process";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { INT_RANGES } from "./checker.ts";
-import { HtRuntime } from "./ht-runtime.ts";
+import { closureArgs } from "./types.ts";
 
 /** Why a program has stopped, and where. */
 export class VmTrap extends Error {
@@ -48,9 +48,6 @@ interface Frame {
 /** The text of a value. */
 export const toDisplay = common.__disp;
 const eqVal = common.__eq;
-/** Shared built-ins whose last argument is a closure. */
-const TAKES_CLOSURE = new Set(["Vec_map", "Vec_filter", "Vec_retain", "Vec_fold", "Vec_reduce", "Vec_find", "Vec_any", "Vec_all", "Vec_min_by", "Vec_max_by", "Vec_sort_by", "Vec_sort_by_key",
-  "Option_unwrap_or_else", "Option_map", "Option_and_then", "Result_unwrap_or_else", "Result_map", "Result_and_then"].map((x) => "__" + x));
 /** The bytes that a shared built-in takes for the program, or gives back when negative. */
 const COST: Record<string, (args: any[]) => number> = {
   __Vec_push: () => 16,
@@ -64,9 +61,9 @@ const COST: Record<string, (args: any[]) => number> = {
 const COUNTS: Record<string, (vm: VM, cost: number) => void> = {
   __arena_reset: (vm, cost) => { vm._arenaFreedBytes -= cost; }, __pool_put: (vm) => { vm._poolPutCount++; }, __pool_get: (vm, cost) => { if (!cost) vm._poolReuseCount++; },
 };
-interface Shared { run: (...args: any[]) => any; cost?: (args: any[]) => number; count?: (vm: VM, cost: number) => void; closure: boolean }
+interface Shared { run: (...args: any[]) => any; cost?: (args: any[]) => number; count?: (vm: VM, cost: number) => void; closures: number[] | undefined }
 /** The built-ins of common.ts as the VM calls them. */
-const SHARED = new Map<string, Shared>(Object.keys(common).map((name) => [name, { run: common[name], cost: COST[name], count: COUNTS[name], closure: TAKES_CLOSURE.has(name) }]));
+const SHARED = new Map<string, Shared>(Object.keys(common).map((name) => [name, { run: common[name], cost: COST[name], count: COUNTS[name], closures: closureArgs(name) }]));
 export function makeVariant(name: string, a: any[]): any {
   return { $v: name, a };
 }
@@ -281,11 +278,9 @@ export class VM {
   private _deadline = 0;
   release: boolean;
   maxSteps: number;
-  private ht: HtRuntime;
   private _host?: Record<string, (...args: any[]) => any>;
 
   constructor(public bundle: Bundle, public opts: RunOptions = {}) {
-    this.ht = new HtRuntime(this);
     this.release = opts.release ?? !!bundle.release;
     this.maxSteps = opts.maxSteps ?? Infinity;
     this._profile = !!opts.profile;
@@ -321,7 +316,7 @@ export class VM {
     }
   }
 
-  /** The built-ins of host.ts with the rights of this program. */
+  /** The built-ins of host.ts and ui.ts with the rights of this program. */
   get host() {
     const { denyNet: NET, denyFs: FS, denyFsWrite: FS_WRITE, denyExec: EXEC } = this.opts, denied: Record<string, unknown> = { NET, FS, FS_WRITE, EXEC };
     return this._host ??= hostFunctions({
@@ -1034,41 +1029,6 @@ export class VM {
       case "exit": throw new ExitSignal(typeof args[0] === "number" ? Math.trunc(args[0]) : 0);
       case "dom_mount": case "dom_set": case "dom_text": case "dom_value": case "dom_attr": case "dom_on": case "dom_remove": case "dom_append": case "web_fetch":
         return this.trap(name + "() requires a web/browser target (build with --target web or run hattele dev; use render_to_string for server-side HTML)", fn, ip);
-      case "signal": return this.ht.signal(args[0]);
-      case "state": return this.ht.state(args[0]);
-      case "computed": return this.ht.computed(args[0]);
-      case "effect": return this.ht.effect(args[0]);
-      case "use_effect": return this.ht.useEffect(args[0]);
-      case "batch": return this.ht.batch(args[0]);
-      case "untracked": return this.ht.untracked(args[0]);
-      case "el": return this.ht.el(args[0], args[1], args[2]);
-      case "text": return this.ht.text(args[0]);
-      case "fragment": return this.ht.fragment(args[0]);
-      case "when": return this.ht.when(args[0], args[1]);
-      case "on": return this.ht.on(args[0], args[1], args[2]);
-      case "each": return this.ht.each(args[0], args[1]);
-      case "each_keyed": return this.ht.eachKeyed(args[0], args[1], args[2]);
-      case "field": return this.ht.field(args[0], args[1]);
-      case "number_field": return this.ht.numberField(args[0], args[1]);
-      case "checkbox": return this.ht.checkbox(args[0], args[1]);
-      case "select_field": return this.ht.selectField(args[0], args[1], args[2]);
-      case "ev_value": return this.ht.evValue(args[0]);
-      case "ev_checked": return this.ht.evChecked(args[0]);
-      case "ev_key": return this.ht.evKey(args[0]);
-      case "ev_target": return this.ht.evTarget(args[0]);
-      case "ev_prevent": return this.ht.evPrevent(args[0]);
-      case "style": return this.ht.style(args[0]);
-      case "scoped": return this.ht.scoped(args[0], args[1], args[2]);
-      case "route": return this.ht.route(args[0], args[1]);
-      case "router": return this.ht.router(args[0]);
-      case "link": return this.ht.link(args[0], args[1], args[2]);
-      case "navigate": return this.ht.navigate(args[0]);
-      case "route_path": return this.ht.routePath();
-      case "router_mode": return this.ht.routerMode(args[0]);
-      case "query_fetch": return this.ht.queryFetch(args[0], args[1], args[2]);
-      case "query_json": return this.ht.queryJson(args[0]);
-      case "mount": case "hydrate": return null; // there is no page here: render_to_string shows the app
-      case "render_to_string": return this.ht.renderToString(args[0]);
       case "channel_new": return { $t: "Chan", $ref: 1, ...makeChanShared() };
       case "chan_send": {
         const c = args[0];
@@ -1144,18 +1104,19 @@ export class VM {
       default: {
         const run = this.host["__" + name];
         if (!run) return this.trap(`unknown native \`${name}\``, fn, ip);
+        this.closures(closureArgs("__" + name), args);
         try { return run(...args); } catch (e) { return this.failed(e, fn, ip); }
       }
     }
   }
 
-  /** A method that only the value tells: of a type of the program, of a signal or query, or a built-in one. */
+  /** A method that only the value tells: of a type of the program, or a built-in one. */
   callMethod(v: any, name: string, args: any[], fn: CompiledFn, ip: number): any {
-    if (typeof v?.$ht === "string") return v[name](...args);
     const idx = v?.$t !== undefined ? this.bundle.methods[`${v.$t}::${name}`] : undefined;
     if (idx !== undefined) return { __callFn: idx, __args: [v, ...args], __upvals: [] };
-    const shared = methodFn(common.__kind(v), name);
-    return shared ? this.callShared(shared, [v, ...args], fn, ip) : this.trap(`no method \`${name}\` found for value of type ${vmTypeName(v)}`, fn, ip);
+    const own = methodFn(common.__kind(v), name);
+    if (!own) return this.trap(`no method \`${name}\` found for value of type ${vmTypeName(v)}`, fn, ip);
+    return own in common ? this.callShared(own, [v, ...args], fn, ip) : this.callNative(own.slice(2), [v, ...args], fn, ip);
   }
 
   /** A built-in of src/common.ts; the program pays for the memory that it asks for. */
@@ -1166,7 +1127,7 @@ export class VM {
       if (cost > 0) this._alloc(cost, fn, ip); else if (cost < 0) this._free(-cost);
       s.count?.(this, cost);
     } else s.count?.(this, 0);
-    if (s.closure) { const f = args.pop(); args.push((...xs: any[]) => this.invokeCallable(f, xs)); }
+    this.closures(s.closures, args);
     try {
       switch (args.length) {
         case 1: return s.run(args[0]);
@@ -1174,6 +1135,10 @@ export class VM {
         default: return s.run(...args);
       }
     } catch (e) { return this.failed(e, fn, ip); }
+  }
+  /** A built-in can call the arguments that are closures of the program. */
+  private closures(at: number[] | undefined, args: any[]) {
+    if (at) for (const i of at) { const f = args[i]; args[i] = (...xs: any[]) => this.invokeCallable(f, xs); }
   }
   /** What a built-in throws stops the program like any other trap. */
   private failed(e: any, fn: CompiledFn, ip: number): never {
@@ -1217,7 +1182,7 @@ export function wrapToBits(n: number | bigint, typeName: string): number {
 }
 
 /** Changes whenever the bytecode does. */
-const BUNDLE_FORMAT = 3;
+const BUNDLE_FORMAT = 4;
 export function serializeBundle(bundle: Bundle): string {
   // JSON has no text for infinities, NaN and -0
   const pack = (v: any) => typeof v === "number" && (!Number.isFinite(v) || Object.is(v, -0)) ? { $n: Object.is(v, -0) ? "-0" : String(v) } : v;

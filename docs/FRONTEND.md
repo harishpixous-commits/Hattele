@@ -62,8 +62,8 @@ Angular needed. The whole demo is `examples/ui_framework.ht`:
 hattele dev examples/ui_framework.ht                  # SSR + hydration + live reload on :3000
 hattele build examples/ui_framework.ht --target web -o ui_framework.html  # single file
 hattele build examples/ui_framework.ht --target web --ssr -o dist         # app.mjs + index.html + server.mjs
-bun dist/server.mjs --port 3000                      # production SSR + static assets
-hattele build examples/ui_framework.ht --target web --ssr --aot -o dist   # app.mjs + index.html + native server (no Bun)
+node dist/server.mjs --port 3000                      # production SSR + static assets, with Node or Bun
+hattele build examples/ui_framework.ht --target web --ssr --aot -o dist   # app.mjs + index.html + native server
 dist/server --port 3000                              # production SSR + static assets, single binary
 ```
 
@@ -91,60 +91,70 @@ What is builtin:
 
 - **Signals & scheduling:** `signal(init)` / `state(init)` (`Signal<T>` with
   `.get/.peek/.set/.update`), `computed(|| ...)`, `effect(|| ...)`,
-  `use_effect(|| ...)` (hook-scoped, auto-stopped), `batch(|| ...)`,
-  `untracked(|| ...)`. Updates are batched into microtasks; only the DOM nodes
-  whose text/attributes changed are patched.
+  `use_effect(|| ...)`, `batch(|| ...)`, `untracked(|| ...)`. An effect runs
+  before the `set` that changes its signal returns, in the order in which the
+  effects were made; inside `batch` it waits for the end. The page is drawn
+  again once, after the handler that has changed something, and only what is
+  different changes in the DOM.
 - **Components & views:** plain Hattele functions return `View`; `el(tag, attrs,
   Vec<View>)`, `text(s)`, `fragment(...)`, `when(cond, || view)`,
   `on(view, event, |e| ...)`, `each(items, |x| view)`, and
-  `each_keyed(items, |x| key, |x| view)`. Keyed lists reconcile by key: reorder,
-  insert and remove reuse the existing DOM nodes (verified by marker identity in
-  the test suite).
+  `each_keyed(items, |x| key, |x| view)`. Rows of a keyed list keep their DOM
+  nodes, their `state` and the focus when the list is sorted, grows or shrinks,
+  and as few nodes as possible move.
+- **What a component keeps:** `state`, `use_effect` and queries belong to the
+  place where the call stands: the calls that lead there, the key of a row, the
+  route. They may stand behind an `if` or in a loop. When a drawing does not come
+  to a place any more, its state is gone, its effects have ended, and the answer
+  to its query is ignored.
 - **Forms:** `field(sigStr, attrs)`, `number_field(sigI64, attrs)`,
   `checkbox(sigBool, attrs)`, `select_field(sigStr, options, attrs)` bind two-way
   to signals; `ev_value(e)`, `ev_checked(e)`, `ev_key(e)`, `ev_target(e)`,
-  `ev_prevent(e)` read/mutate events. Hook values can be kept in `state(...)`
-  before the router so they survive route changes.
+  `ev_prevent(e)` read/mutate events. A half typed number, like a single `-`,
+  changes nothing yet. `state(...)` above the router survives a change of the
+  route.
 - **Routing:** `route("/users/:id", |params| view)` (params include `:param`
   segments and query values in `Map<str, str>`), `router(vec![...])` (use
-  `"*"` as a catch-all), `link(to, attrs, children)`, `navigate(to)`,
-  `route_path()`, `router_mode("auto"|"history"|"hash")`. Auto mode uses history
-  pushState on HTTP and hashes on `file://`.
+  `"*"` as a catch-all; without one the page says 404, and so does the status of
+  the server), `link(to, attrs, children)`, `navigate(to)` (`/docs#intro` scrolls
+  to that element), `route_path()`, `router_mode("auto"|"history"|"hash")`. Auto
+  mode uses history pushState on HTTP and hashes on `file://`.
 - **Scoped CSS:** `style(css)` and `scoped(scope, css, children)`; selectors are
   rewritten under `.ht-<scope>` (`:self` targets the wrapper), so component
   styles cannot leak.
 - **Async data:** `query_json(url)` / `query_fetch(method, url, body)` return
   `Query<T>` with `.state()` (`"loading"`, `"ok"`, `"error"`), `.data()`,
-  `.error()`, `.reload()`. On the server they start in `loading` and skip
-  network I/O; the browser hydrates, fetches, and re-renders.
+  `.error()`, `.reload()`. On the server they stay in `loading` and ask nobody;
+  the browser takes over the page, fetches, and draws it again.
 - **SSR + hydration:** `render_to_string(|| app)` renders markup on any backend
   (including the JS/SSR server); `hydrate("#app", || app)` reuses matching SSR
   DOM on the client, and `mount("#app", || app)` does a fresh client render.
   `hattele build --target web --ssr -o dist` writes `app.mjs`, `index.html` and
-  `server.mjs`; the Bun server serves `/app.mjs`, sibling static assets (e.g.
-  `ui_data.json`) and SSR HTML for every route. Add `--aot` to emit a native
-  `server` (`server.exe` on Windows) instead of `server.mjs`: it renders SSR in
-  the same directory with the Rust AOT runtime, needs no Bun at runtime, and
-  takes `--port`/`--host` (or `PORT`).
-- **Live reload:** `hattele dev app.ht` compiles and imports the app, serves SSR
-  HTML for every route, watches the source, rebuilds on change and notifies
-  browsers over SSE (`/__hattele/reload`, `event: reload`) so the page reloads.
-  `--no-ssr` serves a client-only shell; `--port`/`--host` control binding.
+  `server.mjs`, which runs with Node or Bun and needs no package. With `--aot`
+  there is a native `server` (`server.exe` on Windows) in its place, which needs
+  neither. Both take `--port`/`--host` (or `PORT`) and answer alike: every path
+  with the HTML of the app (404 without a route, 500 when the app fails; the error
+  is in the log), `/app.mjs`, and the files next to it (e.g. `ui_data.json`) with
+  their type. Hidden files, `.ht` files and the server itself are not given away.
+- **Live reload:** `hattele dev app.ht` is the same server, which watches the
+  source and its modules, builds again on a change and tells the browsers over
+  SSE (`/__hattele/reload`, `event: reload`). While the program does not compile,
+  or has a failed obligation, the last good one stays. `--no-ssr` serves a
+  client-only shell; `--port`/`--host` control binding.
 
 `Signal`, `Query`, `Effect`, `View` and `Route` are Copy types in the checker, so
-passing them to component functions does not move them. The framework runs on
-every backend: the web/JS backend adds live DOM reactivity and hydration; the
-VM, JS-native, Rust AOT and WASM backends have no page: `render_to_string(|| app)`
-gives the HTML, `mount` and `hydrate` only name the app that the page server shows,
-`use_effect` is skipped while rendering, and `navigate(to)` sets the route
-path (until then `route_path()` is `HATTELE_PATH` or `/`). Outside rendering on the
-VM and AOT, `query_fetch`/`query_json` fetch synchronously with `curl` (absolute
-URL, or relative with `HATTELE_BASE_URL`; HTTP errors set `"error"`); inside
-`render_to_string` they stay in `loading` and skip network
-I/O, like the web SSR server. Browser DOM builtins (`dom_*`, `web_fetch`, DOM
-event handlers) still need a browser and trap with guidance on other backends.
-The SSR build and `hattele dev` need Bun. See `test/framework.test.ts` for the
-real-browser checks and the VM/AOT headless tests.
+passing them to component functions does not move them. Signals and views follow
+the same rules on every backend (`src/ui.ts` for the VM and JavaScript,
+`src/native/ui.rs` for native code, compared by random programs in the tests).
+Without a browser there is no page: `render_to_string(|| app)` gives the HTML,
+`mount` and `hydrate` only name the app that the page server shows, `use_effect`
+is skipped while rendering, and `navigate(to)` sets the route path (until then
+`route_path()` is `HATTELE_PATH` or `/`). Outside rendering
+`query_fetch`/`query_json` then ask with `curl` (an absolute URL, or a relative
+one with `HATTELE_BASE_URL`; HTTP errors set `"error"`). The low-level builtins
+(`dom_*`, `web_fetch`) need a browser and trap with guidance elsewhere. See
+`test/page.test.ts` and `test/framework.test.ts`: random pages in a real browser,
+and the page servers of Node, Bun and native code asked the same questions.
 
 ## Hattele as backend for React / Angular / Vue SPAs
 

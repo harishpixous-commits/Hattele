@@ -10,6 +10,7 @@ fn files(dir: str) {
     let none = |r: Result<(), str>| match r { Ok(_) => Ok(()), Err(e) => Err(e.replace(dir, "DIR")) };
     done("mkdir", none(mkdir(at("a/b"))));
     done("mkdir again", none(mkdir(at("a/b"))));
+    done("mkdir of folders that are there", mkdir(".").and_then(|_| mkdir("..")));
     done("write", none(write_file(at("a/x.txt"), "one\n")));
     done("append", none(append_file(at("a/x.txt"), "två 😀")));
     say("read", short(read_file(at("a/x.txt"))));

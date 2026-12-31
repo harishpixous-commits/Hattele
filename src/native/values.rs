@@ -72,7 +72,7 @@ fn __disp_into(out: &mut String, v: &V, debug: bool) {
             } else if !o.items.is_empty() { __list_into(out, "(", &mut o.items.iter(), ")"); } else if !o.variant { out.push_str(" {}"); }
         }
         V::Closure(_) => out.push_str("<closure>"),
-        V::Node(n) => out.push_str(if n.kind == "effect" { "<Effect>" } else { "<Signal>" }),
+        V::Node(n) => out.push_str(if n.kind == Kind::Effect { "<Effect>" } else { "<Signal>" }),
         V::Cell(c) => __disp_into(out, &c.borrow(), debug),
     }
 }

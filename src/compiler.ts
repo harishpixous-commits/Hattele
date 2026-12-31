@@ -419,10 +419,12 @@ export class Compiler {
         const idx = this.byNode.get(e._sig?.node);
         exprs([e.obj, ...e.args]);
         if (idx !== undefined) { this.callFn(e, idx, e.args.length + 1, tail); break; }
-        const shared = e._dyn || !e._on ? undefined : methodFn(e._on, e.name);
-        // without one the value tells at run time
-        this.emitU16(shared ? OP.CallShared : OP.MethodCall, sp, this.constIdx(shared ?? e.name));
-        this.byte(e.args.length + (shared ? 1 : 0), sp);
+        const own = e._dyn || !e._on ? undefined : methodFn(e._on, e.name);
+        if (own) this.builtin(own.slice(2), e.args.length + 1, sp);
+        else { // the value tells at run time
+          this.emitU16(OP.MethodCall, sp, this.constIdx(e.name));
+          this.byte(e.args.length, sp);
+        }
         if ((e._sig ?? e._dyn)?.async) this.emit(OP.MakeFuture, sp);
         break;
       }
@@ -498,7 +500,7 @@ export class Compiler {
     }
   }
 
-  /** A built-in function: of common.ts, or one that `callNative` in vm.ts runs or finds in host.ts. */
+  /** A built-in function: of common.ts, or one that `callNative` in vm.ts runs or finds in host.ts and ui.ts. */
   private builtin(name: string, argc: number, sp: any) {
     const shared = `__${name}` in common;
     this.emitU16(shared ? OP.CallShared : OP.CallNative, sp, this.constIdx(shared ? `__${name}` : name));

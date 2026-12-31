@@ -7,8 +7,22 @@
 // __sqliteNode` or null, `__ffi()` for the module bun:ffi, `__denied(kind)` and `__errWrite(text)`.
 
 import { common } from "./common.ts";
+import { UI } from "./ui.ts";
 
-export const HOST = String.raw`
+/** What a file is, by the end of its name; `__content_type` in src/native/server.rs says the same. */
+export const FILE_TYPES: Record<string, string> = {
+  html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8",
+  js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json",
+  map: "application/json", webmanifest: "application/manifest+json", wasm: "application/wasm",
+  txt: "text/plain; charset=utf-8", md: "text/markdown; charset=utf-8", csv: "text/csv; charset=utf-8",
+  xml: "application/xml", pdf: "application/pdf", zip: "application/zip", svg: "image/svg+xml", png: "image/png",
+  jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif",
+  ico: "image/x-icon", woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf", mp3: "audio/mpeg",
+  wav: "audio/wav", ogg: "audio/ogg", mp4: "video/mp4", webm: "video/webm",
+};
+
+export const HOST = `
+const __TYPES = new Map(${JSON.stringify(Object.entries(FILE_TYPES))});` + String.raw`
 const __RIGHTS = { NET: "network access", FS: "filesystem access", FS_WRITE: "filesystem writes", EXEC: "process execution" };
 /** Fails when the program was started without this right. */
 function __allow(kind) {
@@ -169,13 +183,13 @@ function __append_file(path, text) { return __onFile("FS_WRITE", path, () => __f
 function __path_exists(path) { return !__denied("FS") && !!__fs && __fs.existsSync(path); }
 function __is_dir(path) { return __path_exists(path) && __fs.statSync(path).isDirectory(); }
 function __list_dir(path) { return __onFile("FS", path, () => __fs.readdirSync(path).sort(__cmpStr)); }
-function __mkdir(path) { return __onFile("FS_WRITE", path, () => void __fs.mkdirSync(path, { recursive: true })); }
+/** A folder that is there already is fine. It is asked for because Bun on Windows fails at one like "..". */
+function __mkdir(path) { return __onFile("FS_WRITE", path, () => { if (!__is_dir(path)) __fs.mkdirSync(path, { recursive: true }); }); }
 function __remove_file(path) { return __onFile("FS_WRITE", path, () => __fs.unlinkSync(path)); }
-const __TYPES = { __proto__: null, html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json", svg: "image/svg+xml", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", ico: "image/x-icon", txt: "text/plain; charset=utf-8", woff2: "font/woff2" };
 function __file_response(path) {
   if (__denied("FS")) return __respond(403, "capability denied: filesystem access blocked");
   const text = __read_file(path);
-  return text.$v === "Ok" ? __response(200, text.a[0], __TYPES[path.slice(path.lastIndexOf(".") + 1).toLowerCase()] ?? "application/octet-stream") : __respond(404, "not found: " + path);
+  return text.$v === "Ok" ? __response(200, text.a[0], __TYPES.get(path.slice(path.lastIndexOf(".") + 1).toLowerCase()) ?? "application/octet-stream") : __respond(404, "not found: " + path);
 }
 /** The file below dir, or its index.html: the page then finds out what to show for this path. */
 function __static_response(dir, path) {
@@ -768,14 +782,14 @@ function __my_exec_p(my, sql, params) { return __my_exec(my, __myInterpolate(sql
 function __my_close(my) { try { __mySendPacket(my, 0, new Uint8Array([0x01])); } catch (e) {} __close(my); return null; }
 `;
 
-/** What the text above needs from its host. */
+/** What the texts of host.ts and ui.ts need from their host. */
 export interface Machine { __proc: any; __fs: any; __crypto: any; __zlib: any; __cp: any; __sqlite: any; __sqliteNode: any; __ffi: () => any; __denied: (kind: string) => boolean; __errWrite: (text: string) => void }
 type Functions = Record<string, (...args: any[]) => any>;
 const NEEDS = ["__proc", "__fs", "__crypto", "__zlib", "__cp", "__sqlite", "__sqliteNode", "__ffi", "__denied", "__errWrite"] as const;
 let make: ((...args: any[]) => Functions) | undefined;
-/** The functions of the text above by name, for one machine. */
+/** The functions of both texts by name, for one machine. */
 export function hostFunctions(machine: Machine): Functions {
-  const shared = Object.keys(common);
-  make ??= new Function(...NEEDS, ...shared, `${HOST}\nreturn { ${[...HOST.matchAll(/^function (\w+)/gm)].map((m) => m[1]).join(", ")} };`) as any;
+  const shared = Object.keys(common), text = HOST + UI;
+  make ??= new Function(...NEEDS, ...shared, `${text}\nreturn { ${[...text.matchAll(/^function (\w+)/gm)].map((m) => m[1]).join(", ")} };`) as any;
   return make!(...NEEDS.map((n) => machine[n]), ...shared.map((n) => common[n]));
 }

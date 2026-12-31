@@ -23,20 +23,37 @@ fn __more_headers(r: &V, list: &[(&str, &str)]) -> V {
 fn __with_header(r: &V, name: &str, value: &str, line: i64) -> V { __header("with_header", name, value, line); __more_headers(r, &[(name, value)]) }
 fn __with_cors(r: &V) -> V { __more_headers(r, &[("access-control-allow-origin", "*"), ("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS"), ("access-control-allow-headers", "Content-Type, Authorization")]) }
 fn __redirect(url: &str, line: i64) -> V { __with_header(&__respond(302, ""), "Location", url, line) }
+/// What a file is, by the end of its name; FILE_TYPES in src/host.ts says the same.
 fn __content_type(p: &str) -> &'static str {
     match p.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
-        "json" => "application/json",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "wasm" => "application/wasm",
         "txt" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
         "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
         _ => "application/octet-stream",
     }
 }
@@ -146,6 +163,11 @@ fn __http_conn(stream: TcpStream, jobs: std::sync::mpsc::Sender<HttpReq>, busy: 
                 if !__http_line(&mut r, &mut end)?.is_empty() { return refuse("400 Bad Request"); }
             }
         } else if length > 0 && !__http_body(&mut r, length, &mut body) { return None; }
+        // A client may ask for the whole address, like one that asks a proxy.
+        let target = match target.find("://") {
+            Some(i) if i > 0 && target[..i].bytes().all(|b| b.is_ascii_alphabetic()) => target[i + 3..].find(['/', '?']).map_or_else(|| "/".to_string(), |j| target[i + 3 + j..].to_string()),
+            _ => target,
+        };
         let (path, query) = match target.find('?') { Some(q) => (target[..q].to_string(), target[q + 1..].to_string()), None => (target, String::new()) };
         jobs.send(HttpReq { method, path, query, headers, body, reply: tx.clone(), keep }).ok()?;
         let resp = rx.recv().ok()?;

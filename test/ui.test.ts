@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
 import { transpile } from "../src/transpiler.ts";
+import { fuzzSignals } from "./fuzz_signals.ts";
 import { checkSource, findBrowser, runSource } from "./helpers.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -81,6 +82,16 @@ describe("UI rendering builtins (HTML in Hattele)", () => {
     expect(() => runSource(`fn main() { println!("{}", ui_el("bad tag", Map::new(), vec![])); }`)).toThrow(/invalid tag/);
     expect(() => runSource(`fn main() { let mut a: Map<str, str> = Map::new(); a.insert("bad name", "x"); println!("{}", ui_el("div", a, vec![])); }`)).toThrow(/invalid attribute/);
   });
+});
+
+describe("signals in native code", () => {
+  test("random programs print what the model of fuzz_signals.ts says", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hattele-ui-signals-"));
+    try {
+      const { text, out } = fuzzSignals(77000, 25);
+      expect(buildAotRun(text, dir).replace(/\r\n/g, "\n")).toBe(out);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 300000);
 });
 
 describe("math stdlib (integer math across backends)", () => {

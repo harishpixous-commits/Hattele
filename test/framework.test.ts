@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { createServer as createHttpServer } from "node:http";
-import { createServer as createNetServer } from "node:net";
+import { connect, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compileSource } from "../src/cli.ts";
@@ -104,8 +104,8 @@ async function waitForHttp(url: string, timeoutMs = 15000): Promise<void> {
   throw new Error("server did not start: " + url);
 }
 
-async function startProcess(args: string[], cwd: string): Promise<{ child: ChildProcess; logs: () => string }> {
-  const child = spawn(process.execPath, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+async function startProcess(args: string[], cwd: string, program = process.execPath): Promise<{ child: ChildProcess; logs: () => string }> {
+  const child = spawn(program, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   child.stdout?.on("data", (d) => { out += String(d); });
   child.stderr?.on("data", (d) => { out += String(d); });
@@ -118,6 +118,51 @@ async function stopProcess(child: ChildProcess): Promise<void> {
   await sleep(250);
   if (child.exitCode === null && child.pid && process.platform === "win32") {
     try { spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { encoding: "utf8" }); } catch { /* ignore */ }
+  }
+}
+
+/** Sends one request as it stands, and gives the head and the body of the answer. */
+const ask = (port: number, line: string) => new Promise<{ status: number; head: string; body: string }>((done, failed) => {
+  const socket = connect(port, "127.0.0.1"), parts: Buffer[] = [];
+  socket.write(`${line} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n`);
+  socket.on("data", (d) => parts.push(d as Buffer)).on("error", failed).on("close", () => {
+    const all = Buffer.concat(parts).toString("latin1"), at = all.indexOf("\r\n\r\n");
+    done({ status: Number(all.split(" ")[1]), head: all.slice(0, at).toLowerCase(), body: all.slice(at + 4) });
+  });
+});
+/** Puts files next to a server of pages, and asks it for them. `lost` is the status of a path that the app does not know. */
+function filesFor(dir: string) {
+  mkdirSync(join(dir, "sub"));
+  const files = { "data.txt": "plain", "sub/x.png": "\x89PNG\xff\0", "\u0bae.csv": "a,b", "no-kind": "?", "x.constructor": "c", "secret.ht": "NOT FOR YOU", ".env": "NOT FOR YOU", "sub/.env": "NOT FOR YOU", "../outside.txt": "NOT FOR YOU" };
+  for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text, "latin1");
+}
+async function askForFiles(port: number, lost: number, code: string) {
+  const file = async (line: string, type: string, body: string, more = "") => {
+    const r = await ask(port, line);
+    expect({ line, status: r.status, body: r.body }).toEqual({ line, status: 200, body: line.startsWith("HEAD") ? "" : body });
+    for (const h of [`content-type: ${type}`, `content-length: ${body.length}`, more]) expect(r.head).toContain(h);
+  };
+  await file("GET /data.txt", "text/plain; charset=utf-8", "plain");
+  await file("GET /data.txt?x=/../y", "text/plain; charset=utf-8", "plain");
+  await file("HEAD /data.txt", "text/plain; charset=utf-8", "plain");
+  await file("GET /sub/%78.png", "image/png", "\x89PNG\xff\0");
+  await file("GET /sub%5cx.png", "image/png", "\x89PNG\xff\0");
+  await file("GET //data.txt", "text/plain; charset=utf-8", "plain");
+  await file("GET /%E0%AE%AE.csv", "text/csv; charset=utf-8", "a,b");
+  await file("GET http://some.where/data.txt", "text/plain; charset=utf-8", "plain");
+  await file("GET /no-kind", "application/octet-stream", "?");
+  await file("GET /x.constructor", "application/octet-stream", "c");
+  await file("GET /app.mjs", "text/javascript; charset=utf-8", code, "cache-control: no-store");
+  await file("HEAD /app.mjs", "text/javascript; charset=utf-8", code, "cache-control: no-store");
+  expect((await ask(port, "GET /favicon.ico")).status).toBe(204);
+  // No file, or none that is for a page to see: that is a path of the app.
+  for (const path of ["/none.txt", "/data.txt/", "/sub", "/sub/", "/secret.ht", "/SECRET.HT", "/secret.ht.", "/secret.ht%20", "/secret.ht::$DATA", "/.env", "/sub/.env", "/sub/../.env",
+    "/../outside.txt", "/%2e%2e/outside.txt", "/..%5coutside.txt", "/sub/../data.txt", "/server.mjs", "/SERVER.MJS", "/server.mjs.", "/index.html", "/a%00b", "/%ff", "/%"]) {
+    const r = await ask(port, `GET ${path}`);
+    expect({ path, status: r.status }).toEqual({ path, status: lost });
+    expect(r.head).toContain("content-type: text/html; charset=utf-8");
+    expect(r.body).toStartWith("<!doctype html>");
+    expect(r.body).not.toContain("NOT FOR YOU");
   }
 }
 
@@ -373,9 +418,12 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
 
       const appJs = await fetch(base + "/app.mjs");
       expect(appJs.status).toBe(200);
-      expect(await appJs.text()).toContain("__htHydrate");
+      expect(await appJs.text()).toContain("__hydrate");
       expect((await fetch(base + "/favicon.ico")).status).toBe(204);
       expect(logs).toContain("hattele ssr server listening");
+      filesFor(outDir);
+      await askForFiles(port, 200, readFileSync(join(outDir, "app.mjs"), "latin1")); // this app has a route for the rest
+      expect((await ask(port, `GET /${process.platform === "win32" ? "SERVER.EXE" : "server"}`)).body).toStartWith("<!doctype html>");
     } finally {
       if (srv) await stopProcess(srv);
       try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -433,7 +481,7 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
 
       const appJs = await fetch(base + "/app.mjs");
       expect(appJs.status).toBe(200);
-      expect(await appJs.text()).toContain("__htHydrate");
+      expect(await appJs.text()).toContain("__hydrate");
 
       if (findBrowser()) {
         const proxyServer = createHttpServer(async (req, res) => {
@@ -496,6 +544,55 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
     }
   }, 90000);
 
+  test("server.mjs runs on Bun and on Node: pages, files, errors and paths that nobody knows", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hattele-fw-node-")), out = join(dir, "dist"), running: ChildProcess[] = [];
+    try {
+      writeFileSync(join(dir, "app.ht"), `
+        fn item(i: int) -> str { let list = vec!["a", "b"]; list[i] }
+        fn app() -> View {
+            router(vec![
+                route("/", |p| text("home")),
+                route("/item/:n", |p| text(item(int(p.get("n").unwrap_or("0"))))),
+                route("/moved", |p| { navigate("/item/1"); text("at " + route_path()) }),
+                route("/\u0ba4\u0bae\u0bbf\u0bb4\u0bcd/:name", |p| text(p.get("name").unwrap_or("?"))),
+            ])
+        }
+        fn main() { println!("starts"); hydrate("#app", app); }`);
+      // The second build finds the folder there, by a way with "..".
+      for (let i = 0; i < 2; i++) {
+        const b = spawnSync(process.execPath, ["run", CLI, "build", join(dir, "app.ht"), "--target", "web", "--ssr", "-o", join("..", "dist")], { encoding: "utf8", cwd: mkdirSync(join(dir, "sub"), { recursive: true }) ?? join(dir, "sub") });
+        expect(b.status, b.stderr + b.stdout).toBe(0);
+      }
+      filesFor(out);
+      const code = readFileSync(join(out, "app.mjs"), "latin1");
+      for (const program of [process.execPath, "node"]) {
+        const port = await freePort();
+        const { child, logs } = await startProcess([join(out, "server.mjs"), "--port", String(port)], out, program);
+        running.push(child);
+        await waitForHttp(`http://127.0.0.1:${port}/`);
+        await askForFiles(port, 404, code);
+        const page = async (path: string) => { const r = await ask(port, `GET ${path}`); return [r.status, /<div id="app">(.*?)<\/div>\n/.exec(r.body)?.[1]]; };
+        expect(await page("/")).toEqual([200, "home"]);
+        expect(await page("/item/1?x=2")).toEqual([200, "b"]);
+        expect(await page("/item/9")).toEqual([500, ""]); // the browser draws the page itself then
+        expect(await page("/moved")).toEqual([200, "at /item/1"]);
+        expect(await page("/")).toEqual([200, "home"]);
+        expect(await page("/none?a=<b>")).toEqual([404, '<div class="ht-not-found">404: /none?a=&lt;b&gt;</div>']);
+        expect(await page("/%E0%AE%A4%E0%AE%AE%E0%AE%BF%E0%AE%B4%E0%AF%8D/%E0%AE%85")).toEqual([200, "\xe0\xae\x85"]);
+        expect(logs()).toContain("starts\nhattele ssr server listening on http://127.0.0.1:" + port);
+        expect(logs()).toContain("error in the page:");
+        // The port is taken, and one that is none.
+        for (const p of [String(port), "70000", "abc"]) {
+          const r = spawnSync(program, [join(out, "server.mjs"), "--port", p], { encoding: "utf8", timeout: 20000 });
+          expect({ p, status: r.status, said: r.stderr.startsWith(`hattele ssr server: cannot bind 127.0.0.1:${p}: `) }).toEqual({ p, status: 1, said: true });
+        }
+      }
+    } finally {
+      for (const child of running) await stopProcess(child);
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }, 90000);
+
   test("hattele dev serves SSR routes, static data and reload events on file change", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hattele-fw-dev-"));
     let srv: ChildProcess | undefined;
@@ -526,24 +623,30 @@ describe("reactive UI framework (signals, keyed lists, routing, forms, scoped CS
       const sse = await fetch(base + "/__hattele/reload", { signal: ctrl.signal });
       expect(sse.status).toBe(200);
       expect(sse.headers.get("content-type") ?? "").toContain("text/event-stream");
-      const reader = sse.body!.getReader();
-      const decoder = new TextDecoder();
-      let sseText = decoder.decode((await reader.read()).value);
-      expect(sseText).toContain("connected");
+      let told = "";
+      const reading = (async () => { const decoder = new TextDecoder(); for await (const part of sse.body as any) told += decoder.decode(part, { stream: true }); })().catch(() => { /* closed below */ });
+      const news = async (text: string) => { const end = Date.now() + 12000; while (!told.includes(text) && Date.now() < end) await sleep(20); expect(told).toContain(text); };
+      await news("connected");
+      const good = readFileSync(src, "utf8"), shows = async () => (await (await fetch(base + "/")).text()).match(/<h2>.*?<\/h2>/)?.[0];
+      const title = await shows();
+      expect(title).toBe("<h2>Signals + computed</h2>");
 
-      writeFileSync(src, readFileSync(src, "utf8") + "\n// trigger live reload\n");
-      const end = Date.now() + 12000;
-      while (!sseText.includes("event: reload") && Date.now() < end) {
-        const race = await Promise.race([
-          reader.read(),
-          sleep(500).then(() => ({ done: false, value: undefined, timeout: true as const })),
-        ]);
-        if (race.value) sseText += decoder.decode(race.value, { stream: true });
-      }
-      expect(sseText).toContain("event: reload");
-      expect(sseText).toContain('data: "2"');
+      writeFileSync(src, good + "\n// trigger live reload\n");
+      await news('event: reload\ndata: "2"');
+      // What does not compile is told, and the page stays. Then an editor puts a new file in place of the old one, with a module.
+      writeFileSync(src, good.replace("fn main()", "fn main("));
+      await news("event: compile-error");
+      expect(await shows()).toBe(title!);
+      writeFileSync(join(dir, "parts.ht"), 'fn name() -> str { "One" }\n');
+      writeFileSync(src + ".new", good.replace('text("Signals + computed")', "text(parts::name())") + "\nmod parts;\n");
+      renameSync(src + ".new", src);
+      await news('event: reload\ndata: "3"');
+      expect(await shows()).toBe("<h2>One</h2>");
+      writeFileSync(join(dir, "parts.ht"), 'fn name() -> str { "Two" }\n');
+      await news('event: reload\ndata: "4"');
+      expect(await shows()).toBe("<h2>Two</h2>");
       ctrl.abort();
-      try { await reader.cancel(); } catch { /* ignore */ }
+      await reading;
       expect(started.logs()).toContain("hattele dev: http://127.0.0.1:" + port);
     } finally {
       if (srv) await stopProcess(srv);

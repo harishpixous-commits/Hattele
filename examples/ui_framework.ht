@@ -3,7 +3,7 @@
 // Build a self-contained SPA:   hattele build examples/ui_framework.ht --target web -o ui_framework.html
 // Dev server (SSR + hydration + live reload):  hattele dev examples/ui_framework.ht
 // Production SSR bundle:        hattele build examples/ui_framework.ht --target web --ssr -o dist
-//                               bun dist/server.mjs --port 3000
+//                               node dist/server.mjs --port 3000   (or bun)
 //
 // The async-data card fetches /ui_data.json, which sits next to this file; both
 // `hattele dev` and the generated SSR server serve sibling static files.

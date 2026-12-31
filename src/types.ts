@@ -120,6 +120,18 @@ function freeze(t0: Ty): Ty {
 
 // ---------------------------------------------------------------- signature tables
 
+/** Which arguments of a built-in are closures, by the name of its function in common.ts, host.ts or ui.ts; the value of a method is the first. */
+export function closureArgs(fn: string): number[] | undefined {
+  if (!closures) {
+    closures = new Map();
+    for (const [type, table] of [["", FN_SIGS], ...METHOD_SIGS] as [string, Map<string, string>][]) for (const [name, sig] of table) {
+      if (sig.includes("fn(")) closures.set(type ? methodFn(type, name)! : "__" + name, parseSig(sig).ps.flatMap((p, i) => (!p.v && p.n === "fn" ? [type ? i + 1 : i] : [])));
+    }
+  }
+  return closures.get(fn);
+}
+let closures: Map<string, number[]> | undefined;
+
 export interface Sig { ps: Ty[]; optional: number; rest: Ty | null; ret: Ty; letters: Record<string, TVar> }
 const sigCache = new Map<string, Sig>();
 

@@ -182,9 +182,8 @@ variant that is known to stay non-negative; without a lower bound the result is 
 - An integer `pow`, `lcm`, `binom` or `sum` whose result is outside ±(2⁵³−1) stops the program, on every
   backend and in every build mode.
 - Every built-in that a backend has gives the same answer there (`test/builtins.ts` calls all that only
-  compute, `test/fixtures/host.ht` those for files, programs, HTTP, sockets and secrets). One exception so
-  far: an `effect` runs again as soon as a signal changes, but in JavaScript only after the code that is
-  running.
+  compute, `test/fixtures/host.ht` those for files, programs, HTTP, sockets and secrets, and
+  `test/fuzz_signals.ts` writes random programs with signals).
 - `sin cos tan exp ln log2 log10 sqrt powi powf` and `pow` of floats give the float nearest to the exact
   value. The functions of processors, C libraries and browsers do not, and differ from each other;
   `test/math.test.ts` holds the proof that these do.
@@ -259,42 +258,53 @@ variant that is known to stay non-negative; without a lower bound the result is 
   `hattele build app.ht --target web -o app.html` (self-contained file) or
   `-o dist` (`dist/index.html` + `dist/app.mjs`), or serve it through
   `static_response("dist", req.path)`.
-- Reactive UI framework in Hattele (runs on every backend: web/JS has live DOM
-  reactivity; VM, JS-native, Rust AOT and WASM have no page: `render_to_string` gives the
-  HTML, `use_effect` is skipped while it runs, `navigate` sets the route path (until then
-  `route_path()` is `HATTELE_PATH` or `/`), and
-  `query_fetch`/`query_json` fetch synchronously with `curl` outside rendering
-  (absolute URL or relative with `HATTELE_BASE_URL`); browser DOM builtins still
-  trap; Bun required for `dev` and `--ssr`): signals `signal(init)` /
-  `state(init) -> Signal<T>` (`.get/.peek/.set/.update`), `computed(|| ...) -> Signal<T>`,
-  `effect(|| ...) -> Effect` (`.stop`), `use_effect(|| ...)`, `batch(|| ...)`,
-  `untracked(|| ...)`; views/components (plain functions returning View)
-  `el(tag, attrs, Vec<View>)`, `text(s)`, `fragment(Vec<View>)`,
-  `when(cond, || view)`, `on(view, event, |e| ...)`, `each(items, |x| view)`,
-  `each_keyed(items, |x| key, |x| view)` (keyed DOM reconciliation); two-way
-  forms `field(Signal<str>, attrs)`, `number_field(Signal<i64>, attrs)`,
-  `checkbox(Signal<bool>, attrs)`,`select_field(Signal<str>, Vec<str>, attrs)`,
-  event helpers `ev_value(e)`, `ev_checked(e)`, `ev_key(e)`, `ev_target(e)`,
-  `ev_prevent(e)`; routing `route(pattern, |params| view)`, `router(Vec<Route>)`
-  (`:param` segments plus query values in `Map<str, str>`), `link(to, attrs, children)`,
-  `navigate(to)`, `route_path()`, `router_mode(mode)` (`auto` default: history on
-  HTTP, hash on `file://`); CSS `style(css)` and `scoped(scope, css, children)`
-  (rewrites selectors under `.ht-<scope>`, `:self` for the wrapper); async data
-  `query_fetch(method, url, body) -> Query<str>`,
-  `query_json(url) -> Query<Json>` (`.state()` = `"loading"|"ok"|"error"`,
-  `.data()`, `.error()`, `.reload()`); SSR `render_to_string(|| app)`,
-  `mount(selector, || app)`, `hydrate(selector, || app)` (`hydrate` takes over the
-  markup that a server has rendered; without a browser both only name the app that
-  the page server shows).
-  `hattele build app.ht --target web --ssr -o dist` emits `app.mjs`,
-  `index.html`, `server.mjs` (serve with `bun dist/server.mjs --port 3000`); add
-  `--aot` to emit a native `server` (`server.exe` on Windows) instead of
-  `server.mjs` — a std-only HTTP server with no Bun at runtime that renders SSR
-  in its own directory, serves `/app.mjs` and sibling static files, and takes
-  `--port`/`--host` (or `PORT`);
-  `hattele dev app.ht [--port 3000] [--host 127.0.0.1] [--no-ssr]` runs SSR +
-  hydration + live-reload dev server (SSE at `/__hattele/reload`). See
-  `examples/ui_framework.ht` and `docs/FRONTEND.md`.
+- Reactive UI framework in Hattele. The rules are the same on every backend; a live page exists only in a
+  browser. Elsewhere `render_to_string(|| app) -> str` gives the HTML, `navigate` sets the route path (until
+  then `route_path()` is `HATTELE_PATH` or `/`), and queries ask with `curl` (an absolute URL, or a relative
+  one with `HATTELE_BASE_URL`).
+  - Signals: `signal(init)` / `state(init) -> Signal<T>` (`.get/.peek/.set/.update`),
+    `computed(|| ...) -> Signal<T>`, `effect(|| ...) -> Effect` (`.stop`), `use_effect(|| ...)`,
+    `batch(|| ...)`, `untracked(|| ...)`. A computed value is worked out when somebody asks for it, and again
+    only when something that it has read has another value now. An effect runs when it is made, and again when
+    something that it has read has another value: before `set` or `update` returns, in the order in which the
+    effects were made. Inside `batch`, another effect or a drawing they wait until that has ended. An effect
+    that another one makes ends when that one runs again or stops; made inside `untracked` it lasts. Setting a
+    number, a text or a `bool` to the value that it has changes nothing; setting a list or a struct always
+    counts as a change. What cannot come to an end is an error: a computed value that needs itself, effects of
+    which one has run 100 times.
+  - Views are values that never change: `el(tag, attrs, Vec<View>)`, `text(s)`, `fragment(Vec<View>)`,
+    `when(cond, || view)`, `each(items, |x| view)`, `each_keyed(items, |x| key, |x| view)`;
+    `on(view, event, |e| ...)` is the same view with a handler more. A component is a function that returns a
+    `View`. Forms that show a signal and write to it: `field(Signal<str>, attrs)`,
+    `number_field(Signal<i64>, attrs)`, `checkbox(Signal<bool>, attrs)`,
+    `select_field(Signal<str>, Vec<str>, attrs)`. Events: `ev_value(e)`, `ev_checked(e)`, `ev_key(e)`,
+    `ev_target(e)`, `ev_prevent(e)`. CSS: `style(css)` and `scoped(scope, css, children)` (rewrites selectors
+    under `.ht-<scope>`, `:self` for the wrapper).
+  - Pages: `mount(selector, || app)` draws the app into an element, `hydrate(selector, || app)` takes over the
+    HTML that a server has made there; without a browser both only name the app that the page server shows.
+    When something changes that the app has read, it is drawn again after the code that runs now, once for all
+    changes, and only what is different is changed in the page. What `state`, `use_effect`, `query_fetch` and
+    `query_json` have made in a component belongs to the place of the call: the calls that lead there, the key
+    of a row of `each_keyed` (in `each` its position) and the route. It is there again in the next drawing,
+    also behind an `if`, and ends when a drawing does not come to that place. `use_effect` runs after the
+    drawing. In `render_to_string` no effects run and no queries ask (they stay `loading`). An error in a
+    handler, an effect or a drawing goes to the console and ends nothing else.
+  - Routes: `route(pattern, |params| view)`, `router(Vec<Route>)` (`:param` segments plus query values in
+    `Map<str, str>`; patterns that end in `*` come last; without a route that fits it shows the path and `404`),
+    `link(to, attrs, children)`, `navigate(to)` (`/docs#intro` scrolls to the element with this id),
+    `route_path()`, `router_mode(mode)` (`auto`: history on HTTP, hash on `file://`).
+  - Data: `query_fetch(method, url, body) -> Query<str>`, `query_json(url) -> Query<Json>` (`.state()` =
+    `"loading"|"ok"|"error"`, `.data()`, `.error()`, `.reload()`).
+  - `hattele build app.ht --target web --ssr -o dist` writes `app.mjs`, `index.html` and `server.mjs`
+    (`node dist/server.mjs --port 3000`, or `bun`); with `--aot` a native `server` (`server.exe` on Windows)
+    in place of `server.mjs`, which needs neither. Both take `--port` and `--host` (or `PORT`) and answer alike:
+    each path with the HTML of the app, a path without a route with status 404, an app that fails with status
+    500, and the files of the folder with their type; hidden files, `.ht` files and the server itself are not
+    given away.
+  - `hattele dev app.ht [--port 3000] [--host 127.0.0.1] [--no-ssr]` is the same server with live reload
+    (events at `/__hattele/reload`): it builds again when the file or one of its modules changes, and an app
+    that does not compile, or has a failed obligation, leaves the last good one in place. See
+    `examples/ui_framework.ht` and `docs/FRONTEND.md`.
 - Math stdlib (all backends, exact integers): `gcd(a, b)`, `lcm(a, b)`,
   `is_prime(n) -> bool`, `prime_factors(n) -> Vec<i64>`, `binom(n, k)`,
   `mod_pow(base, exp, modulus)`. Integer methods also include `gcd`/`lcm`.

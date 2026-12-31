@@ -8,13 +8,15 @@
 
 import { COMMON, kindOf, methodFn } from "./common.ts";
 import { HOST } from "./host.ts";
+import { UI } from "./ui.ts";
 import { FOREIGN, foreignCommands } from "./foreign.ts";
 import { bindings, fieldKey, fitTarget, info, lower, methodTable, narrowInt, tailCalls, unique } from "./lower.ts";
 import { METHOD_SIGS } from "./signatures.ts";
 import { INT_RANGES, typeStr, baseType, family } from "./checker.ts";
+import { closureArgs } from "./types.ts";
 
 /**
- * What only this backend has; most built-ins are in common.ts and host.ts. A built-in function is
+ * What only this backend has; most built-ins are in common.ts, host.ts and ui.ts. A built-in function is
  * `__<name>`. Every declaration begins a line and has one name, so that `runtime` can take them apart.
  */
 const PRELUDE = String.raw`
@@ -198,8 +200,7 @@ function __thread_join(th) {
   if (!th || typeof th !== "object" || th.$t !== "Thread") throw new Error("thread_join() expects a Thread from spawn()");
   return th.error !== undefined ? __variant("Err", th.error) : __variant("Ok", th.result);
 }
-// ---- math stdlib ----
-// ---- UI rendering (HTML) + browser DOM builtins ----
+// ---- the page as it is, without views ----
 function __domQuery(sel) {
   if (typeof document === "undefined") throw new Error("DOM is unavailable outside the browser — build with --target web");
   var els = document.querySelectorAll(String(sel));
@@ -226,717 +227,6 @@ async function __web_fetch(method, url, body) {
     var r = await fetch(String(url ?? ""), opts);
     return __variant("Ok", await r.text());
   } catch (e) { return __variant("Err", String((e && e.message) || e)); }
-}
-// ---- Hattele reactive UI framework runtime (signals, VDOM, router, forms, SSR) ----
-class __HtSignal {
-  constructor(v) { this.v = v; this.subs = new Set(); this.$ht = "Signal"; }
-  get() { __htTrack(this); return this.v; }
-  peek() { return this.v; }
-  set(nv) {
-    if (Object.is(nv, this.v) && (nv === null || typeof nv !== "object")) return null;
-    this.v = nv;
-    __htPropagate(this);
-    return null;
-  }
-  update(fn) { return this.set(fn(this.v)); }
-}
-class __HtComputed {
-  constructor(fn) { this.fn = fn; this.$ht = "Signal"; this.deps = new Set(); this.subs = new Set(); this.dirty = true; this.value = undefined; }
-  get() { __htTrack(this); this.ensure(); return this.value; }
-  peek() { this.ensure(); return this.value; }
-  set() { throw new Error("computed signal is read-only; use .get()"); }
-  update() { throw new Error("computed signal is read-only; use .get()"); }
-  ensure() {
-    if (!this.dirty) return;
-    for (var s of this.deps) s.subs.delete(this);
-    this.deps.clear();
-    var prev = __uiCtx;
-    __uiCtx = this;
-    try { this.value = this.fn(); } finally { __uiCtx = prev; }
-    this.dirty = false;
-  }
-  invalidate() {
-    if (this.dirty) return;
-    this.dirty = true;
-    __htPropagate(this);
-  }
-}
-class __HtEffect {
-  constructor(fn, root, defer) {
-    this.fn = fn; this.$ht = "Effect"; this.deps = new Set(); this.root = !!root;
-    this.pending = false; this.stopped = false;
-    if (root) return;
-    if (!defer) this.run();
-  }
-  detach() {
-    for (var s of this.deps) s.subs.delete(this);
-    this.deps.clear();
-  }
-  invalidate() {
-    if (this.stopped) return;
-    if (this.root) { __ui.rootDirty = true; __htScheduleFlush(); return; }
-    if (!this.pending) { this.pending = true; __ui.pendingEffects.add(this); __htScheduleFlush(); }
-  }
-  run() {
-    if (this.stopped) return undefined;
-    this.detach();
-    var prev = __uiCtx;
-    __uiCtx = this;
-    try { return this.fn(); } finally { __uiCtx = prev; }
-  }
-  stop() { this.stopped = true; this.detach(); __ui.pendingEffects.delete(this); return null; }
-}
-const __ui = {
-  app: null, rootDirty: false, pendingEffects: new Set(), scheduled: false, batch: 0,
-  ssr: false, ssrPath: null, hookCtx: null, scheduledCount: 0,
-};
-let __uiCtx = null;
-let __uiHookCtx = null;
-let __uiListSeq = 0;
-function __htTrack(src) {
-  if (!__uiCtx) return;
-  __uiCtx.deps.add(src);
-  src.subs.add(__uiCtx);
-}
-function __htPropagate(src) {
-  var subs = Array.from(src.subs);
-  for (var s of subs) { if (s && typeof s.invalidate === "function") s.invalidate(); }
-}
-function __htScheduleFlush() {
-  if (__ui.scheduled || __ui.batch > 0 || __ui.ssr) return;
-  __ui.scheduled = true;
-  Promise.resolve().then(function () { __htFlush(); });
-}
-function __htFlush() {
-  __ui.scheduled = false;
-  if (__ui.ssr) return;
-  var guard = 0;
-  while (guard++ < 100) {
-    var did = false;
-    if (__ui.rootDirty && __ui.app) {
-      __ui.rootDirty = false;
-      try { __htRenderRoot(); } catch (e) { console.error("Hattele UI render error:", e); }
-      did = true;
-    }
-    if (__ui.pendingEffects.size) {
-      var list = Array.from(__ui.pendingEffects);
-      __ui.pendingEffects.clear();
-      for (var e of list) {
-        if (!e.stopped) {
-          e.pending = false;
-          try { e.run(); } catch (err) { console.error("Hattele UI effect error:", err); }
-        }
-      }
-      did = true;
-    }
-    if (!did) break;
-    if (!__ui.rootDirty && __ui.pendingEffects.size === 0) break;
-  }
-  if (guard >= 100) console.error("Hattele UI: reactive update loop did not settle after 100 passes");
-}
-function __signal(init) { return new __HtSignal(init); }
-function __state(init) {
-  if (__uiHookCtx) {
-    var i = __uiHookCtx.idx++;
-    if (i < __uiHookCtx.hooks.length) return __uiHookCtx.hooks[i];
-    var s = new __HtSignal(init);
-    __uiHookCtx.hooks.push(s);
-    return s;
-  }
-  return new __HtSignal(init);
-}
-function __computed(fn) {
-  if (typeof fn !== "function") throw new Error("computed() expects a closure");
-  return new __HtComputed(fn);
-}
-function __effect(fn) {
-  if (typeof fn !== "function") throw new Error("effect() expects a closure");
-  if (__ui.ssr) return new __HtEffect(fn, false, true);
-  return new __HtEffect(fn, false, false);
-}
-function __use_effect(fn) {
-  if (typeof fn !== "function") throw new Error("use_effect() expects a closure");
-  if (__ui.ssr) return null;
-  if (!__uiHookCtx) { __effect(fn); return null; }
-  var i = __uiHookCtx.idx++;
-  var h = __uiHookCtx.hooks;
-  if (h[i] && h[i].$ht === "Effect") { h[i].fn = fn; return null; }
-  var eff = new __HtEffect(fn, false, true);
-  h[i] = eff;
-  eff.pending = true;
-  __ui.pendingEffects.add(eff);
-  __htScheduleFlush();
-  return null;
-}
-function __batch(fn) {
-  __ui.batch++;
-  try { fn(); } finally {
-    __ui.batch--;
-    if (__ui.batch === 0 && (__ui.rootDirty || __ui.pendingEffects.size)) __htScheduleFlush();
-  }
-  return null;
-}
-function __untracked(fn) {
-  var prev = __uiCtx;
-  __uiCtx = null;
-  try { return fn(); } finally { __uiCtx = prev; }
-}
-
-// ---- view tree (virtual DOM) ----
-function __htTextV(s) { return { $ht: "View", t: 0, s: String(s ?? ""), dom: null, key: null }; }
-function __text(s) { return __htTextV(__disp(s)); }
-/** The attributes of an element; an input that shows a signal takes no value or checked of its own. */
-function __htAttrs(attrs, without) {
-  const o = Object.create(null);
-  for (const [k, v] of attrs) if (__attrName("el", k) !== without) o[k] = v;
-  return o;
-}
-function __el(tag, attrs, children) { return __htEl(tag, __htAttrs(attrs), children); }
-function __htEl(tag, props, children) { return { $ht: "View", t: 1, tag: __tagName("el", tag), props, events: null, children: __htNorm(children, []), key: null, dom: null }; }
-function __fragment(children) { return { $ht: "View", t: 2, children: __htNorm(children, []), key: null, dom: null }; }
-function __htNorm(v, out) {
-  out = out || [];
-  if (v === null || v === undefined || v === false || v === true) return out;
-  if (Array.isArray(v)) { for (var x of v) __htNorm(x, out); return out; }
-  if (typeof v === "string" || typeof v === "number" || typeof v === "bigint") { out.push(__htTextV(typeof v === "string" ? v : __disp(v))); return out; }
-  if (typeof v === "object" && v.$ht === "View") {
-    if (v.t === 2) { for (var c of v.children) __htNorm(c, out); }
-    else out.push(v);
-    return out;
-  }
-  out.push(__htTextV(__disp(v)));
-  return out;
-}
-function __htKeyNode(v, key) {
-  var arr = __htNorm(v, []);
-  if (arr.length === 1) { arr[0].key = key; return arr; }
-  for (var i = 0; i < arr.length; i++) arr[i].key = key + "@" + i;
-  return arr;
-}
-function __each(items, renderFn) {
-  var lid = __uiListSeq++;
-  var arr = Array.isArray(items) ? items : [];
-  var out = [];
-  for (var i = 0; i < arr.length; i++) {
-    var v = renderFn(arr[i], i);
-    var keyed = __htKeyNode(v, "i" + lid + ":" + i);
-    for (var k of keyed) out.push(k);
-  }
-  return out;
-}
-function __each_keyed(items, keyFn, renderFn) {
-  var lid = __uiListSeq++;
-  var arr = Array.isArray(items) ? items : [];
-  var out = [];
-  var seen = {};
-  for (var i = 0; i < arr.length; i++) {
-    var key = String(keyFn(arr[i], i));
-    if (seen[key]) key = key + "#" + i;
-    seen[key] = true;
-    var v = renderFn(arr[i], i);
-    var keyed = __htKeyNode(v, "k" + lid + ":" + key);
-    for (var k of keyed) out.push(k);
-  }
-  return out;
-}
-function __when(cond, yesFn) {
-  if ((!!cond)) return yesFn();
-  return __htTextV("");
-}
-function __on(view, ev, handler) {
-  if (typeof handler !== "function") throw new Error("on: handler must be a closure/fn");
-  var vs = __htNorm(view, []);
-  if (vs.length !== 1 || vs[0].t !== 1) throw new Error("on: expects a single element view");
-  var v = vs[0];
-  var name = String(ev ?? "");
-  if (!v.events) v.events = {};
-  if (!v.events[name]) v.events[name] = [];
-  v.events[name].push(handler);
-  return v;
-}
-/** An input that shows a signal and writes to it. */
-function __htInput(sig, attrs, type, read) {
-  const props = __htAttrs(attrs, "value");
-  if (!props.type) props.type = type;
-  const v = __htEl("input", props, []);
-  v.valueSig = sig;
-  v.value = __disp(sig.get());
-  v.events = { input: [(e) => { sig.set(read(String(e.target.value))); }] };
-  return v;
-}
-function __field(sig, attrs) { return __htInput(sig, attrs, "text", (t) => t); }
-function __number_field(sig, attrs) {
-  const v = __htInput(sig, attrs, "number", (t) => (Number.isFinite(Number(t)) ? __int(Number(t)) : 0));
-  v.numberSig = true;
-  return v;
-}
-function __checkbox(sig, attrs) {
-  const props = __htAttrs(attrs, "checked");
-  props.type = "checkbox";
-  const v = __htEl("input", props, []);
-  v.checked = sig.get();
-  v.checkedSig = sig;
-  v.events = { change: [(e) => { sig.set(!!e.target.checked); }] };
-  return v;
-}
-function __select_field(sig, options, attrs) {
-  const now = sig.get(), v = __htEl("select", __htAttrs(attrs, "value"), options.map((o) => __htEl("option", o === now ? { value: o, selected: "" } : { value: o }, [__text(o)])));
-  v.valueSig = sig;
-  v.value = now;
-  v.events = { change: [(e) => { sig.set(String(e.target.value)); }] };
-  return v;
-}
-function __ev_value(e) { return e && e.target && "value" in e.target ? String(e.target.value ?? "") : ""; }
-function __ev_checked(e) { return !!(e && e.target && e.target.checked); }
-function __ev_key(e) { return e && e.key != null ? String(e.key) : ""; }
-function __ev_target(e) { return e && e.target ? String(e.target.id || e.target.name || "") : ""; }
-function __ev_prevent(e) { if (e && typeof e.preventDefault === "function") e.preventDefault(); return null; }
-
-// ---- scoped CSS + global style tag ----
-function __style(css) { return __htEl("style", { "data-ht-style": __htHash(css) }, [__htTextV(css)]); }
-function __scoped(scope, css, children) {
-  return [__style(__htScopeCss(scope, css)), __htEl("div", { class: __htScopeClass(scope), "data-ht-scope": scope }, children)];
-}
-
-// ---- router ----
-var __rRouterMode = "auto";
-var __rRouteTick = new __HtSignal(0);
-var __rRouterEvents = false;
-function __htEffectiveMode() {
-  if (__rRouterMode === "hash" || __rRouterMode === "history") return __rRouterMode;
-  if (typeof document === "undefined") return "history";
-  if (typeof location !== "undefined" && location.protocol === "file:") return "hash";
-  return "history";
-}
-function __route_path() {
-  if (typeof document === "undefined") {
-    return __ui.ssrPath ?? (__env("HATTELE_PATH") || "/");
-  }
-  if (__htEffectiveMode() === "history" && typeof location !== "undefined") return location.pathname + location.search;
-  if (typeof location !== "undefined") {
-    var h = location.hash || "";
-    return h.startsWith("#") ? (h.slice(1) || "/") : "/";
-  }
-  return "/";
-}
-function __htInitRouterEvents() {
-  if (__rRouterEvents || typeof window === "undefined") return;
-  __rRouterEvents = true;
-  window.addEventListener("hashchange", function () { __rRouteTick.set(__rRouteTick.v + 1); });
-  window.addEventListener("popstate", function () { __rRouteTick.set(__rRouteTick.v + 1); });
-}
-function __router_mode(mode) {
-  var m = String(mode);
-  __rRouterMode = (m === "history" || m === "hash") ? m : "auto";
-  __htInitRouterEvents();
-  return null;
-}
-function __route(pattern, renderFn) {
-  if (typeof renderFn !== "function") throw new Error("route() expects a render closure");
-  return { $ht: "Route", pattern: String(pattern), render: renderFn };
-}
-function __router(routes) {
-  __htInitRouterEvents();
-  var path = __route_path();
-  __rRouteTick.get();
-  var list = Array.isArray(routes) ? routes : [];
-  for (var pass = 0; pass < 2; pass++) {
-    for (var r of list) {
-      if (!r || r.$ht !== "Route") continue;
-      var isWild = r.pattern === "*" || r.pattern.endsWith("/*");
-      if (pass === 0 && isWild) continue;
-      if (pass === 1 && !isWild) continue;
-      var params = __htMatchRoute(r.pattern, path);
-      if (params) return r.render(params);
-    }
-  }
-  return __htEl("div", { class: "ht-not-found" }, [__text("404: " + path)]);
-}
-function __navigate(to) {
-  var t = String(to ?? "/");
-  if (!t.startsWith("/")) t = "/" + t;
-  if (typeof document === "undefined") { __ui.ssrPath = t; return null; }
-  if (__htEffectiveMode() === "history") {
-    try { history.pushState({}, "", t); } catch (e) { location.hash = "#" + t; }
-  } else {
-    location.hash = "#" + t;
-  }
-  __rRouteTick.set(__rRouteTick.v + 1);
-  try { window.scrollTo(0, 0); } catch (e) { /* ignore */ }
-  return null;
-}
-function __link(to, attrs, children) {
-  var p = __htAttrs(attrs);
-  var t = String(to ?? "/");
-  if (!t.startsWith("/")) t = "/" + t;
-  p.href = __htEffectiveMode() === "history" ? t : "#" + t;
-  var v = __htEl("a", p, children);
-  if (!v.events) v.events = {};
-  v.events.click = [function (e) {
-    if (!e) return;
-    if (e.defaultPrevented) return;
-    if (e.button !== undefined && e.button !== 0) return;
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    if (v.props && v.props.target && v.props.target !== "_self") return;
-    if (typeof e.preventDefault === "function") e.preventDefault();
-    __navigate(t);
-  }];
-  return v;
-}
-
-// ---- async data (browser fetch; loading/ok/error states) ----
-function __htQuery(method, url, isJson, body) {
-  var st = new __HtSignal("loading");
-  var data = new __HtSignal(isJson ? __variant("Null") : "");
-  var err = new __HtSignal("");
-  var q = {
-    $ht: "Query", stateSig: st, dataSig: data, errorSig: err, count: 0,
-    state: function () { return st.get(); },
-    data: function () { return data.get(); },
-    error: function () { return err.get(); },
-    reload: function () { doFetch(); return null; },
-  };
-  function doFetch() {
-    if (typeof document === "undefined") return;
-    var seq = ++q.count;
-    st.set("loading");
-    err.set("");
-    try {
-      var opts = { method: String(method ?? "GET").toUpperCase() };
-      if (opts.method !== "GET" && opts.method !== "HEAD") opts.body = String(body ?? "");
-      Promise.resolve(fetch(String(url ?? ""), opts))
-        .then(function (r) {
-          if (!r.ok) throw new Error("HTTP " + r.status);
-          return isJson ? r.text().then(function (t) { return __json_parse(t); }) : r.text().then(function (t) { return __variant("Ok", t); });
-        })
-        .then(function (res) {
-          if (seq !== q.count) return;
-          if (res && res.$v === "Err") throw new Error(String(res.a[0] ?? "invalid JSON"));
-          if (isJson) { data.set(res.$v === "Ok" ? res.a[0] : res); }
-          else { data.set(String(res.a[0] ?? "")); }
-          st.set("ok");
-        })
-        .catch(function (e) {
-          if (seq !== q.count) return;
-          err.set(String((e && e.message) || e));
-          st.set("error");
-        });
-    } catch (e) {
-      err.set(String((e && e.message) || e));
-      st.set("error");
-    }
-  }
-  if (typeof document !== "undefined") doFetch();
-  return q;
-}
-function __htUseQuery(method, url, isJson, body) {
-  if (__uiHookCtx) {
-    var i = __uiHookCtx.idx++;
-    var h = __uiHookCtx.hooks;
-    var key = String(method) + "|" + String(url) + "|" + String(body) + "|" + (isJson ? "1" : "0");
-    if (h[i] && h[i].$ht === "Query" && h[i].key === key) return h[i];
-    var q = __htQuery(method, url, isJson, body);
-    q.key = key;
-    h[i] = q;
-    return q;
-  }
-  return __htQuery(method, url, isJson, body);
-}
-function __query_fetch(method, url, body) { return __htUseQuery(method, url, false, body); }
-function __query_json(url) { return __htUseQuery("GET", url, true, ""); }
-
-// ---- DOM patching, hydration, SSR ----
-function __htSetAttr(el, name, value) {
-  if (value === null || value === undefined || value === false) el.removeAttribute(name);
-  else if (value === true) el.setAttribute(name, "");
-  else el.setAttribute(name, String(value));
-}
-function __htSameType(a, b) {
-  if (!a || !b) return false;
-  if (a.t !== b.t) return false;
-  if (a.t === 0) return true;
-  if (a.t === 1) return a.tag === b.tag;
-  return false;
-}
-function __htInvoke(fn, e) {
-  try {
-    var r = fn(e);
-    if (r && typeof r.then === "function" && typeof r.catch === "function") {
-      r.catch(function (err) { console.error("Hattele UI handler error:", err); });
-    }
-  } catch (err) { console.error("Hattele UI handler error:", err); }
-}
-function __htSyncEvents(el, v) {
-  el.__htHandlers = v.events || {};
-  if (!el.__htWired) el.__htWired = {};
-  var evs = Object.keys(v.events || {});
-  for (var ev of evs) {
-    if (el.__htWired[ev]) continue;
-    el.__htWired[ev] = true;
-    (function (name) {
-      el.addEventListener(name, function (e) {
-        var hs = el.__htHandlers && el.__htHandlers[name];
-        if (!hs) return;
-        if (Array.isArray(hs)) { for (var h of hs.slice()) __htInvoke(h, e); }
-        else __htInvoke(hs, e);
-      });
-    })(ev);
-  }
-}
-function __htCreate(v) {
-  if (v.t === 0) { var d = document.createTextNode(v.s); v.dom = d; return d; }
-  var el = document.createElement(v.tag);
-  v.dom = el;
-  var props = v.props || {};
-  for (var k in props) if (Object.prototype.hasOwnProperty.call(props, k)) __htSetAttr(el, k, props[k]);
-  if (v.valueSig) el.value = v.value;
-  if (v.checked !== undefined && "checked" in el) el.checked = v.checked;
-  __htSyncEvents(el, v);
-  if (!__isVoid(v.tag)) {
-    for (var c of v.children) el.appendChild(__htCreate(c));
-  }
-  if (v.tag === "select" && v.valueSig) { try { el.value = v.value; } catch (e) { /* ignore */ } }
-  return el;
-}
-function __htPatchProps(el, oldV, newV) {
-  var op = oldV.props || {}, np = newV.props || {};
-  for (var k in np) {
-    if (!Object.prototype.hasOwnProperty.call(np, k)) continue;
-    if (!Object.prototype.hasOwnProperty.call(op, k) || op[k] !== np[k]) __htSetAttr(el, k, np[k]);
-  }
-  for (var ok in op) {
-    if (!Object.prototype.hasOwnProperty.call(op, ok)) continue;
-    if (!Object.prototype.hasOwnProperty.call(np, ok)) el.removeAttribute(ok);
-  }
-  if (newV.valueSig) {
-    if (el.value !== newV.value) el.value = newV.value;
-  }
-  if (newV.checked !== undefined && "checked" in el) {
-    if (el.checked !== newV.checked) el.checked = newV.checked;
-  }
-}
-function __htPatchNode(oldV, newV) {
-  if (newV.t === 0) {
-    if (oldV.s !== newV.s) oldV.dom.nodeValue = newV.s;
-    newV.dom = oldV.dom;
-    return oldV.dom;
-  }
-  var el = oldV.dom;
-  newV.dom = el;
-  __htPatchProps(el, oldV, newV);
-  __htSyncEvents(el, newV);
-  var container = el;
-  if (__isVoid(newV.tag)) return el;
-  __htPatchChildren(container, oldV.children || [], newV.children || []);
-  if (newV.tag === "select" && newV.valueSig) { try { el.value = newV.value; } catch (e) { /* ignore */ } }
-  return el;
-}
-function __htPatchChildren(parentEl, oldVNodes, newVNodes) {
-  var oldByKey = new Map();
-  var oldUnkeyed = [];
-  for (var o of oldVNodes) {
-    if (o.key !== null && o.key !== undefined) oldByKey.set(o.key, o);
-    else oldUnkeyed.push(o);
-  }
-  var used = new Set();
-  var newList = [];
-  var ui = 0;
-  for (var nv of newVNodes) {
-    var match = null;
-    if (nv.key !== null && nv.key !== undefined) {
-      var cand = oldByKey.get(nv.key);
-      if (cand && !used.has(cand) && __htSameType(cand, nv)) match = cand;
-    } else {
-      while (ui < oldUnkeyed.length && used.has(oldUnkeyed[ui])) ui++;
-      var cand2 = oldUnkeyed[ui] || null;
-      if (cand2 && !used.has(cand2) && __htSameType(cand2, nv)) match = cand2;
-      ui++;
-    }
-    var dom;
-    if (match) {
-      used.add(match);
-      if (nv.key !== null && nv.key !== undefined) {
-        // remove from unkeyed usage marker not needed
-      }
-      dom = __htPatchNode(match, nv);
-    } else {
-      dom = __htCreate(nv);
-    }
-    nv.dom = dom;
-    newList.push(nv);
-  }
-  for (var o2 of oldVNodes) {
-    if (used.has(o2)) continue;
-    if (o2.dom && o2.dom.parentNode === parentEl) parentEl.removeChild(o2.dom);
-    else if (o2.dom && o2.dom.parentNode) o2.dom.parentNode.removeChild(o2.dom);
-  }
-  var anchor = parentEl.firstChild;
-  for (var n2 of newList) {
-    var d = n2.dom;
-    if (d === anchor) { anchor = anchor.nextSibling; continue; }
-    parentEl.insertBefore(d, anchor);
-  }
-  return newList;
-}
-function __htAdopt(v, existing) {
-  if (!existing) return null;
-  if (v.t === 0) {
-    if (existing.nodeType === 3) {
-      if (existing.nodeValue !== v.s) existing.nodeValue = v.s;
-      v.dom = existing;
-      return existing;
-    }
-    return null;
-  }
-  if (existing.nodeType !== 1 || existing.tagName.toLowerCase() !== v.tag.toLowerCase()) return null;
-  v.dom = existing;
-  var props = v.props || {};
-  var oldAttrs = Array.from(existing.attributes).map(function (a) { return a.name; });
-  for (var k in props) if (Object.prototype.hasOwnProperty.call(props, k)) __htSetAttr(existing, k, props[k]);
-  for (var a of oldAttrs) if (!Object.prototype.hasOwnProperty.call(props, a)) existing.removeAttribute(a);
-  if (v.valueSig) existing.value = v.value;
-  if (v.checked !== undefined && "checked" in existing) existing.checked = v.checked;
-  __htSyncEvents(existing, v);
-  if (!__isVoid(v.tag)) __htHydrateChildren(existing, v.children || []);
-  if (v.tag === "select" && v.valueSig) { try { existing.value = v.value; } catch (e) { /* ignore */ } }
-  return existing;
-}
-function __htHydrateChildren(parentEl, vnodes) {
-  var kids = Array.from(parentEl.childNodes);
-  var i = 0;
-  for (var vi = 0; vi < vnodes.length; vi++) {
-    var v = vnodes[vi];
-    var existing = kids[i] || null;
-    var adopted = __htAdopt(v, existing);
-    if (!adopted) {
-      adopted = __htCreate(v);
-      if (existing && existing.parentNode === parentEl) parentEl.replaceChild(adopted, existing);
-      else parentEl.appendChild(adopted);
-    }
-    v.dom = adopted;
-    i++;
-  }
-  for (var j = i; j < kids.length; j++) {
-    if (kids[j].parentNode === parentEl) parentEl.removeChild(kids[j]);
-  }
-}
-function __htSsrNode(v) {
-  if (!v) return "";
-  if (v.t === 0) return __escape(v.s);
-  var tag = v.tag;
-  var html = "<" + tag;
-  var props = v.props || {};
-  for (var k in props) {
-    if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
-    var val = props[k];
-    if (val === null || val === undefined || val === false) continue;
-    if (val === true) val = "";
-    html += " " + k + "=\"" + __escape(val) + "\"";
-  }
-  if (v.valueSig && tag !== "select") html += " value=\"" + __escape(v.value) + "\"";
-  if (v.checked !== undefined && v.checked) html += " checked=\"\"";
-  html += ">";
-  if (__isVoid(tag)) return html;
-  if (tag.toLowerCase() === "style") html += __cssText(v.children.map(function (c) { return c.t === 0 ? c.s : ""; }).join(""));
-  else for (var c of v.children) html += __htSsrNode(c);
-  return html + "</" + tag + ">";
-}
-function __htRenderToStringWithPath(rootFn, path) {
-  if (typeof rootFn !== "function") throw new Error("render_to_string expects a closure/fn");
-  var saved = {
-    app: __ui.app, rootDirty: __ui.rootDirty, pending: __ui.pendingEffects,
-    ssr: __ui.ssr, ssrPath: __ui.ssrPath, hookCtx: __ui.hookCtx, listSeq: __uiListSeq,
-  };
-  var savedCtx = __uiCtx;
-  var savedHook = __uiHookCtx;
-  __ui.app = null; __ui.rootDirty = false; __ui.pendingEffects = new Set();
-  __ui.ssr = true; __ui.ssrPath = String(path ?? "/"); __uiHookCtx = { hooks: [], idx: 0 }; __uiListSeq = 0;
-  __uiCtx = null; __uiHookCtx = __uiHookCtx;
-  var out = "";
-  try {
-    var view = rootFn();
-    var vnodes = __htNorm(view, []);
-    for (var v of vnodes) out += __htSsrNode(v);
-  } finally {
-    __ui.app = saved.app; __ui.rootDirty = saved.rootDirty; __ui.pendingEffects = saved.pending;
-    __ui.ssr = saved.ssr; __ui.ssrPath = saved.ssrPath; __ui.listSeq = saved.listSeq;
-    __uiCtx = savedCtx; __uiHookCtx = savedHook;
-  }
-  return out;
-}
-function __render_to_string(fn) { return __htRenderToStringWithPath(fn, __route_path()); }
-function __htRenderRoot() {
-  var app = __ui.app;
-  if (!app) return;
-  __htInitRouterEvents();
-  app.rootComp.detach();
-  __uiHookCtx = { hooks: app.hookState, idx: 0 };
-  __uiListSeq = 0;
-  var prevCtx = __uiCtx;
-  __uiCtx = app.rootComp;
-  var view;
-  try { view = app.rootFn(); } finally { __uiCtx = prevCtx; __uiHookCtx = null; }
-  var vnodes = __htNorm(view, []);
-  if (app.hydrating) {
-    __htHydrateChildren(app.container, vnodes);
-    app.vnodes = vnodes;
-    return;
-  }
-  app.vnodes = __htPatchChildren(app.container, app.vnodes || [], vnodes);
-}
-function __htResolveContainer(sel) {
-  if (typeof document === "undefined") throw new Error("Hattele UI DOM is unavailable outside the browser — build with --target web or run hattele dev");
-  var el = document.querySelector(String(sel));
-  if (!el) throw new Error("mount/hydrate: no element matches selector " + JSON.stringify(String(sel)));
-  return el;
-}
-function __htStartApp(sel, rootFn, doHydrate) {
-  if (typeof rootFn !== "function") throw new Error("mount/hydrate expects a root closure/fn");
-  if (typeof document === "undefined") {
-    globalThis.__hatteleSSRRoot = rootFn;
-    globalThis.__hatteleSsrRender = __htSsrRender;
-    return null;
-  }
-  __htInitRouterEvents();
-  var container = __htResolveContainer(sel);
-  if (__ui.app) {
-    if (__ui.app.rootComp) __ui.app.rootComp.stopped = true;
-  }
-  __ui.rootDirty = false;
-  __ui.pendingEffects = new Set();
-  var app = {
-    container: container, rootFn: rootFn, rootComp: new __HtEffect(null, true, true),
-    hookState: [], vnodes: [], hydrating: !!doHydrate,
-  };
-  __ui.app = app;
-  app.rootComp.fn = rootFn;
-  var previous = container.vnodes || [];
-  if (doHydrate) {
-    __uiHookCtx = { hooks: app.hookState, idx: 0 };
-    __uiListSeq = 0;
-    var prevCtx = __uiCtx;
-    __uiCtx = app.rootComp;
-    var view;
-    try { view = rootFn(); } finally { __uiCtx = prevCtx; __uiHookCtx = null; }
-    var vnodes = __htNorm(view, []);
-    __htHydrateChildren(container, vnodes);
-    app.vnodes = vnodes;
-    app.hydrating = false;
-  } else {
-    while (container.firstChild) container.removeChild(container.firstChild);
-    app.vnodes = [];
-    __htRenderRoot();
-  }
-  void previous;
-  __htScheduleFlush();
-  return null;
-}
-function __mount(sel, rootFn) { return __htStartApp(sel, rootFn, false); }
-function __hydrate(sel, rootFn) { return __htStartApp(sel, rootFn, true); }
-/** For a page server that loads the program: the HTML of what it has mounted. */
-function __htSsrRender(path) {
-  var root = globalThis.__hatteleSSRRoot;
-  return typeof root === "function" ? __htRenderToStringWithPath(root, path == null ? "/" : String(path)) : "";
 }
 
 function __idx(o, i) {
@@ -967,7 +257,7 @@ function __repeat(e, n) {
   return out;
 }
 /** A built-in method where only the value tells its type. */
-function __by(table, name, v, ...args) { return v !== null && typeof v === "object" && v.$ht ? v[name](...args) : table[__kind(v)](v, ...args); }
+function __by(table, v, ...args) { return table[__kind(v)](v, ...args); }
 function __fit(v, lo, hi, ty) {
   if (v < lo || v > hi) { if (typeof v === "number") throw new Error("overflow: " + v + " does not fit in " + ty); }
   if (typeof v === "object" && v !== null) for (const x of Array.isArray(v) ? v : v.$v === "Some" ? v.a : []) __fit(x, lo, hi, ty);
@@ -1022,15 +312,63 @@ const has = (x: any, test: (n: any) => boolean): boolean => !!x && typeof x === 
 
 /** The declarations of the runtime by name. */
 let declarations: Map<string, string> | undefined;
-/** The part of the runtime that a program uses: what it names, what that names, and so on. */
-function runtime(program: string): string {
-  declarations ??= new Map((COMMON + HOST + PRELUDE).split(/\n(?=[a-z/])/).filter((js) => /^[a-z]/.test(js)).map((js) => [/__\w+/.exec(js)![0], js.trimEnd()]));
+/** The part of the runtime that a program uses: what it names, what that names, and so on. Without a browser a web app does not ask. */
+export function runtime(program: string, web?: boolean): string {
+  declarations ??= new Map((COMMON + HOST + UI + PRELUDE).split(/\n(?=[a-z/])/).filter((js) => /^[a-z]/.test(js)).map((js) => [/__\w+/.exec(js)![0], js.trimEnd()]));
+  const all = web ? new Map(declarations).set("__ask", "const __ask = null;") : declarations;
   const used = new Set<string>(), todo = [program];
-  for (const js of todo) for (const [name] of js.matchAll(/__\w+/g)) if (declarations.has(name) && !used.has(name)) { used.add(name); todo.push(declarations.get(name)!); }
-  return [...declarations].filter(([name]) => used.has(name)).map(([, js]) => js.replace(/^ *\/\/.*\n/gm, "")).join("\n");
+  for (const js of todo) for (const [name] of js.matchAll(/__\w+/g)) if (all.has(name) && !used.has(name)) { used.add(name); todo.push(all.get(name)!); }
+  return [...all].filter(([name]) => used.has(name)).map(([, js]) => js.replace(/^ *\/\/.*\n/gm, "")).join("\n");
 }
 
-export function transpile(program: any, checker: any, opts?: { sourceName?: string; sourceMap?: boolean; library?: boolean }): string {
+/** Built-ins that keep something at their place in the program from one drawing of a page to the next. */
+const HOOKS = new Set(["state", "use_effect", "query_fetch", "query_json"]);
+/** Built-ins that give the views of a list their names. */
+const LISTS = new Set(["each", "each_keyed", "router"]);
+/** The functions that a built-in method can be; without `_on` only the value tells its type. */
+const ownFns = (e: any): string[] => (e._on ? e._on.split("|") : [...METHOD_SIGS.keys()]).flatMap((t: string) => methodFn(t, e.name) ?? []);
+/** Does a built-in get a function that is written somewhere else? */
+const elsewhere = (fn: string, args: any[]) => !!closureArgs(fn)?.some((i) => args[i]?.k !== "closure");
+/**
+ * What can come to one of the HOOKS: functions and methods of the program, and whether a value that is a
+ * function can. Calls of those know their place on a page, see `__at` in ui.ts.
+ */
+interface Keeping { fns: Set<any>; methods: Set<string>; values: boolean }
+function keeping(fns: { node: any }[]): Keeping | null {
+  interface Part { hook: boolean; calls: Set<any>; methods: Set<string>; values: boolean }
+  const part = (): Part => ({ hook: false, calls: new Set(), methods: new Set(), values: false });
+  const closures: Part[] = [], refs = new Set<any>();
+  const walk = (x: any, inside: Part[]): void => {
+    if (!x || typeof x !== "object") return;
+    if (Array.isArray(x)) { for (const y of x) walk(y, inside); return; }
+    const fn = x._sig?.node;
+    if (x.k === "closure") { const own = part(); closures.push(own); inside = [...inside, own]; }
+    else if (x.k === "fnref") refs.add(x.node);
+    else if (x.k === "call" || x.k === "method") for (const p of inside) {
+      if (fn) p.calls.add(fn);
+      else if (x._dyn) p.methods.add(x.name);
+      else if (x.k === "method") p.values ||= ownFns(x).some((own) => elsewhere(own, [x.obj, ...x.args]));
+      else if (!x._builtin) p.values = true;
+      else if (HOOKS.has(x.f.name)) p.hook = true;
+      else p.values ||= LISTS.has(x.f.name) || elsewhere("__" + x.f.name, x.args);
+    }
+    for (const k in x) if (k !== "sp" && k.charCodeAt(0) !== 95 && !(fn && k === "f")) walk(x[k], inside);
+  };
+  const parts = fns.map(({ node }) => { const p = part(); walk(node.body, [p]); return { node, p }; });
+  if (!parts.some(({ p }) => p.hook)) return null;
+  const out: Keeping = { fns: new Set(), methods: new Set(), values: false };
+  const keeps = (p: Part) => p.hook || (p.values && out.values) || [...p.calls].some((n) => out.fns.has(n)) || [...p.methods].some((m) => out.methods.has(m));
+  for (let more = true; more;) {
+    more = false;
+    for (const { node, p } of parts) if (!out.fns.has(node) && keeps(p)) { out.fns.add(node); out.methods.add(node.name); more = true; }
+    if (!out.values && (closures.some(keeps) || [...refs].some((n) => out.fns.has(n)))) out.values = more = true;
+  }
+  return out;
+}
+
+/** `web`: for a browser, and perhaps for a server of pages, which finds the HTML of the app under the name `page` when that is asked for. */
+export interface Options { sourceName?: string; sourceMap?: boolean; library?: boolean; web?: boolean; page?: boolean }
+export function transpile(program: any, checker: any, opts?: Options): string {
   return new Transpiler(program, checker, opts).emit();
 }
 
@@ -1094,8 +432,11 @@ class Transpiler {
   chosenBuiltins = new Map<string, Map<string, string>>();
   mainJs: string | null = null;
   mainParams = 0;
+  /** What has to know its place on a page, and how many such calls there are. */
+  private keeps: Keeping | null = null;
+  private places = 0;
 
-  constructor(public program: any, public checker: any, public opts?: { sourceName?: string; sourceMap?: boolean; library?: boolean }) {
+  constructor(public program: any, public checker: any, public opts?: Options) {
     this.collectFns(program.items ?? []);
   }
 
@@ -1119,6 +460,7 @@ class Transpiler {
 
   emit(): string {
     lower(this.program, this.checker);
+    this.keeps = keeping(this.fnList);
     const parts: string[] = [];
     for (const f of this.fnList) parts.push(this.genFn(f.node, f.jsName));
     const methods = [...methodTable(this.program.items, this.checker)].map(([key, node]) => [...key.split("::"), this.fnByNode.get(node)!]);
@@ -1134,10 +476,12 @@ class Transpiler {
       }
     } else if (this.mainJs) {
       const callArgs = this.mainParams > 0 ? "__argv" : "";
-      parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { __fatal(__e); }`);
+      const page = !!this.opts?.page && parts.some((js) => /\b__(mount|hydrate)\(/.test(js));
+      parts.push(`try { ${this.mainJs}(${callArgs}); } catch (__e) { ${page ? "if (!__doc) throw __e; " : ""}__fatal(__e); }`);
+      if (page) parts.push("export { __page as page };");
     }
     let out = parts.join("\n\n") + "\n";
-    out = runtime(out) + "\n\n" + out;
+    out = runtime(out, this.opts?.web) + "\n\n" + out;
     if (this.opts?.sourceMap !== false) {
       out += buildSourceMap(out, this.opts?.sourceName ?? "input.ht") + "\n";
     }
@@ -1612,12 +956,20 @@ class Transpiler {
     return vs.map((v, i) => `, ${JSON.stringify(key(list[i].name))}: ${v}`).join("");
   }
 
+  /** A call; one that has to know its place on a page gets a number. */
+  private callOf(keeps: boolean | undefined, fn: string, ...args: string[]): string {
+    return keeps ? `__at(${[this.places++, fn, ...args].join(", ")})` : `${fn}(${args.join(", ")})`;
+  }
   genCall(e: any): string {
-    if (e._builtin) return this.genBuiltinCall(e.f.name, this.operands(e.args));
+    if (e._builtin) {
+      const { name } = e.f, args = this.operands(e.args);
+      if (this.keeps && (HOOKS.has(name) || (this.keeps.values && (LISTS.has(name) || elsewhere("__" + name, e.args))))) return this.callOf(true, "__" + name, ...args);
+      return this.genBuiltinCall(name, args);
+    }
     const fn = this.fnByNode.get(e._sig?.node);
-    if (fn) return `${fn}(${this.operands(e.args).join(", ")})`;
+    if (fn) return this.callOf(this.keeps?.fns.has(e._sig.node), fn, ...this.operands(e.args));
     const [callee, ...args] = this.operands([e.f, ...e.args]);
-    return `${ATOM.test(callee) ? callee : `(${callee})`}(${args.join(", ")})`;
+    return this.callOf(this.keeps?.values, this.keeps?.values || ATOM.test(callee) ? callee : `(${callee})`, ...args);
   }
 
   genBuiltinCall(name: string, args: string[]): string {
@@ -1637,21 +989,22 @@ class Transpiler {
   genMethod(e: any): string {
     const [obj, ...args] = this.operands([e.obj, ...e.args]);
     const fn = this.fnByNode.get(e._sig?.node);
-    if (fn) return `${fn}(${[obj, ...args].join(", ")})`;
+    if (fn) return this.callOf(this.keeps?.fns.has(e._sig.node), fn, obj, ...args);
     if (e._dyn) {
       const v = this.hold(obj);
       this.chosen.add(e.name);
-      return `__m$${sanitize(e.name)}[${v}.$t](${[v, ...args].join(", ")})`;
+      return this.callOf(this.keeps?.methods.has(e.name), `__m$${sanitize(e.name)}[${v}.$t]`, v, ...args);
     }
     const on: string = e._on ?? "", short = SHORT[`${on}.${e.name}`], own = on ? methodFn(on, e.name) : undefined;
-    if (short) return short(this.place(obj), ...args);
-    if (own) return `${own}(${[obj, ...args].join(", ")})`;
-    if (/^(Signal|Query|Effect)$/.test(on)) return `${this.place(obj)}.${e.name}(${args.join(", ")})`;
+    const keeps = (fn: string) => this.keeps?.values && elsewhere(fn, [e.obj, ...e.args]);
+    if (short && !keeps(own!)) return short(this.place(obj), ...args);
+    if (own) return this.callOf(keeps(own), own, obj, ...args);
     // only the value tells its type; an integer and a float have the same methods here
     const found = new Map((on ? on.split("|") : [...METHOD_SIGS.keys()].filter((t) => methodFn(t, e.name))).map((t) => [kindOf(t), methodFn(t, e.name)!]));
-    if (on && new Set(found.values()).size === 1) return `${[...found.values()][0]}(${[obj, ...args].join(", ")})`;
+    const one = [...found.values()][0], several = !on || new Set(found.values()).size > 1;
+    if (!several) return this.callOf(keeps(one), one, obj, ...args);
     this.chosenBuiltins.set(e.name, new Map([...(this.chosenBuiltins.get(e.name) ?? []), ...found]));
-    return `__by(__b$${e.name}, ${[JSON.stringify(e.name), obj, ...args].join(", ")})`;
+    return this.callOf([...found.values()].some(keeps), "__by", `__b$${e.name}`, obj, ...args);
   }
 
   genMacro(e: any): string {

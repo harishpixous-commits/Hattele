@@ -7,7 +7,7 @@
 // again here. The text is plain JavaScript for every host (Bun, Node, browsers), without backticks or `${`.
 
 import { MATH } from "./math.ts";
-import { firstName } from "./signatures.ts";
+import { METHOD_SIGS, firstName } from "./signatures.ts";
 
 export const COMMON = MATH + String.raw`
 function __variant(n, ...a) { return { $v: n, a }; }
@@ -192,8 +192,8 @@ function __kind(v) {
   if (Array.isArray(v)) return "Vec";
   if (v instanceof Map) return "Map";
   if (v instanceof Set) return "HashSet";
-  const n = v === null || typeof v !== "object" ? "" : v.$v;
-  return n === "Some" || n === "None" ? "Option" : n === "Ok" || n === "Err" ? "Result" : "any";
+  const n = v === null || typeof v !== "object" ? "" : v.$v ?? v.$ht;
+  return n === "Some" || n === "None" ? "Option" : n === "Ok" || n === "Err" ? "Result" : n === "Signal" || n === "Query" || n === "Effect" ? n : "any";
 }
 
 // ---- numbers ----
@@ -495,8 +495,17 @@ function __escape(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").rep
 function __ui_text(v) { return __escape(__disp(v)); }
 const __VOID_TAGS = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 function __isVoid(tag) { return __VOID_TAGS.includes(tag.toLowerCase()); }
-function __tagName(what, tag) { if (!/^[A-Za-z][A-Za-z0-9-]*$/.test(tag)) throw new Error(what + ": invalid tag name " + JSON.stringify(tag)); return tag; }
-function __attrName(what, key) { if (!/^[A-Za-z_:][A-Za-z0-9_.:-]*$/.test(key)) throw new Error(what + ": invalid attribute name " + JSON.stringify(key)); return key; }
+/** Names of tags and attributes that have been found right: a page has few, but writes them again and again. */
+const __goodNames = { tag: new Set(), attribute: new Set() };
+function __goodName(kind, form, what, name) {
+  const good = __goodNames[kind];
+  if (good.has(name)) return name;
+  if (!form.test(name)) throw new Error(what + ": invalid " + kind + " name " + JSON.stringify(name));
+  if (good.size < 1000) good.add(name);
+  return name;
+}
+function __tagName(what, tag) { return __goodName("tag", /^[A-Za-z][A-Za-z0-9-]*$/, what, tag); }
+function __attrName(what, name) { return __goodName("attribute", /^[A-Za-z_:][A-Za-z0-9_.:-]*$/, what, name); }
 function __ui_el(tag, attrs, children) {
   __tagName("ui_el", tag);
   let out = "<" + tag;
@@ -514,45 +523,6 @@ function __ui_doc(title, body, css) {
 }
 function __ui_fragment(parts) { return parts.join(""); }
 function __ui_classes(names) { return names.map((n) => n.trim()).filter(Boolean).join(" "); }
-
-function __htHash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; return h.toString(36); }
-function __htScopeClass(scope) { return "ht-" + scope.replace(/[^A-Za-z0-9_-]/g, "-"); }
-/** CSS that only reaches into the element with the class of its scope. */
-function __htScopeCss(scope, css) {
-  const cls = "." + __htScopeClass(scope);
-  const inside = (p) => p === ":host" ? cls : p.includes(":self") ? p.replace(/:self/g, cls) : /^(body|html|root)$/.test(p) ? p : cls + " " + p;
-  const rules = (src) => {
-    let out = "", i = 0;
-    while (i < src.length) {
-      if (/\s/.test(src[i])) { out += src[i++]; continue; }
-      if (src.startsWith("/*", i)) { const end = src.indexOf("*/", i + 2); if (end < 0) break; i = end + 2; continue; }
-      const at = src[i] === "@";
-      let j = i, depth = 1;
-      while (j < src.length && src[j] !== "{" && !(at && src[j] === ";")) j++;
-      if (j === src.length || src[j] === ";") { out += src.slice(i, j + 1); i = j + 1; continue; }
-      let k = j + 1;
-      for (; k < src.length; k++) { if (src[k] === "{") depth++; else if (src[k] === "}" && --depth === 0) break; }
-      const head = src.slice(i, j), body = src.slice(j + 1, k);
-      out += (at ? head : head.split(",").map((p) => p.trim()).filter(Boolean).map(inside).join(", ")) + "{" + (/^@(media|supports|layer|container|document)/i.test(head) ? rules(body) : body) + "}";
-      i = k + 1;
-    }
-    return out;
-  };
-  return rules(css);
-}
-/** The parameters of a route like /user/:id when the path is one of its paths, or null. */
-function __htMatchRoute(pattern, path) {
-  const parts = (p) => { const s = p.replace(/^\/+|\/+$/g, ""); return s ? s.split("/") : []; };
-  const q = path.indexOf("?"), have = parts(q < 0 ? path : path.slice(0, q)), params = q < 0 ? new Map() : __url_query_parse(path.slice(q + 1));
-  const rest = pattern === "*" || pattern.endsWith("/*"), want = parts(rest ? pattern.slice(0, -1) : pattern);
-  if (rest ? have.length < want.length : have.length !== want.length) return null;
-  for (let i = 0; i < want.length; i++) {
-    if (want[i][0] === ":") params.set(want[i].slice(1), __unescapeUrl(have[i]));
-    else if (want[i] !== "*" && want[i] !== have[i]) return null;
-  }
-  if (rest) params.set("*", have.slice(want.length).map(__unescapeUrl).join("/"));
-  return params;
-}
 
 // ---- files, programs, headers and memory: only the part that computes ----
 /** An address for curl or fetch. Only HTTP: a file:// address would go around what the program may read. */
@@ -842,12 +812,15 @@ export const common: Record<string, (...args: any[]) => any> = new Function(`${C
 
 /** Methods that every type has in the same way. */
 const ANY: Record<string, string> = { to_string: "__disp", clone: "__clone", cmp: "__cmpVal" };
+/** Types whose methods are in ui.ts. */
+const UI_TYPE = /^(Signal|Query|Effect)$/;
 /** The function of a built-in method; `table` is the type of the value as signatures.ts names it, or as __kind does. */
 export function methodFn(table: string, name: string): string | undefined {
   const first = firstName(table, name), own = `__${table === "char" ? "str" : table}_${first}`, num = `__num_${first}`;
-  return own in common ? own : (table === "int" || table === "float") && num in common ? num : ANY[first];
+  if (own in common || (UI_TYPE.test(table) && METHOD_SIGS.get(table)!.has(first))) return own;
+  return (table === "int" || table === "float") && num in common ? num : ANY[first];
 }
 /** What `__kind` says of a value that has the methods of `table`. */
 export function kindOf(table: string): string {
-  return table === "int" || table === "float" ? "num" : table === "char" ? "str" : /^(Vec|str|Map|HashSet|Option|Result)$/.test(table) ? table : "any";
+  return table === "int" || table === "float" ? "num" : table === "char" ? "str" : /^(Vec|str|Map|HashSet|Option|Result)$/.test(table) || UI_TYPE.test(table) ? table : "any";
 }

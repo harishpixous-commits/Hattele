@@ -33,8 +33,8 @@ bun run src/cli.ts check examples/*.ht --json
 bun run src/cli.ts build examples/fib.ht --exe -o dist/fib.exe
 bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html   # UI written in Hattele
 bun run src/cli.ts dev examples/ui_framework.ht                   # reactive UI: SSR + hydration + live reload
-bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # production SSR bundle (Bun server)
-bun run src/cli.ts build examples/ui_framework.ht --target web --ssr --aot -o dist  # SSR bundle with native server (no Bun)
+bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # production SSR bundle (server.mjs for Node or Bun)
+bun run src/cli.ts build examples/ui_framework.ht --target web --ssr --aot -o dist  # SSR bundle with a native server
 bun test
 bun run benchmarks/bench.ts
 ```
@@ -86,7 +86,7 @@ functions returning `View` (`el`, `text`, `fragment`, `when`, `on`, `each`,
 (`query_fetch`, `query_json` with loading/ok/error and `.reload()`); SSR +
 hydration (`render_to_string`, `mount`, `hydrate`); and a live-reload dev server
 (`hattele dev app.ht`), and `build --target web --ssr --aot` serves SSR from a
-native binary with no Bun at runtime. The framework runs on every backend: web/JS has live DOM
+native binary. The framework runs on every backend: web/JS has live DOM
 reactivity; VM, JS-native, Rust AOT and WASM give the HTML with
 `render_to_string` (browser DOM builtins need
 the web target). Low-level HTML rendering builtins (`ui_el`, `ui_text`,
@@ -94,7 +94,7 @@ the web target). Low-level HTML rendering builtins (`ui_el`, `ui_text`,
 `dom_set`, `dom_text`, `dom_value`, `dom_attr`, `dom_on`, `dom_remove`,
 `dom_append`, `web_fetch`) remain available too. Build with
 `hattele build --target web` (self-contained `.html` or `index.html` + `app.mjs`)
-or `--ssr` (`app.mjs` + `index.html` + `server.mjs` for Bun). See
+or `--ssr` (`app.mjs` + `index.html` + `server.mjs` for Node or Bun). See
 `examples/ui_framework.ht`, `examples/ui_app.ht`, and `docs/FRONTEND.md`.
 Integer math builtins (`gcd`, `lcm`, `is_prime`, `prime_factors`, `binom`,
 `mod_pow`) are exact on all backends.
@@ -167,11 +167,13 @@ with stable codes. See [`docs/AGENT.md`](docs/AGENT.md).
   └─ lower.ts      checked AST → small core language; what every backend below compiles
   └─ common.ts     built-ins that only compute, once for the VM and for JS
   └─ host.ts       built-ins that need the machine: files, programs, HTTP, sockets, SQLite …; also once
+  └─ ui.ts         signals, views, routes, queries, and pages in a browser; also once
   └─ math.ts       sin, exp, ln, powers …: the float nearest to the exact value
   └─ compiler.ts   core → flat bytecode (constant folding, tail calls, closures)
   └─ vm.ts         stack VM: frames as arrays, cells for mutable captures,
                    native-method dispatch, checked arithmetic, runtime contracts
   └─ transpiler.ts core → optimized JS (native backend: --native / --target js / --exe)
+  └─ pages.ts      the page server of `build --ssr` (Node, Bun) and of `hattele dev`
   └─ rust-transpiler.ts core → Rust, built by rustc (--aot / --target wasm)
   └─ native/*.rs   the runtime of those programs
   └─ formatter.ts  idempotent AST printer

@@ -32,7 +32,7 @@ bun run src/cli.ts fix <file>                   # auto-fix unused vars + missing
 bun run src/cli.ts build <file> --target browser -o lib.mjs  # browser/frontend library module
 bun run src/cli.ts build examples/ui_app.ht --target web -o ui_app.html  # low-level browser UI app written in Hattele (index.html+app.mjs with -o dir)
 bun run src/cli.ts dev examples/ui_framework.ht --port 3000  # SSR + hydration + live-reload dev server for reactive UI apps
-bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # SSR bundle: app.mjs + index.html + server.mjs (run: bun dist/server.mjs --port 3000)
+bun run src/cli.ts build examples/ui_framework.ht --target web --ssr -o dist  # SSR bundle: app.mjs + index.html + server.mjs (run: node dist/server.mjs --port 3000, or bun)
 bun run src/cli.ts mem <file> [--json]                # smart memory allocation report (arena/pool/capacity tips)
 bun run src/cli.ts run <file> --mem-stats             # VM allocator stats to stderr
 bun run src/cli.ts harness <file> --cases cases.json --native --bench --json  # THE Harness: compile+verify+mem+sandboxed cases+parity, one verdict (also daemon method `harness`, MCP tool `hattele_harness`)
@@ -120,7 +120,7 @@ Agent programmatic access (prefer these over scraping stderr):
   router_mode`, CSS `style/scoped`, async `query_fetch/query_json`, SSR
   `mount/hydrate/render_to_string`; plus browser-only `dom_mount/dom_set/
   dom_text/dom_value/dom_attr/dom_on/dom_remove/dom_append/web_fetch` (built with
-  `--target web` or `--ssr` for Bun server rendering; `hattele dev` adds live
+  `--target web`; `--ssr` adds a page server; `hattele dev` adds live
   reload), math builtins
   `gcd/lcm/is_prime/prime_factors/binom/mod_pow`, synchronous
   SQLite `db_open/db_exec/db_run/db_query/db_query_p/db_close` (VM and JS, not `--aot`). Macros:
@@ -146,6 +146,8 @@ Agent programmatic access (prefer these over scraping stderr):
 | `src/transpiler.ts` | core → JS (native/JIT backend, `--exe`, browser) |
 | `src/common.ts` | the built-ins that only compute, for the VM and for JS |
 | `src/host.ts` | the built-ins that need the machine (files, programs, HTTP, sockets, secrets, databases), for the VM and for JS |
+| `src/ui.ts` | the UI framework (signals, views, routes, queries, pages), for the VM and for JS; `src/native/ui.rs` in native code |
+| `src/pages.ts` | the page server that `build --ssr` writes into `server.mjs` and `hattele dev` runs; `__serve_pages` in `src/native/ui.rs` answers alike |
 | `src/math.ts`, `src/native/math.rs` | `sin` … `powf`: the same steps twice, always the nearest float. Change both; `test/math.test.ts` proves the errors from the text of the first |
 | `src/rust-transpiler.ts` | core → Rust (`--aot`, `--target wasm`) |
 | `src/native/*.rs` | the runtime of native programs, all built-ins among it |
@@ -169,10 +171,12 @@ Agent programmatic access (prefer these over scraping stderr):
   `src/lower.ts`, once; a backend only writes down the core it is given. A new form of
   expression needs a case in `test/fuzz_expr.ts` or `test/fuzz_program.ts`.
 - A built-in is one line in `src/signatures.ts`, a function `__<name>` or `__<type>_<name>` in
-  `src/common.ts` (in `src/host.ts` when it needs the machine) and one with the same name in `src/native`;
+  `src/common.ts` (in `src/host.ts` when it needs the machine, in `src/ui.ts` for the UI) and one with the same name in `src/native`;
   both get arguments of the types in that line and check nothing again. `test/builtins.ts` then calls it
   on every backend by itself, and `test/fixtures/answers.txt` says what comes out where it is easy to get
   wrong. What touches files, programs or the network goes into `test/fixtures/host.ht`, which the VM, Bun,
   Node and native code have to answer alike. Such a function first asks whether the right is denied
   (`__try("NET", …)`), and never gives a text of the program to a shell or to curl as an option.
+- Signals and pages are compared with simple models: `test/fuzz_signals.ts` writes random programs for all
+  backends, and `test/page_checks.ts` draws random pages on the small DOM of `test/dom.ts` and in a real browser.
 - `dist/*.exe` (~110 MB Bun binaries) must never be committed — see `.gitignore`.

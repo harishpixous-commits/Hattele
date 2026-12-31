@@ -117,7 +117,7 @@ fn __kind(v: &V) -> &'static str {
         V::Arr(_) => "Vec",
         V::Map(_) => "Map",
         V::Set(_) => "HashSet",
-        V::Node(n) => if n.kind == "effect" { "Effect" } else { "Signal" },
+        V::Node(n) => if n.kind == Kind::Effect { "Effect" } else { "Signal" },
         V::Obj(o) => match o.borrow().name.as_str() { "Some" | "None" => "Option", "Ok" | "Err" => "Result", "<Query>" => "Query", _ => "any" },
         _ => "any",
     }
