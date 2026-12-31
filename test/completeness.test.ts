@@ -114,6 +114,7 @@ describe("completeness stdlib parity (VM == native)", () => {
         println!("done");
       }`;
     const vm = runSource(src);
+    delete process.env.HATTELE_LOG_LEVEL; // the VM runs in this process
     expect(vm.stderr).toContain("dbg-visible");
     expect(vm.stderr).toContain('"level":"debug"');
     expect(runNativeFull(src).stderr).toContain("dbg-visible");

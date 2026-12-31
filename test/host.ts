@@ -33,7 +33,7 @@ export function freePort(): number {
 export async function hostRun(command: string[]): Promise<Record<string, string>> {
   const server = webServer(), out: Record<string, string> = {}, dir = mkdtempSync(join(tmpdir(), "hattele-host-"));
   const run = async (args: string[], env: Record<string, string> = {}) => {
-    const p = Bun.spawn([...command, ...args], { cwd: dir, env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const p = Bun.spawn([...command, ...args], { cwd: dir, env: { ...process.env, HATTELE_LOG_LEVEL: "", ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     // The place of an error and the time of a log line are not the same everywhere.
     return (stdout + stderr.replace(/^.*warning\[.*\n/gm, "")).replace(/\r\n/g, "\n").replace(/ \(in main, line \d+\)| \(line \d+\)/g, "").replace(/"ts":"[^"]*"/, '"ts":""');

@@ -18,7 +18,7 @@ function printed(source: string): string[] {
   const dir = mkdtempSync(join(tmpdir(), "hattele-host-js-")), file = join(dir, "p.mjs");
   try {
     writeFileSync(file, js(source));
-    return [process.execPath, "node"].map((host) => { const r = spawnSync(host, [file], { encoding: "utf8" }); return (r.stdout + r.stderr).replace(/\r\n/g, "\n").replace(/^\(.*Warning.*\n/gm, ""); });
+    return [process.execPath, "node"].map((host) => { const r = spawnSync(host, [file], { encoding: "utf8" }); return (r.stdout + r.stderr).replace(/\r\n/g, "\n").replace(/^\(.*warning.*\n/gim, ""); });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
